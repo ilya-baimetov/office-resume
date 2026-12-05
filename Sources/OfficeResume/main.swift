@@ -1,0 +1,223 @@
+import AppKit
+import ApplicationServices
+import Carbon
+import Darwin
+
+struct Failure: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+enum Office: String, Codable, CaseIterable {
+    case word = "com.microsoft.Word"
+    case excel = "com.microsoft.Excel"
+    case powerpoint = "com.microsoft.Powerpoint"
+    case outlook = "com.microsoft.Outlook"
+
+    var running: NSRunningApplication? {
+        NSRunningApplication.runningApplications(withBundleIdentifier: rawValue).first
+    }
+}
+
+struct Window: Codable {
+    var file: URL?
+    var position: CGPoint?
+    var size: CGSize?
+    var minimized: Bool?
+}
+
+struct Snapshot: Codable {
+    let version: Int
+    let captured: Date
+    let apps: [String: [Window]]
+    let failures: [String: String]
+}
+
+func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+    var result: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, key as CFString, &result) == .success else { return nil }
+    return result
+}
+
+func geometry<T>(_ element: AXUIElement, _ key: String, _ type: AXValueType, _ initial: T) -> T? {
+    guard let value = attribute(element, key), CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+    var result = initial
+    guard withUnsafeMutablePointer(to: &result, { AXValueGetValue(value as! AXValue, type, $0) }) else {
+        return nil
+    }
+    return result
+}
+
+func windows(_ process: NSRunningApplication) throws -> [AXUIElement] {
+    let app = AXUIElementCreateApplication(process.processIdentifier)
+    AXUIElementSetMessagingTimeout(app, 2)
+    var value: CFTypeRef?
+    let status = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value)
+    guard status == .success, let objects = value as? [AXUIElement] else {
+        throw Failure("Accessibility window enumeration failed (\(status.rawValue))")
+    }
+    return objects
+}
+
+func documentURL(_ window: AXUIElement) -> URL? {
+    guard let text = attribute(window, kAXDocumentAttribute) as? String else { return nil }
+    if text.hasPrefix("/") { return URL(fileURLWithPath: text).standardizedFileURL }
+    guard let url = URL(string: text), url.isFileURL,
+          url.host == nil || url.host == "" || url.host == "localhost" else { return nil }
+    return url.standardizedFileURL
+}
+
+func record(_ window: AXUIElement) -> Window {
+    Window(file: documentURL(window),
+           position: geometry(window, kAXPositionAttribute, .cgPoint, .zero),
+           size: geometry(window, kAXSizeAttribute, .cgSize, .zero),
+           minimized: attribute(window, kAXMinimizedAttribute) as? Bool)
+}
+
+func snapshot() -> Snapshot {
+    var apps: [String: [Window]] = [:]
+    var failures: [String: String] = [:]
+    for app in Office.allCases {
+        guard let process = app.running else { continue }
+        do { apps[app.rawValue] = try windows(process).map(record) }
+        catch { failures[app.rawValue] = error.localizedDescription }
+    }
+    return Snapshot(version: 1, captured: Date(), apps: apps, failures: failures)
+}
+
+func report(_ snapshot: Snapshot) {
+    for app in Office.allCases {
+        if let error = snapshot.failures[app.rawValue] { print("\(app): \(error)"); continue }
+        guard let entries = snapshot.apps[app.rawValue] else { print("\(app): closed"); continue }
+        let identified = entries.filter { $0.file != nil }.count
+        print("\(app): \(entries.count) windows, \(identified) local document URLs")
+    }
+}
+
+func place(_ element: AXUIElement, _ saved: Window) throws {
+    func set(_ key: String, _ value: CFTypeRef) throws {
+        let status = AXUIElementSetAttributeValue(element, key as CFString, value)
+        guard status == .success else { throw Failure("setting \(key) failed (\(status.rawValue))") }
+    }
+    if attribute(element, kAXMinimizedAttribute) as? Bool == true {
+        try set(kAXMinimizedAttribute, kCFBooleanFalse)
+    }
+    if var size = saved.size, let value = AXValueCreate(.cgSize, &size) {
+        try set(kAXSizeAttribute, value)
+    }
+    if var point = saved.position, let value = AXValueCreate(.cgPoint, &point) {
+        try set(kAXPositionAttribute, value)
+    }
+    if saved.minimized == true { try set(kAXMinimizedAttribute, kCFBooleanTrue) }
+}
+
+func restore(_ snapshot: Snapshot) async throws {
+    guard snapshot.version == 1 else { throw Failure("Unknown snapshot version") }
+    guard AXIsProcessTrusted() else { throw Failure("Accessibility access is required to restore windows") }
+    var restored = 0, skipped = 0, failed = 0
+    for app in Office.allCases {
+        let entries = snapshot.apps[app.rawValue] ?? []
+        skipped += entries.filter { $0.file == nil }.count
+        let identified = entries.compactMap { window in window.file.map { ($0, window) } }
+        for (file, group) in Dictionary(grouping: identified, by: { $0.0 }) {
+            // A file URI alone cannot identify multiple views of the same document.
+            guard group.count == 1, let saved = group.first?.1 else { skipped += group.count; continue }
+            do {
+                guard file.isFileURL, FileManager.default.fileExists(atPath: file.path),
+                      app != .outlook,
+                      let application = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.rawValue)
+                else { throw Failure("local document or editor unavailable") }
+                func matches() throws -> [AXUIElement] {
+                    guard let process = app.running else { return [] }
+                    return try windows(process).filter { documentURL($0) == file }
+                }
+                var found = try matches()
+                if found.isEmpty {
+                    let config = NSWorkspace.OpenConfiguration()
+                    config.activates = false
+                    config.createsNewApplicationInstance = false
+                    _ = try await NSWorkspace.shared.open([file], withApplicationAt: application, configuration: config)
+                    for _ in 0..<40 {
+                        found = try matches()
+                        if !found.isEmpty { break }
+                        try await Task.sleep(nanoseconds: 250_000_000)
+                    }
+                }
+                guard found.count == 1, let window = found.first else { throw Failure("window identity unresolved") }
+                try place(window, saved)
+                restored += 1
+            } catch {
+                failed += 1
+                print("\(app): \(error.localizedDescription)")
+            }
+        }
+    }
+    print("Restored \(restored) saved-file windows. Skipped \(skipped) unidentified or ambiguous windows. Failed \(failed).")
+    if failed > 0 || skipped > 0 || !snapshot.failures.isEmpty { throw Failure("Partial restore") }
+}
+
+func outlook(_ mode: String, file: URL) throws {
+    guard let script = Bundle.module.url(forResource: "outlook", withExtension: "js") else {
+        throw Failure("Missing Outlook adapter")
+    }
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    process.arguments = ["-l", "JavaScript", script.path, mode, file.path]
+    let output = Pipe()
+    process.standardOutput = output
+    try process.run()
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else { throw Failure("Outlook automation failed") }
+    if mode == "capture" {
+        let result = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        guard let windows = result?["windows"] as? [[String: Any]] else { throw Failure("Invalid Outlook result") }
+        try data.write(to: file, options: .withoutOverwriting)
+        print("Captured Outlook windows by kind:", Dictionary(grouping: windows, by: { $0["kind"] as? String ?? "unresolved" }).mapValues { $0.count })
+    } else {
+        let result = try JSONSerialization.jsonObject(with: data) as? [String: Int]
+        guard let restored = result?["restored"], let skipped = result?["skipped"] else {
+            throw Failure("Invalid Outlook restore result")
+        }
+        print("Restored Outlook windows: \(restored). Skipped: \(skipped).")
+        if skipped > 0 { throw Failure("Partial Outlook restore") }
+    }
+}
+
+func run() async throws {
+    let args = Array(CommandLine.arguments.dropFirst())
+    switch args.first {
+    case "watch" where args.count == 2:
+        try await watch(URL(fileURLWithPath: args[1], isDirectory: true))
+    case "probe" where args.count == 1:
+        print("Accessibility trusted: \(AXIsProcessTrusted())")
+        report(snapshot())
+        for app in Office.allCases {
+            guard let process = app.running else { continue }
+            let target = NSAppleEventDescriptor(processIdentifier: process.processIdentifier)
+            let status = AEDeterminePermissionToAutomateTarget(target.aeDesc, typeWildCard, typeWildCard, false)
+            print("\(app) Automation preflight: \(status)")
+        }
+    case "capture-outlook" where args.count == 2, "restore-outlook" where args.count == 2:
+        try outlook(args[0] == "capture-outlook" ? "capture" : "restore", file: URL(fileURLWithPath: args[1]))
+    case "capture" where args.count == 2:
+        let state = snapshot()
+        report(state)
+        guard !state.apps.isEmpty else { throw Failure("No accessible Office session") }
+        let destination = URL(fileURLWithPath: args[1])
+        let data = try JSONEncoder().encode(state)
+        // Do not replace an earlier checkpoint with an empty or incomplete observation.
+        try data.write(to: destination, options: .withoutOverwriting)
+        print("Wrote window metadata. Unsaved content and Outlook drafts require separate capture.")
+    case "restore" where args.count == 2:
+        let data = try Data(contentsOf: URL(fileURLWithPath: args[1]))
+        try await restore(JSONDecoder().decode(Snapshot.self, from: data))
+    default:
+        throw Failure("Usage: office-resume watch STATE-DIRECTORY | probe | capture NEW-FILE.json | restore FILE.json | capture-outlook NEW-FILE.json | restore-outlook FILE.json")
+    }
+}
+
+umask(0o077)
+do { try await run() }
+catch { FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8)); exit(1) }

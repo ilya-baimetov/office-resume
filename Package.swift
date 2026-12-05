@@ -1,0 +1,9 @@
+// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "OfficeResume",
+    platforms: [.macOS(.v13)],
+    products: [.executable(name: "office-resume", targets: ["OfficeResume"])],
+    targets: [.executableTarget(name: "OfficeResume", resources: [.copy("Resources/outlook.js")])]
+)
