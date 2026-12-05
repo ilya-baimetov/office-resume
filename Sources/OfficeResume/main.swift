@@ -188,6 +188,10 @@ func outlook(_ mode: String, file: URL) throws {
 func run() async throws {
     let args = Array(CommandLine.arguments.dropFirst())
     switch args.first {
+    case "setup-word" where args.count == 1:
+        try await setupWord()
+    case "quit-office" where args.count == 1, "resume-office" where args.count == 1, "probe-word-capture" where args.count == 1:
+        try await wordCommand(args[0])
     case "watch" where args.count == 2:
         try await watch(URL(fileURLWithPath: args[1], isDirectory: true))
     case "probe" where args.count == 1:
@@ -214,7 +218,7 @@ func run() async throws {
         let data = try Data(contentsOf: URL(fileURLWithPath: args[1]))
         try await restore(JSONDecoder().decode(Snapshot.self, from: data))
     default:
-        throw Failure("Usage: office-resume watch STATE-DIRECTORY | probe | capture NEW-FILE.json | restore FILE.json | capture-outlook NEW-FILE.json | restore-outlook FILE.json")
+        throw Failure("Usage: office-resume setup-word | quit-office | resume-office | probe-word-capture | watch STATE-DIRECTORY | probe | capture NEW-FILE.json | restore FILE.json | capture-outlook NEW-FILE.json | restore-outlook FILE.json")
     }
 }
 

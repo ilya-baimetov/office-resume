@@ -48,7 +48,7 @@ The two commands are the planned workflow. Automatic recovery on ordinary app re
 
 | App | Required recovery after a planned restart | Observable acceptance example |
 |---|---|---|
-| Word | Open document windows, including a saved document with later edits and an untitled document | Reopen both with the last typed passage and its formatting. Continue typing in each. |
+| Word | Open document windows, including a saved document with later edits and an untitled document | Reopen both with the last typed passage and its formatting. Continue typing in each. For an unchanged original, resumed edits stay unsaved until ⌘S writes to that same file. If the original changed, open a labeled recovery copy. |
 | Excel | Open workbook windows, including changed and untitled workbooks | Reopen the edited formula and its referenced cells. Change an input and observe recalculation. |
 | PowerPoint | Open presentation windows, including changed and untitled presentations | Reopen the edited slide and its objects. Edit the text in the original shape. |
 | Outlook | Open Outlook windows and unfinished drafts, including replies | Resume an unsent reply in the correct account and conversation. Inspect recipients, formatted body and attachment bytes. Continue editing. |
