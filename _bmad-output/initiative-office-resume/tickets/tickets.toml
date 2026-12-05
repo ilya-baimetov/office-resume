@@ -1,0 +1,23 @@
+[[epic]]
+id = 1
+slug = "epic-resume-documents-after-relaunch"
+title = "Resume documents after relaunch"
+description = "Word, Excel and PowerPoint reopen editable documents with their final pre-quit changes."
+covers = ["CAP-1"]
+okrs = ["OKR-1", "OKR-2"]
+
+[[epic]]
+id = 2
+slug = "epic-resume-outlook-work"
+title = "Resume Outlook work"
+description = "Outlook reopens its windows and editable drafts in the correct account and conversation."
+covers = ["CAP-2"]
+okrs = ["OKR-1", "OKR-2"]
+
+[[epic]]
+id = 3
+slug = "epic-resume-the-whole-session"
+title = "Resume the whole session"
+description = "Quit Office and Resume Office restore the complete session across app relaunch or Mac login."
+covers = ["CAP-3"]
+okrs = ["OKR-1", "OKR-2"]
