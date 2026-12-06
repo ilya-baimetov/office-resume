@@ -1,3 +1,5 @@
 .build/
 .local-signing/
 __pycache__/
+.wrangler/
+/Website/site/downloads/Office-Resume.dmg

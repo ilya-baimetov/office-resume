@@ -5,13 +5,30 @@ cd "$(dirname "$0")/.."
 case "${1:-}" in
     '') mode=install ;;
     --test-build) mode=test ;;
-    *) echo "Usage: scripts/build-app.sh [--test-build]" >&2; exit 2 ;;
+    --release) mode=release ;;
+    *) echo "Usage: scripts/build-app.sh [--test-build | --release]" >&2; exit 2 ;;
 esac
 [ "$#" -le 1 ] || exit 2
 
 if [ "$mode" = test ]; then
     identity=-
     name='Office Resume Test'
+elif [ "$mode" = release ]; then
+    name='Office Resume'
+    keychain=${OFFICE_RESUME_SIGNING_KEYCHAIN:-}
+    identity=${OFFICE_RESUME_SIGNING_IDENTITY:-}
+    if [ -z "$identity" ]; then
+        if [ -n "$keychain" ]; then
+            candidates=$(security find-identity -v -p codesigning "$keychain")
+        else
+            candidates=$(security find-identity -v -p codesigning)
+        fi
+        identity=$(printf '%s\n' "$candidates" | awk '/"Developer ID Application:/ {print $2}')
+        if [ "$(printf '%s\n' "$identity" | grep -c '^[[:xdigit:]]\{40\}$')" -ne 1 ]; then
+            echo 'A release requires one Developer ID Application signing identity. Set OFFICE_RESUME_SIGNING_IDENTITY if there are multiple.' >&2
+            exit 1
+        fi
+    fi
 else
     name='Office Resume'
     signing_dir="$HOME/.OfficeResume/Signing"
@@ -41,8 +58,7 @@ else
 fi
 
 scratch=${OFFICE_RESUME_BUILD_DIR:-.build}
-swift build --scratch-path "$scratch" -c release --product office-resume
-products=$(swift build --scratch-path "$scratch" -c release --show-bin-path)
+mkdir -p .build
 stage=$(mktemp -d .build/package.XXXXXX)
 trap 'rm -rf "$stage"' EXIT
 bundle="$stage/$name.app"
@@ -54,12 +70,39 @@ if [ "$mode" = test ]; then
     /usr/libexec/PlistBuddy -c "Set :CFBundleName $name" "$bundle/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $name" "$bundle/Contents/Info.plist"
 fi
-cp "$products/office-resume" "$bundle/Contents/MacOS/OfficeResume"
-ditto "$products/OfficeResume_OfficeResume.bundle" "$bundle/Contents/Resources/OfficeResume_OfficeResume.bundle"
-if [ -n "${keychain:-}" ]; then
-    codesign --force --keychain "$keychain" --sign "$identity" "$bundle"
+if [ "$mode" != release ]; then
+    /usr/libexec/PlistBuddy -c 'Delete :CFBundleURLTypes' "$bundle/Contents/Info.plist"
+fi
+if [ "$mode" = release ]; then
+    /usr/libexec/PlistBuddy -c 'Add :OfficeResumeRequiresSubscription bool true' "$bundle/Contents/Info.plist"
+    for arch in arm64 x86_64; do
+        triple="$arch-apple-macosx13.0"
+        arch_scratch="$scratch/release-$arch"
+        swift build --scratch-path "$arch_scratch" -c release --triple "$triple" --product office-resume
+        products=$(swift build --scratch-path "$arch_scratch" -c release --triple "$triple" --show-bin-path)
+        lipo -verify_arch "$arch" "$products/office-resume"
+        cp "$products/office-resume" "$stage/$arch"
+    done
+    lipo -create "$stage/arm64" "$stage/x86_64" -output "$bundle/Contents/MacOS/OfficeResume"
+    for arch in arm64 x86_64; do
+        lipo -verify_arch "$arch" "$bundle/Contents/MacOS/OfficeResume"
+    done
 else
-    codesign --force --sign "$identity" "$bundle"
+    swift build --scratch-path "$scratch" -c release --product office-resume
+    products=$(swift build --scratch-path "$scratch" -c release --show-bin-path)
+    cp "$products/office-resume" "$bundle/Contents/MacOS/OfficeResume"
+fi
+ditto "$products/OfficeResume_OfficeResume.bundle" "$bundle/Contents/Resources/OfficeResume_OfficeResume.bundle"
+set -- --force --sign "$identity"
+if [ -n "${keychain:-}" ]; then
+    set -- "$@" --keychain "$keychain"
+fi
+if [ "$mode" = release ]; then
+    set -- "$@" --options runtime --timestamp --entitlements App/Release.entitlements
+fi
+codesign "$@" "$bundle"
+if [ "$mode" = release ]; then
+    codesign --verify --strict --test-requirement '=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$bundle"
 fi
 codesign --verify --strict "$bundle"
 for installed in "$HOME/Applications/Office Resume.app" "$HOME/.OfficeResume/Office Resume.app"; do
@@ -75,6 +118,10 @@ for installed in "$HOME/Applications/Office Resume.app" "$HOME/.OfficeResume/Off
     esac
 done
 destination=".build/$name.app"
+if [ "$mode" = release ]; then
+    mkdir -p ".build/release-bundle"
+    destination=".build/release-bundle/$name.app"
+fi
 if [ -e "$destination" ]; then mv "$destination" "$stage/previous.app"; fi
 if ! mv "$bundle" "$destination"; then
     if [ -e "$stage/previous.app" ]; then mv "$stage/previous.app" "$destination"; fi

@@ -1,15 +1,42 @@
 #!/bin/sh
-# Build a private, per-user Finder installer. Sign both bundles with the same key.
+# Build the distribution DMG, with an explicit local development mode.
 set -eu
 cd "$(dirname "$0")/.."
-scripts/build-app.sh
-mkdir -p .build/distribution
+case "${1:-}" in
+    '') mode=release ;;
+    --local) mode=local ;;
+    *) echo 'Usage: scripts/build-package.sh [--local]' >&2; exit 2 ;;
+esac
+[ "$#" -le 1 ] || exit 2
+keychain=${OFFICE_RESUME_SIGNING_KEYCHAIN:-}
+if [ "$mode" = release ]; then
+    : "${OFFICE_RESUME_NOTARY_PROFILE:?Set OFFICE_RESUME_NOTARY_PROFILE to a notarytool Keychain profile.}"
+    xcrun notarytool history --keychain-profile "$OFFICE_RESUME_NOTARY_PROFILE" >/dev/null
+    scripts/build-app.sh --release
+    app=".build/release-bundle/Office Resume.app"
+    destination=".build/distribution/release/Office Resume.dmg"
+else
+    scripts/build-app.sh
+    app=".build/Office Resume.app"
+    destination=".build/distribution/Office Resume Local.dmg"
+    if [ -z "$keychain" ] && [ -f "$HOME/.OfficeResume/Signing/OfficeResume.keychain-db" ]; then
+        keychain="$HOME/.OfficeResume/Signing/OfficeResume.keychain-db"
+    fi
+fi
+mkdir -p "$(dirname "$destination")"
 stage=$(mktemp -d .build/setup.XXXXXX)
 trap 'rm -rf "$stage"' EXIT
 volume="$stage/volume"
 setup="$volume/Office Resume Setup.app"
 mkdir -p "$setup/Contents/MacOS" "$setup/Contents/Helpers" "$setup/Contents/Resources"
-ditto ".build/Office Resume.app" "$setup/Contents/Helpers/Office Resume.app"
+payload="$setup/Contents/Helpers/Office Resume.app"
+ditto "$app" "$payload"
+if [ "$mode" = release ]; then
+    ditto -c -k --keepParent "$payload" "$stage/app.zip"
+    xcrun notarytool submit "$stage/app.zip" --keychain-profile "$OFFICE_RESUME_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$payload"
+    xcrun stapler validate "$payload"
+fi
 cp App/OfficeResume.icns "$setup/Contents/Resources/"
 cp App/Info.plist "$setup/Contents/Info.plist"
 plist=/usr/libexec/PlistBuddy
@@ -18,20 +45,44 @@ plist=/usr/libexec/PlistBuddy
 "$plist" -c 'Set :CFBundleDisplayName Office Resume Setup' "$setup/Contents/Info.plist"
 "$plist" -c 'Set :CFBundleExecutable OfficeResumeSetup' "$setup/Contents/Info.plist"
 "$plist" -c 'Delete :LSUIElement' "$setup/Contents/Info.plist"
+"$plist" -c 'Delete :CFBundleURLTypes' "$setup/Contents/Info.plist"
 "$plist" -c 'Delete :NSAppleEventsUsageDescription' "$setup/Contents/Info.plist"
-MACOSX_DEPLOYMENT_TARGET=13.0 swiftc -O Setup/Lifecycle.swift Setup/main.swift -o "$setup/Contents/MacOS/OfficeResumeSetup"
-codesign -d --extract-certificates="$stage/signer" ".build/Office Resume.app"
-identity=$(shasum -a 1 "$stage/signer0" | cut -d' ' -f1)
-keychain=${OFFICE_RESUME_SIGNING_KEYCHAIN:-}
-if [ -z "$keychain" ] && [ -f "$HOME/.OfficeResume/Signing/OfficeResume.keychain-db" ]; then
-    keychain="$HOME/.OfficeResume/Signing/OfficeResume.keychain-db"
-fi
-if [ -n "$keychain" ]; then
-    codesign --force --sign "$identity" --keychain "$keychain" "$setup"
+if [ "$mode" = release ]; then
+    for arch in arm64 x86_64; do
+        swiftc -O -target "$arch-apple-macosx13.0" Setup/Lifecycle.swift Setup/main.swift -o "$stage/setup-$arch"
+    done
+    lipo -create "$stage/setup-arm64" "$stage/setup-x86_64" -output "$setup/Contents/MacOS/OfficeResumeSetup"
+    for arch in arm64 x86_64; do
+        lipo -verify_arch "$arch" "$setup/Contents/MacOS/OfficeResumeSetup"
+    done
 else
-    codesign --force --sign "$identity" "$setup"
+    MACOSX_DEPLOYMENT_TARGET=13.0 swiftc -O Setup/Lifecycle.swift Setup/main.swift -o "$setup/Contents/MacOS/OfficeResumeSetup"
 fi
+codesign -d --extract-certificates="$stage/signer" "$app"
+identity=$(shasum -a 1 "$stage/signer0" | cut -d' ' -f1)
+set -- --force --sign "$identity"
+if [ -n "$keychain" ]; then
+    set -- "$@" --keychain "$keychain"
+fi
+if [ "$mode" = release ]; then
+    set -- "$@" --options runtime --timestamp
+fi
+codesign "$@" "$setup"
 codesign --verify --deep --strict "$setup"
-hdiutil create -fs HFS+ -volname 'Office Resume' -srcfolder "$volume" -format UDZO "$stage/Office Resume.dmg" >/dev/null
-hdiutil verify "$stage/Office Resume.dmg" >/dev/null
-mv -f "$stage/Office Resume.dmg" ".build/distribution/Office Resume.dmg"
+image="$stage/Office Resume.dmg"
+hdiutil create -fs HFS+ -volname 'Office Resume' -srcfolder "$volume" -format UDZO "$image" >/dev/null
+if [ "$mode" = release ]; then
+    set -- --force --sign "$identity" --timestamp --identifier local.office-resume.dmg
+    if [ -n "$keychain" ]; then
+        set -- "$@" --keychain "$keychain"
+    fi
+    codesign "$@" "$image"
+    xcrun notarytool submit "$image" --keychain-profile "$OFFICE_RESUME_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$image"
+    xcrun stapler validate "$image"
+    codesign --verify --strict "$image"
+    spctl --assess --type open --context context:primary-signature "$image"
+fi
+hdiutil verify "$image" >/dev/null
+mv -f "$image" "$destination"
+printf '%s\n' "$destination"

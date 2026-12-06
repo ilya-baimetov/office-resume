@@ -55,7 +55,7 @@ with (private / "lock").open("a") as lock:
         try:
             run("/usr/bin/security", "create-keychain", "-p", secrets.token_urlsafe(36), keychain)
             run("/usr/bin/security", "import", bundle, "-k", keychain, "-P", password, "-x", "-T", "/usr/bin/codesign")
-            run("scripts/build-package.sh", env={**os.environ, "OFFICE_RESUME_SIGNING_IDENTITY": fingerprint,
+            run("scripts/build-package.sh", "--local", env={**os.environ, "OFFICE_RESUME_SIGNING_IDENTITY": fingerprint,
                                                  "OFFICE_RESUME_SIGNING_KEYCHAIN": str(keychain)})
         finally:
             if keychain.exists():

@@ -204,7 +204,13 @@ catch { FileHandle.standardError.write(Data((error.localizedDescription + "\n").
 #else
 // Setup launches the signed app briefly so Service Management sees its owner.
 if ProcessInfo.processInfo.environment["OFFICE_RESUME_REMOVE_LOGIN_ITEM"] == "1" {
-    do { try OpenAtLogin.removeRegistration(); exit(0) }
+    do {
+        try OpenAtLogin.removeRegistration()
+        if Bundle.main.object(forInfoDictionaryKey: "OfficeResumeRequiresSubscription") as? Bool == true {
+            try Subscription.removeSavedSession()
+        }
+        exit(0)
+    }
     catch { FileHandle.standardError.write(Data(error.localizedDescription.utf8)); exit(1) }
 }
 MainActor.assumeIsolated {

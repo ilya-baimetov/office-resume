@@ -4,6 +4,9 @@ import ApplicationServices
 @MainActor
 final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
+    private let subscription = Subscription()
+    private var displayedAccess = false
+    private var displayedSubscriptionStatus = ""
     private var item: NSStatusItem?
     private var monitor: Task<Void, Never>?
     private enum Operation { case quit, resume, automation }
@@ -27,6 +30,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         statusItem.menu = menu
         // Read our own authorization outside accessibility-driven menu inspection.
         accessibilityTrusted = AXIsProcessTrusted()
+        subscription.load()
         let timer = Timer(timeInterval: 60, target: self, selector: #selector(recheckAccess), userInfo: nil, repeats: true)
         timer.tolerance = 3
         accessTimer = timer
@@ -49,6 +53,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
             startMonitorIfReady()
         }
         refresh()
+        updateSubscription()
     }
 
     private static func statusIcon() -> NSImage {
@@ -94,6 +99,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
     }
 
     @objc private func recheckAccess() {
+        updateSubscription()
         let granted = AXIsProcessTrusted()
         guard granted != accessibilityTrusted else { return }
         accessibilityTrusted = granted
@@ -111,7 +117,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
     }
 
     private func startMonitorIfReady() {
-        guard monitor == nil, !working, monitorError == nil, accessibilityTrusted else { return }
+        guard subscription.enabled, monitor == nil, !working, monitorError == nil, accessibilityTrusted else { return }
         monitor = Task {
             do {
                 try await watch(officeSupportDirectory.appendingPathComponent("Monitor", isDirectory: true),
@@ -201,13 +207,21 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         menu.removeAllItems()
         let login = OpenAtLogin.state
         addStatusRows(login: login)
+        if subscription.required {
+            add(subscription.status, subscription.signedIn ? #selector(openBilling) : #selector(signIn))
+            if subscription.signedIn {
+                add("Refresh Access", #selector(refreshSubscription))
+                add("Sign Out", #selector(signOut), enabled: !working)
+            }
+            menu.addItem(.separator())
+        }
         let trusted = accessibilityTrusted
         let available = Office.allCases.contains { $0.running != nil }
         add("Quit Office", #selector(quitOffice),
-            enabled: available && trusted && !working)
+            enabled: available && trusted && !working && subscription.enabled)
         let hasSession = hasPlannedSession() || FileManager.default.fileExists(atPath: wordSessionRoot.appendingPathComponent("state.json").path)
         add("Resume Office", #selector(resumeOffice),
-            enabled: hasSession && trusted && !working)
+            enabled: hasSession && trusted && !working && subscription.enabled)
         if currentIssue != nil { add("Show Issue Details…", #selector(showIssue)) }
 
         if login == .needsApproval {
@@ -260,7 +274,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
     @objc private func resumeOffice() { runCommand(quit: false) }
 
     private func runCommand(quit: Bool) {
-        guard !working else { return }
+        guard subscription.enabled, !working else { return }
         operation = quit ? .quit : .resume
         let observing = monitor
         observing?.cancel()
@@ -277,6 +291,85 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
             startMonitorIfReady()
             refresh()
         }
+    }
+
+    private func reconcileSubscription() {
+        let enabled = subscription.enabled
+        let status = subscription.status
+        if enabled != displayedAccess {
+            if enabled { startMonitorIfReady() }
+            else { monitor?.cancel() }
+        }
+        if enabled != displayedAccess || status != displayedSubscriptionStatus {
+            displayedAccess = enabled
+            displayedSubscriptionStatus = status
+            refresh()
+        }
+    }
+
+    private func updateSubscription(force: Bool = false) {
+        guard subscription.required else { return }
+        reconcileSubscription()
+        Task {
+            do { try await subscription.refresh(force: force) }
+            catch { if force { showDetails("Couldn’t refresh access", error.localizedDescription) } }
+            reconcileSubscription()
+        }
+    }
+
+    @objc private func refreshSubscription() { updateSubscription(force: true) }
+
+    @objc private func signIn() {
+        menu.cancelTracking()
+        let alert = NSAlert()
+        alert.messageText = "Sign in to Office Resume"
+        alert.informativeText = "Verify your email to start your 30-day trial. No card is required."
+        alert.addButton(withTitle: "Send Sign-In Link")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 290, height: 24))
+        field.placeholderString = "Email address"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let email = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        Task {
+            do {
+                try await subscription.start(email: email)
+                showDetails("Check your email", "Confirm the link and click Open Office Resume on this Mac.")
+            } catch { showDetails("Couldn’t send sign-in link", error.localizedDescription) }
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard subscription.required else { return }
+        for url in urls {
+            guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  parts.scheme == "office-resume", parts.host == "account", parts.path == "/complete" else { continue }
+            if let code = parts.queryItems?.first(where: { $0.name == "code" })?.value,
+               code.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil, subscription.waitingForEmail {
+                Task {
+                    do { try await subscription.complete(code: code) }
+                    catch { showDetails("Couldn’t sign in", error.localizedDescription) }
+                    reconcileSubscription()
+                }
+            } else if parts.queryItems?.contains(where: { $0.name == "action" && $0.value == "billingRefresh" }) == true {
+                updateSubscription(force: true)
+            }
+        }
+    }
+
+    @objc private func openBilling() {
+        Task {
+            do { _ = NSWorkspace.shared.open(try await subscription.billingPage()) }
+            catch { showDetails("Couldn’t open billing", error.localizedDescription) }
+        }
+    }
+
+    @objc private func signOut() {
+        do { try subscription.signOut() }
+        catch { showDetails("Couldn’t sign out", error.localizedDescription) }
+        reconcileSubscription()
     }
 
     @objc private func closeApp() {
