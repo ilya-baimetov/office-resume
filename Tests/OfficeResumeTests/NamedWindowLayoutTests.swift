@@ -1,0 +1,80 @@
+import AppKit
+import XCTest
+@testable import OfficeResume
+
+final class NamedWindowLayoutTests: XCTestCase {
+    private func view(_ x: CGFloat, _ name: String = "/Fixture.xlsx") -> Window {
+        Window(file: URL(fileURLWithPath: name), position: CGPoint(x: x, y: 10),
+               size: CGSize(width: 600, height: 420), minimized: false)
+    }
+
+    func testExistingFramesAreMatchedRegardlessOfEnumerationOrder() throws {
+        let assignments = try namedViewAssignments(saved: [view(0), view(800)], live: [view(800), view(0), view(1600)])
+        XCTAssertEqual(assignments.map(\.saved), [0, 1])
+        XCTAssertEqual(assignments.map(\.live), [1, 0])
+    }
+
+    func testMissingFramesAndExtraUnidentifiedViewsRemainPending() {
+        XCTAssertThrowsError(try namedViewAssignments(saved: [view(0), view(800)], live: [view(0)]))
+        XCTAssertThrowsError(try namedViewAssignments(saved: [view(0)], live: [view(400), view(800)]))
+        XCTAssertThrowsError(try namedViewAssignments(saved: [view(0)], live: [view(0, "/Other/Fixture.xlsx")]))
+    }
+
+    func testViewCanBePlacedWithoutMovingAnAlreadyMatchedWindow() throws {
+        let assignments = try namedViewAssignments(saved: [view(0), view(800)], live: [view(300), view(0)])
+        XCTAssertEqual(assignments.map(\.live), [1, 0])
+    }
+
+    func testWindowClampingUsesTheActualDockAndMenuBounds() {
+        let screen = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+        let rightDock = CGRect(x: 0, y: 0, width: 1876, height: 1080)
+        XCTAssertEqual(constrainedWindowFrame(screen, display: screen, visible: rightDock), rightDock)
+        XCTAssertNil(constrainedWindowFrame(rightDock, display: screen, visible: rightDock))
+        let secondary = CGRect(x: -1000, y: 0, width: 1000, height: 800)
+        let visible = CGRect(x: -956, y: 24, width: 956, height: 776)
+        XCTAssertEqual(constrainedWindowFrame(CGRect(x: -1000, y: 0, width: 600, height: 400),
+                                               display: secondary, visible: visible),
+                       CGRect(x: -956, y: 24, width: 600, height: 400))
+        XCTAssertNil(constrainedWindowFrame(CGRect(x: -50, y: 20, width: 200, height: 100),
+                                            display: secondary, visible: visible))
+    }
+
+    func testNativeSecondViewsReturnOnce() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["OFFICE_RESUME_TEST_SECOND_VIEWS"] == "1",
+                          "Requires the interactive Office fixture run")
+        let root = try officeTemporaryDirectory().appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/OfficeResume/Resources/EditorSeeds")
+        for (app, ext) in [(Office.word, "docx"), (.excel, "xlsx"), (.powerpoint, "pptx")] {
+            let file = root.appendingPathComponent(UUID().uuidString + "." + ext)
+            try FileManager.default.copyItem(at: resources.appendingPathComponent("blank." + ext), to: file)
+            let bundle = try XCTUnwrap(NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.rawValue))
+            let process = try await NSWorkspace.shared.open([file], withApplicationAt: bundle, configuration: .init())
+            func views() throws -> [AXUIElement] { try windows(process).filter { documentURL($0) == file } }
+            for _ in 0..<50 where (try? views().count) != 1 { try await Task.sleep(nanoseconds: 100_000_000) }
+            let original = try XCTUnwrap(views().first)
+            let frame = OfficeResume.record(original)
+            let host = PlannedHost(generation: UUID(), launch: try XCTUnwrap(process.launchDate),
+                                   pid: process.processIdentifier, windows: [frame, frame])
+            for _ in 0..<2 {
+                try await restoreNamedViews(app: app, entry: host)
+                XCTAssertEqual(try views().count, 2)
+            }
+            // Only close clean fixture windows whose AX document URL still matches.
+            for _ in 0..<2 {
+                let current = try views()
+                guard let window = current.first else { break }
+                let button = try XCTUnwrap(attribute(window, kAXCloseButtonAttribute))
+                guard CFGetTypeID(button) == AXUIElementGetTypeID(),
+                      AXUIElementPerformAction(button as! AXUIElement, kAXPressAction as CFString) == .success else {
+                    throw Failure("Could not close the disposable view.")
+                }
+                for _ in 0..<50 where (try? views().count) == current.count { try await Task.sleep(nanoseconds: 100_000_000) }
+            }
+            guard try views().isEmpty else { throw Failure("The disposable view remains open.") }
+            try FileManager.default.removeItem(at: file)
+        }
+        try FileManager.default.removeItem(at: root)
+    }
+}

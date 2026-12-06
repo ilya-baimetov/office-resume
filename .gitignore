@@ -1,1 +1,3 @@
 .build/
+.local-signing/
+__pycache__/

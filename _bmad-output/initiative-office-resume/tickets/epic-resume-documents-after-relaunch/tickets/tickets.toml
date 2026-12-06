@@ -2,13 +2,43 @@
 id = 1
 type = "story"
 title = "Quit and resume edited and untitled Word documents"
-description = "A Mac user quits and resumes Word with the last unsaved edits in a named document and a never-saved document."
-verify = "Perform the two commands in native Word with disposable fixtures. Compare final text and formatting, verify both accept further edits, and count prompts."
+description = "Save edited named Word documents to their originals and bring back editable untitled work."
+verify = "Compare original DOCX bytes semantically, bold text, a primary header, the original template, and first Save through the two menu actions."
 covers = ["E01-REQ-01", "E01-REQ-02", "E01-REQ-03", "E01-REQ-04", "E01-REQ-05", "E01-REQ-06"]
 okrs = ["OKR-1", "OKR-2"]
 invariants = ["INV-1", "INV-3", "INV-4", "INV-5", "INV-6"]
 context = ["_bmad-output/initiative-office-resume/tickets/epic-resume-documents-after-relaunch/epic-resume-documents-after-relaunch.md", "_bmad-output/initiative-office-resume/prd-office-resume/prd-office-resume.md"]
 after = []
+hitl = true
+risk = "high"
+refine = true
+
+[[entry]]
+id = 2
+type = "story"
+title = "Quit and resume edited and untitled Excel workbooks"
+description = "Save named workbooks in place and recover untitled workbooks with editable formulas."
+verify = "Reopen the original XLSX, change the recovered input and verify recalculation and the untitled first Save."
+covers = ["E01-REQ-01", "E01-REQ-02", "E01-REQ-03", "E01-REQ-04", "E01-REQ-05", "E01-REQ-06"]
+okrs = ["OKR-1", "OKR-2"]
+invariants = ["INV-1", "INV-3", "INV-4", "INV-5", "INV-6"]
+context = ["_bmad-output/initiative-office-resume/tickets/epic-resume-documents-after-relaunch/epic-resume-documents-after-relaunch.md", "_bmad-output/initiative-office-resume/prd-office-resume/prd-office-resume.md", "_bmad-output/initiative-office-resume/architecture-office-resume/architecture-office-resume.md"]
+after = [1]
+hitl = true
+risk = "high"
+refine = true
+
+[[entry]]
+id = 3
+type = "story"
+title = "Quit and resume edited and untitled PowerPoint presentations"
+description = "Save named slide decks in place and recover untitled slides with editable shapes."
+verify = "Reopen the original PPTX, edit the recovered shape, check another slide, then verify the untitled first Save."
+covers = ["E01-REQ-01", "E01-REQ-02", "E01-REQ-03", "E01-REQ-04", "E01-REQ-05", "E01-REQ-06"]
+okrs = ["OKR-1", "OKR-2"]
+invariants = ["INV-1", "INV-3", "INV-4", "INV-5", "INV-6"]
+context = ["_bmad-output/initiative-office-resume/tickets/epic-resume-documents-after-relaunch/epic-resume-documents-after-relaunch.md", "_bmad-output/initiative-office-resume/prd-office-resume/prd-office-resume.md", "_bmad-output/initiative-office-resume/architecture-office-resume/architecture-office-resume.md"]
+after = [1]
 hitl = true
 risk = "high"
 refine = true

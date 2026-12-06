@@ -1,0 +1,11 @@
+# Word native evidence, 2026-12-05
+
+Primary observation on Mac Word 16.119, macOS 27.2.1. The reproduction script creates synthetic DOCX files under `~/.OfficeResume/Temp/`, uses normal launch/open access to each destination, targets individual Word documents and cleans the fixtures. The experiment used a local document with a bold body edit and a primary header. It did not automate other users’ files or change Office settings.
+
+| Operation | Observation |
+|---|---|
+| Native Save As into a private DOCX, then a separate edit, then targeted native close with saving enabled | Word’s live document pointed to the private file before close. The private DOCX on disk still held the earlier text before close. After close the package held the late text in bold and retained the header. The initial document was no longer open and the source file hash was unchanged. Repeated for a named source and a pathless source created from a synthetic fixture. |
+| Standard close with saving enabled and an explicit different existing destination, on a dirty named document | The script returned normally. Reading both files showed the late edit in the original and the previous sentinel in the requested destination. Do not use this syntax to guarantee original-byte preservation on Word 16.119. |
+| Limits | One source at a time. No complete comparison of package parts or window placement. No interruption, new-window race, simultaneous Office workload, modal-window observer or physical reboot. A command that returned without human input is not proof that no sheet appeared. The pathless fixture was derived from a prebuilt file. |
+
+Sources: [native output](word-results.txt), [reproducible native probe](word-probe.py), [Microsoft installed Word dictionary](</Applications/Microsoft Word.app/Contents/Resources/Word.sdef>), [Apple NSDocument close handler](https://developer.apple.com/documentation/appkit/nsdocument/handleclose%28_%3A%29), [Apple save options](https://developer.apple.com/documentation/foundation/nssaveoptions), [Microsoft on Save a Copy](https://support.microsoft.com/en-us/office/collab-files/save-a-copy-before-editing-to-prevent-changing-the-original-file). The Apple documents describe generic semantics. The Word tests establish actual application behavior for these fixtures. Vendor page dates unlisted in consulted copies, accessed 2026-12-05.

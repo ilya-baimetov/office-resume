@@ -6,7 +6,7 @@ final class WordMonitorTests: XCTestCase {
     private var sandbox: URL!
 
     override func setUpWithError() throws {
-        sandbox = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        sandbox = try officeTemporaryDirectory().appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: false)
     }
 
@@ -14,11 +14,42 @@ final class WordMonitorTests: XCTestCase {
         try FileManager.default.removeItem(at: sandbox)
     }
 
+    @MainActor
+    func testWindowSignalsCoalesceWithoutScanningOtherEditors() async {
+        let events = MonitorEvents(center: NotificationCenter())
+        defer { events.stop() }
+        var wakes = events.stream.makeAsyncIterator()
+        _ = await wakes.next()
+        XCTAssertEqual(events.takePending(), [.word, .excel, .powerpoint])
+
+        events.signal([.word])
+        events.signal([.word, .excel])
+        events.signal([.outlook])
+        _ = await wakes.next()
+        XCTAssertEqual(events.takePending(), [.word, .excel])
+        XCTAssertTrue(events.takePending().isEmpty)
+    }
+
     func testConcurrentCommandCannotEnterTheWordSession() throws {
         let first = try XCTUnwrap(WordCommandLock(sandbox))
         try withExtendedLifetime(first) {
             XCTAssertNil(try WordCommandLock(sandbox))
         }
+    }
+
+    func testPermissionOnlyLaunchSurvivesMonitorRestartWithoutConsumingFiles() throws {
+        let date = Date(timeIntervalSinceReferenceDate: 171)
+        let earlier = date.addingTimeInterval(-1)
+        let file = URL(fileURLWithPath: "/fixture/checkpoint.docx")
+        let old = History(boot: "mac", launch: earlier, windows: [Window(file: file)], running: true)
+        XCTAssertTrue(old.openedForSetup(launch: date, observedSetupLaunch: date))
+        let path = sandbox.appendingPathComponent("history.json")
+        try JSONEncoder().encode(old.holdingSetupLaunch(boot: "mac", launch: date)).write(to: path)
+        let reread = try JSONDecoder().decode(History.self, from: Data(contentsOf: path))
+        XCTAssertTrue(reread.openedForSetup(launch: date, observedSetupLaunch: nil))
+        XCTAssertEqual(reread.windows.first?.file, file)
+        XCTAssertFalse(reread.running)
+        XCTAssertFalse(reread.openedForSetup(launch: date.addingTimeInterval(1), observedSetupLaunch: nil))
     }
 
     func testMissingAndInvalidStateAreDistinguished() throws {
@@ -31,8 +62,70 @@ final class WordMonitorTests: XCTestCase {
         try await checkMonitor(state: Data(#"{"pending":true}"#.utf8))
     }
 
+    func testPlannedSessionSuppressesEditorRelaunchAfterBoot() async throws {
+        let sessions = sandbox.appendingPathComponent("Sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: false)
+        let host = PlannedHost(generation: UUID(), launch: Date(), pid: 22, windows: [])
+        try PlannedSession(version: 1, hosts: [Office.word.rawValue: host]).write(sessions)
+        try await checkMonitor(state: Data(#"{"pending":false}"#.utf8))
+    }
+
+    func testPartialResumeSuppressesPriorBootReplayOfReceiptedEditor() async throws {
+        try await checkReceiptedEditor(pendingOutlook: true)
+    }
+
+    func testOutstandingOutlookWorkSuppressesPriorBootReplayOfReceiptedEditor() async throws {
+        try await checkReceiptedEditor(outstandingOutlook: true)
+    }
+
+    func testLegacyPendingWordSurvivesCompletedModernReceipt() async throws {
+        try await checkReceiptedEditor(pendingLegacyWord: true)
+    }
+
+    private func checkReceiptedEditor(pendingOutlook: Bool = false, outstandingOutlook: Bool = false,
+                                      pendingLegacyWord: Bool = false) async throws {
+        let generation = UUID()
+        let priorLaunch = Date(timeIntervalSinceReferenceDate: 23)
+        let restored = PlannedHost(generation: generation, launch: priorLaunch, pid: 22,
+                                   windows: [], resumedLaunch: priorLaunch)
+        let pending = PlannedHost(generation: generation, launch: priorLaunch, pid: 24, windows: [])
+        let sessions = sandbox.appendingPathComponent("Sessions")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: false)
+        let hosts = [Office.word.rawValue: restored, Office.outlook.rawValue: pendingOutlook ? pending : restored]
+        try PlannedSession(version: 1, hosts: hosts, outstandingOutlook: outstandingOutlook ? [pending] : nil).write(sessions)
+        let state = try JSONSerialization.data(withJSONObject: ["pending": pendingLegacyWord])
+        try await checkMonitor(state: state, expectOriginalHistory: pendingLegacyWord)
+    }
+
     func testCorruptSessionDoesNotTriggerAutomaticRestore() async throws {
         try await checkMonitor(state: Data("broken".utf8))
+    }
+
+    @MainActor
+    func testFirstAutomaticRestoreExcludesTheFirstPlannedQuit() async throws {
+        try XCTSkipUnless(AXIsProcessTrusted(), "Running the native monitor requires Accessibility.")
+        let folder = sandbox.appendingPathComponent("Monitor")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let sessions = sandbox.appendingPathComponent("Sessions")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sessions.path))
+        let expected = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(UUID().uuidString + ".docx").absoluteString
+        try JSONSerialization.data(withJSONObject: [
+            "boot": "previous-boot", "launch": 0, "running": true, "windows": [["file": expected]]
+        ]).write(to: folder.appendingPathComponent(Office.word.rawValue + ".json"))
+        var restored = false
+        let task = Task {
+            try await watch(folder, wordRoot: sandbox.appendingPathComponent("Word")) { snapshot in
+                XCTAssertEqual(Array(snapshot.apps.keys), [Office.word.rawValue])
+                XCTAssertEqual(snapshot.apps[Office.word.rawValue]?.first?.file?.absoluteString, expected)
+                XCTAssertNil(try WordCommandLock(sessions), "A concurrent Quit must wait for this restore.")
+                restored = true
+            }
+        }
+        for _ in 0..<100 where !restored { try await Task.sleep(nanoseconds: 50_000_000) }
+        task.cancel()
+        do { try await task.value } catch is CancellationError { }
+        XCTAssertTrue(restored)
     }
 
     func testLaterShutdownOfResumedProcessRetainsWindowHistory() async throws {
@@ -60,7 +153,7 @@ final class WordMonitorTests: XCTestCase {
         XCTAssertEqual(query.terminationStatus, 0)
         let bytes = try JSONSerialization.data(withJSONObject: [
             "boot": boot, "launch": launch.timeIntervalSinceReferenceDate, "running": true,
-            "windows": [["file": sandbox.appendingPathComponent("missing.docx").absoluteString]]
+            "windows": [["file": FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(UUID().uuidString + ".docx").absoluteString]]
         ])
         let history = folder.appendingPathComponent("com.microsoft.Word.json")
         try bytes.write(to: history)
@@ -68,7 +161,7 @@ final class WordMonitorTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: history), bytes, "A later shutdown must still receive the normal grace period.")
     }
 
-    private func checkMonitor(state: Data) async throws {
+    private func checkMonitor(state: Data, expectOriginalHistory: Bool = true) async throws {
         try XCTSkipUnless(AXIsProcessTrusted(), "Running the native monitor requires Accessibility.")
         let folder = sandbox.appendingPathComponent("Monitor")
         let session = sandbox.appendingPathComponent("Word")
@@ -80,11 +173,11 @@ final class WordMonitorTests: XCTestCase {
         // The synthetic target never exists, even if the guard regresses.
         let bytes = try JSONSerialization.data(withJSONObject: [
             "boot": "previous-boot", "launch": 0, "running": true,
-            "windows": [["file": sandbox.appendingPathComponent("missing.docx").absoluteString]]
+            "windows": [["file": FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(UUID().uuidString + ".docx").absoluteString]]
         ])
         try bytes.write(to: prior)
         try await observeOnePass(folder: folder, session: session)
-        XCTAssertEqual(try Data(contentsOf: prior), bytes)
+        if expectOriginalHistory { XCTAssertEqual(try Data(contentsOf: prior), bytes) }
         let backup = folder.appendingPathComponent("com.microsoft.Word-before-restore.json")
         XCTAssertFalse(FileManager.default.fileExists(atPath: backup.path))
     }
@@ -97,7 +190,11 @@ final class WordMonitorTests: XCTestCase {
             "boot": "previous-boot", "launch": 0, "windows": [], "running": true
         ])
         try sentinel.write(to: completed, options: .atomic)
-        let task = Task { try await watch(folder, wordRoot: session) }
+        let task = Task {
+            try await watch(folder, wordRoot: session) { _ in
+                XCTFail("Automatic replay ran during this suppression check")
+            }
+        }
         var observed = false
         for _ in 0..<120 {
             if let data = try? Data(contentsOf: completed), data != sentinel {

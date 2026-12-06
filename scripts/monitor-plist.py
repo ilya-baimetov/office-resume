@@ -9,7 +9,7 @@ if len(sys.argv) != 2:
 binary = Path(sys.argv[1]).resolve(strict=True)
 if not binary.is_file() or not os.access(binary, os.X_OK):
     raise SystemExit("Expected the built office-resume executable")
-state = Path.home() / "Library/Application Support/Office Resume/Monitor"
+state = Path.home() / ".OfficeResume/Monitor"
 sys.stdout.buffer.write(plistlib.dumps({
     "Label": "local.office-resume.monitor",
     "ProgramArguments": [str(binary), "watch", str(state)],

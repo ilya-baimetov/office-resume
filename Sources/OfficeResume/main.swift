@@ -69,7 +69,11 @@ func documentURL(_ window: AXUIElement) -> URL? {
 }
 
 func record(_ window: AXUIElement) -> Window {
-    Window(file: documentURL(window),
+    record(window, file: documentURL(window))
+}
+
+func record(_ window: AXUIElement, file: URL?) -> Window {
+    Window(file: file,
            position: geometry(window, kAXPositionAttribute, .cgPoint, .zero),
            size: geometry(window, kAXSizeAttribute, .cgSize, .zero),
            minimized: attribute(window, kAXMinimizedAttribute) as? Bool)
@@ -161,6 +165,12 @@ func outlook(_ mode: String, file: URL) throws {
     guard let script = Bundle.module.url(forResource: "outlook", withExtension: "js") else {
         throw Failure("Missing Outlook adapter")
     }
+    if mode == "restore" {
+        for recovered in try recoverOutlookDraftText(from: file) {
+            print("Recovered draft text: " + recovered.path)
+        }
+    }
+    let outlookProcess = Office.outlook.running
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
     process.arguments = ["-l", "JavaScript", script.path, mode, file.path]
@@ -171,9 +181,11 @@ func outlook(_ mode: String, file: URL) throws {
     process.waitUntilExit()
     guard process.terminationStatus == 0 else { throw Failure("Outlook automation failed") }
     if mode == "capture" {
-        let result = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        guard let windows = result?["windows"] as? [[String: Any]] else { throw Failure("Invalid Outlook result") }
-        try data.write(to: file, options: .withoutOverwriting)
+        guard var result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let entries = result["windows"] as? [[String: Any]] else { throw Failure("Invalid Outlook result") }
+        let windows = captureOutlookDraftText(entries, process: outlookProcess)
+        result["windows"] = windows
+        try JSONSerialization.data(withJSONObject: result).write(to: file, options: .withoutOverwriting)
         print("Captured Outlook windows by kind:", Dictionary(grouping: windows, by: { $0["kind"] as? String ?? "unresolved" }).mapValues { $0.count })
     } else {
         let result = try JSONSerialization.jsonObject(with: data) as? [String: Int]
@@ -185,43 +197,21 @@ func outlook(_ mode: String, file: URL) throws {
     }
 }
 
-func run() async throws {
-    let args = Array(CommandLine.arguments.dropFirst())
-    switch args.first {
-    case "setup-word" where args.count == 1:
-        try await setupWord()
-    case "quit-office" where args.count == 1, "resume-office" where args.count == 1, "probe-word-capture" where args.count == 1:
-        try await wordCommand(args[0])
-    case "watch" where args.count == 2:
-        try await watch(URL(fileURLWithPath: args[1], isDirectory: true))
-    case "probe" where args.count == 1:
-        print("Accessibility trusted: \(AXIsProcessTrusted())")
-        report(snapshot())
-        for app in Office.allCases {
-            guard let process = app.running else { continue }
-            let target = NSAppleEventDescriptor(processIdentifier: process.processIdentifier)
-            let status = AEDeterminePermissionToAutomateTarget(target.aeDesc, typeWildCard, typeWildCard, false)
-            print("\(app) Automation preflight: \(status)")
-        }
-    case "capture-outlook" where args.count == 2, "restore-outlook" where args.count == 2:
-        try outlook(args[0] == "capture-outlook" ? "capture" : "restore", file: URL(fileURLWithPath: args[1]))
-    case "capture" where args.count == 2:
-        let state = snapshot()
-        report(state)
-        guard !state.apps.isEmpty else { throw Failure("No accessible Office session") }
-        let destination = URL(fileURLWithPath: args[1])
-        let data = try JSONEncoder().encode(state)
-        // Do not replace an earlier checkpoint with an empty or incomplete observation.
-        try data.write(to: destination, options: .withoutOverwriting)
-        print("Wrote window metadata. Unsaved content and Outlook drafts require separate capture.")
-    case "restore" where args.count == 2:
-        let data = try Data(contentsOf: URL(fileURLWithPath: args[1]))
-        try await restore(JSONDecoder().decode(Snapshot.self, from: data))
-    default:
-        throw Failure("Usage: office-resume setup-word | quit-office | resume-office | probe-word-capture | watch STATE-DIRECTORY | probe | capture NEW-FILE.json | restore FILE.json | capture-outlook NEW-FILE.json | restore-outlook FILE.json")
-    }
-}
-
 umask(0o077)
-do { try await run() }
+#if OFFICE_RESUME_TEST_DRIVER
+do { try await runDiagnosticDriver() }
 catch { FileHandle.standardError.write(Data((error.localizedDescription + "\n").utf8)); exit(1) }
+#else
+// Setup launches the signed app briefly so Service Management sees its owner.
+if ProcessInfo.processInfo.environment["OFFICE_RESUME_REMOVE_LOGIN_ITEM"] == "1" {
+    do { try OpenAtLogin.removeRegistration(); exit(0) }
+    catch { FileHandle.standardError.write(Data(error.localizedDescription.utf8)); exit(1) }
+}
+MainActor.assumeIsolated {
+    let application = NSApplication.shared
+    let menuController = OfficeMenuController()
+    application.setActivationPolicy(.accessory)
+    application.delegate = menuController
+    withExtendedLifetime(menuController) { application.run() }
+}
+#endif

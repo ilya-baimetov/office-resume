@@ -91,6 +91,17 @@ Public Sub OfficeResumeCaptureSession()
     checkHost count
     require callBridge("commit", request & vbLf & CStr(count)) = "OK", "publication failed"
     If mode = "quit" Then
+        ' Mac Word can ignore Application.Quit while servicing a macro Apple event.
+        ' Close only the verified document objects, before returning to the event loop.
+        For i = count To 1 Step -1
+            context = names(i)
+            require Documents.Count = i, "document inventory changed during quit"
+            require StrComp(xml(i), docs(i).WordOpenXML, vbBinaryCompare) = 0, "document changed during quit"
+            docs(i).Close SaveChanges:=wdDoNotSaveChanges
+        Next i
+        require Documents.Count = 0, "Word still has open documents"
+        response = callBridge("closedDocuments", request)
+        require response = "OK", "document closure was not acknowledged"
         Application.Quit SaveChanges:=wdDoNotSaveChanges
     End If
     busy = False

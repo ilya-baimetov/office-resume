@@ -1,57 +1,60 @@
 ---
 id: 1
-type: story
-title: Quit and resume edited and untitled Word documents
-parent: epic-resume-documents-after-relaunch
+type: "story"
+title: "Quit and resume edited and untitled Word documents"
 covers: ["E01-REQ-01", "E01-REQ-02", "E01-REQ-03", "E01-REQ-04", "E01-REQ-05", "E01-REQ-06"]
 okrs: ["OKR-1", "OKR-2"]
 invariants: ["INV-1", "INV-3", "INV-4", "INV-5", "INV-6"]
 context: ["_bmad-output/initiative-office-resume/tickets/epic-resume-documents-after-relaunch/epic-resume-documents-after-relaunch.md", "_bmad-output/initiative-office-resume/prd-office-resume/prd-office-resume.md"]
 after: []
-refined: true
 hitl: true
-risk: high
+risk: "high"
+parent: "epic-resume-documents-after-relaunch"
+refined: true
 ---
 
 # Quit and resume edited and untitled Word documents
 
-## Description
-
-With only Word running, the user selects **Quit Office**, then **Resume Office** in the same login session. A tester verifies both documents in native Word using disposable files.
+Save edited named Word documents to their originals and bring back editable untitled work.
 
 ## Requirements
 
-- **E01-REQ-01 — Capture final edits.** When the user selects Quit Office, Office Resume shall capture the final edit in both documents before requesting Word to quit.
-- **E01-REQ-02 — Prompt-free quit.** After capture succeeds, Office Resume shall quit Word without a save, filename or confirmation prompt.
-- **E01-REQ-03 — Editable resume.** When the user selects Resume Office, Office Resume shall restore both editable windows with their respective final text and formatting.
-- **E01-REQ-04 — Incomplete capture.** IF either capture fails, THEN Office Resume shall leave Word running.
-- **E01-REQ-04 — Incomplete capture.** IF either capture fails, THEN Office Resume shall retain the previous complete checkpoint.
-- **E01-REQ-04 — Incomplete capture.** IF either capture fails, THEN Office Resume shall identify the unresolved document.
-- **E01-REQ-05 (OKR-1)** After resume, the tester shall compare each Word window with its pre-quit fixture.
-- **E01-REQ-06 (OKR-2)** During quit and resume, the tester shall record action and prompt counts.
-
-## Invariants & Boundaries
-
-INV-1 preserves newer work. INV-3 makes retry safe. INV-4 exposes unresolved items. INV-5 requires complete capture before quit. INV-6 keeps Word closed until Resume Office.
-
-This story covers one Word process and two document windows. Cross-app coordination, physical reboot and Outlook belong to later work.
+- **E01-REQ-01** — When the user selects Quit Office, Word shall save each changed named file to its original location.
+- **E01-REQ-02** — Office Resume shall recover as much editable untitled content as the host permits.
+- **E01-REQ-03** — When the user resumes, the recovered untitled window shall request a destination on its first Save.
+- **E01-REQ-04** — If a native save fails, Office Resume shall preserve successful named saves and leave the affected work open.
+- **E01-REQ-05** — The test shall compare final edits, native editability, original paths and window counts.
+- **E01-REQ-06** — The user shall complete the planned round trip with two menu actions and zero intervening prompts.
 
 ## Verification
 
-| Case | Action | Pass condition |
+| Case | Action | Expected result |
 |---|---|---|
-| Final edit | In a disposable Word session, save a named DOCX with baseline text. Create a second, never-saved document. Type a different bold marker in each. Immediately select Quit Office without saving either, enabling a per-document checkpoint, or waiting for a timer. | Word exits. No question or filename dialog appears. Word stays closed until Resume Office. |
-| Native resume | Select Resume Office once. Inspect both windows, type another character in each, and compare placement on the same display configuration. | Each window contains its own final marker in bold and accepts the new character. Each returns to its recorded position. Across the two commands, record two actions and zero prompts. |
-| Retry | Select Resume Office again with the recovered windows still open. | The same two windows remain open, including the characters typed after resume. |
-| Partial capture | Start from a known good checkpoint. Edit both fixtures again. Make capture of the second fixture fail, then select Quit Office. | Word stays open with both edits intact. The failed document is identified. The previous complete session remains recoverable. |
-| Newer original | After quit and before resume, place a distinguishably newer version at the named fixture’s original path. | Resume preserves the newer file. The user can identify what was recovered or which item remains unresolved. |
+| Named original | Open a clean file alongside an edited file containing a bold paragraph and a primary header. Quit and resume. | Inspect the original on disk after quit. Both saved files reopen at their original paths and recorded positions. |
+| Untitled | Create a never-saved file containing a bold paragraph and a primary header. Resume from the saved session. | Edit the recovered content. The first ⌘S opens the native Save dialog. Cancel leaves the file pathless. |
+| Partial transfer | Interrupt an untitled transfer after recovering some editable content. | Keep the earlier named save. Resume the available untitled content directly without a separate report. |
+| Retry and conflict | Change a named original while the app is closed. After resume make another edit and select Resume again. | Keep the newer file and the subsequent live edit. Verify the window count and absence of duplicate recovered copies. |
+| Word template | Compare the attached template before quit and after resume. Remove the transfer file. | The template matches, the recovered document remains editable and its next Save still requests a destination. |
 
-Record macOS and Word versions, prompt count, missing or duplicate windows, and the native result per case. A package export or simulated host callback alone cannot pass the round trip.
+Run native checks in the existing macOS login with disposable fixtures. Record host versions, observed prompts (OKR-2), missing or duplicate items and editable content (OKR-1).
+
+Decision: 2026-12-05. This story supersedes the former all-or-nothing Word acceptance contract. The existing build plan preserves historical VBA experiments. Completion requires the current menu app and native adapters.
+
+## Installed menu evidence, December 5, 2026
+
+On macOS 27.2.1 with Office 16.119, the installed 0.3.9 (12) menu ran Quit Office and Resume Office with all four hosts open. Both named Word files reopened at their original paths. The dirty DOCX on disk contained the final bold paragraph and primary header after quit. The clean DOCX retained its checksum until the test edited it externally while Word was closed. Resume opened that newer version. The untitled document retained its bold body, primary header and original attached template. Its transfer file was gone. Its first ⌘S opened Save and Cancel left it pathless.
+
+| Host | Native result | Windows and prompts |
+|---|---|---|
+| Word | A later edit in the pathless document survived repeated Resume. | All three document frames matched. Zero missing or duplicate documents and zero observed Office prompts. |
+| Excel | Three fixtures and the pre-existing OneDrive workbook reopened. The pathless workbook recalculated after a further edit. ⌘S opened Save. | Four workbooks, zero missing or duplicates. Two named fixture windows reopened at the available width of 1876 pixels. Build 12 expected the original 1920 pixels and reported the mismatch. |
+| PowerPoint | The edited shape and second slide survived. A subsequent edit survived retry. ⌘S opened Save. | All three frames matched, with zero missing or duplicate presentations. |
+| Outlook | Both previously open main views returned. No compose window was open in this run. | Two views with matching frames. |
+
+The four processes exited before Resume. The three dirty editor originals contained their final edits and all three clean fixture checksums matched before the external Word edit. The installed 0.3.10 (13) update then completed Resume against the same live session and verified Excel's available-screen layout. The installed menu binaries had CDHashes `b6b84ca2e2fde40f4b3e842315881989555acc05` for build 12 and `e68df33ac2924fa269062f0ab8adfb1c71ab686d` for build 13.
+
+The observers recorded zero prompt appearances for every host. They sampled both process lifetimes and recorded intervening system input, 70 incomplete Word samples, 28 Excel, 18 PowerPoint and 13 Outlook. Four visible Excel windows and one PowerPoint window remained unidentified during those gaps. Unattended, gap-free prompt acceptance remains open. The intentional first-save checks ran afterward. [Prompt observer](../../../../../scripts/observe-word-prompts.swift)
 
 ## References
 
-[Editor epic requirements](../epic-resume-documents-after-relaunch.md#requirements) · [Planned restart actions](../../../prd-office-resume/prd-office-resume.md#planned-restart-actions)
-
-## Notes
-
-High impact if wrong: quitting could discard the only copy of an unsaved edit. Also interrupt checkpoint writing and verify the previous complete session is readable. Run native quit tests in an isolated session containing only disposable work.
+[Parent epic](../epic-resume-documents-after-relaunch.md) · [Product requirements](../../../prd-office-resume/prd-office-resume.md#planned-restart-actions)

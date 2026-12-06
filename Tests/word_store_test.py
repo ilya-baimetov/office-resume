@@ -11,7 +11,11 @@ from unittest.mock import patch
 from xml.etree import ElementTree as ET
 
 RESOURCES = Path(__file__).resolve().parents[1] / "Sources/OfficeResume/Resources"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from profile_scratch import temporary_root
+
 sys.path.insert(0, str(RESOURCES))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "AddIn/Reference"))
 import word_store as ws
 
 
@@ -31,7 +35,7 @@ def capture(ordinal, name, path="", marker="marker", saved=None):
 
 class GenerationTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(dir=temporary_root())
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.owner = patch.dict(os.environ, {"OFFICE_RESUME_WORD_OWNER": str(os.getpid())})
@@ -145,6 +149,21 @@ class GenerationTest(unittest.TestCase):
             self.assertEqual(ws.get_json(complete.state)["previous"], old.request)
             self.assertEqual([self.marker(complete, n) for n in (1, 2, 3)],
                              ["latest edit", "new work", "unsaved latest"])
+
+    def test_document_closure_requires_current_committed_quit(self):
+        early = self.new()
+        with self.assertRaisesRegex(ValueError, "current committed quit"):
+            early.execute("closed-documents", "")
+        self.assertFalse((early.request_dir / "closed").exists())
+        committed = self.new()
+        committed.execute("stage", capture(1, "Document1"))
+        committed.execute("commit", "1")
+        self.assertEqual(committed.execute("closed-documents", ""), "OK")
+        self.assertEqual((committed.request_dir / "closed").read_text(), committed.request)
+        probe = self.new("probe")
+        with self.assertRaisesRegex(ValueError, "current committed quit"):
+            probe.execute("closed-documents", "")
+        self.assertFalse((probe.request_dir / "closed").exists())
 
     def test_frames_match_swift_resume_bounds(self):
         for index, value in [(3, "-100000"), (4, "100000"), (5, "100000"), (6, "100001"),
@@ -317,7 +336,7 @@ class GenerationTest(unittest.TestCase):
                 ("stage", capture(1, "Résumé", marker="é"), "OK"), ("commit", "1", "OK"),
                 ("cancel", "", "OK")]:
             payload.write_text(body, encoding="utf-8")
-            result = subprocess.run([sys.executable, str(RESOURCES / "word_store.py"),
+            result = subprocess.run([sys.executable, str(Path(ws.__file__)),
                                      op, request, str(payload)], env=env,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)

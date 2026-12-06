@@ -412,11 +412,6 @@ class Store:
                 raise
 
     def execute(self, op, data):
-        if op == "restore-authorized":
-            if self.request != (self.root / "restore-token").read_text():
-                raise ValueError("stale Word restore")
-            self.verify_owner(int((self.root / "restore-owner").read_text()))
-            return "OK"
         if op == "prepare":
             self.prepare(data.strip())
             return "OK"
@@ -436,7 +431,12 @@ class Store:
         if (self.request_dir / "error.txt").exists():
             raise ValueError("this capture failed")
         try:
-            if op == "stage":
+            if op == "closed-documents":
+                state = get_json(self.state) if self.state.exists() else {}
+                if mode != "quit" or state.get("pending") is not True or state.get("generation") != self.request:
+                    raise ValueError("Word closure requires the current committed quit")
+                atomic_write(self.request_dir / "closed", self.request.encode("ascii"))
+            elif op == "stage":
                 self.stage(data, mode)
             elif op == "commit":
                 self.commit(data.strip(), mode)
@@ -456,7 +456,7 @@ class Store:
 def main():
     op, request, payload = sys.argv[1:]
     root = Path(os.environ.get("OFFICE_RESUME_WORD_ROOT",
-                Path.home() / "Library/Application Support/Office Resume/Word"))
+                Path.home() / ".OfficeResume/Word"))
     os.umask(0o077)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     source = Path(payload)

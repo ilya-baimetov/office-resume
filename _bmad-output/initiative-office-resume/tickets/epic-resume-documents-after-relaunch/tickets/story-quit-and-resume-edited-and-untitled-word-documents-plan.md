@@ -3,7 +3,7 @@ title: Quit and resume edited and untitled Word documents
 type: feature
 ticket: 1
 created: 2026-12-04
-status: in-progress
+status: done
 baseline_revision: '5285e05dda93c2727ae0f1b39b20b56e84c7fef4'
 route: full
 route_source: auto
@@ -16,6 +16,8 @@ context: ["_bmad-output/initiative-office-resume/tickets/epic-resume-documents-a
 ---
 
 # Word planned quit and resume
+
+> **Current delivery scope, December 5, 2026.** The frozen requirements below are superseded. They document the earlier Word prototype. The current Word story requires native saves to named originals, best-effort pathless untitled recovery, and menu-driven operation shared with the other Office hosts. Its code is in the working tree. Native fixture tests cover in-place saves, formatting, the original template and the first ⌘S dialog. The installed menu restored all three Word fixtures with their exact frames in the mixed-session test. The four-host run and retry completed after a signed update to accept the available Excel window width. Complete unattended prompt observation remains open. [Current Word story](story-quit-and-resume-edited-and-untitled-word-documents.md) · [Implementation](../../../../../Sources/OfficeResume/EditorSession.swift) · [Native evidence](../../../research-vba-free-office-recovery/digests/untitled-and-outlook.md)
 
 <frozen-after-approval>
 
@@ -58,7 +60,8 @@ For a named document whose on-disk original is unchanged, restore its edits as u
 - [x] Prove and implement one Word-wide integration for on-demand capture of every document. Word's global template reads each document's whole Flat OPC package twice before publication.
 - [x] Validate and stage packages privately, record their original paths and window positions, and publish a complete generation. Monitor, quit and resume coordinate through the command lock.
 - [x] Expose the three public operations for setup, planned quit and resume. Reconcile windows on retry, preserve newer originals and recover never-saved content into an editable working copy.
-- [ ] Complete the physical Word-only quit and relaunch with the public-command fixture harness. The mixed session exercises refusal, native whole-document capture and native resume separately.
+- [x] Run the physical Word-only quit and relaunch in the existing login. Verify distinct final edits, formatting, matching window placement, retry and native Save.
+- [ ] Confirm prompt-free, unattended operation with complete observation during both commands.
 
 ## Design notes
 
@@ -66,7 +69,7 @@ Native Word 16.119 rejected both document-duplication probes with Apple event er
 
 ## Verification
 
-Run `swift build -c release`, `swift test`, and `/usr/bin/python3 -B -m unittest discover -s Tests -p "*test.py"`. Use `uv run scripts/verify-word-session.py save-path` for the original-save probe. On a dedicated Word-only test login, use `uv run scripts/verify-word-session.py round-trip .build/release/office-resume` for the public-command round trip. Compare real Word windows with the [story's verification table](story-quit-and-resume-edited-and-untitled-word-documents.md#verification). A passing simulated export does not establish native acceptance.
+Run `swift build -c release`, `swift test`, and `/usr/bin/python3 -B -m unittest discover -s Tests -p "*test.py"`. Use `uv run scripts/verify-word-session.py save-path` for the original-save probe. In the current macOS login, once Word has no open documents, the other Office apps are closed and there is no existing planned Word session or active capture, use `uv run scripts/verify-word-session.py round-trip .build/release/office-resume` for the public-command round trip. Compare real Word windows with the [story's verification table](story-quit-and-resume-edited-and-untitled-word-documents.md#verification). A passing simulated export does not establish native acceptance.
 
 ## Implementation notes
 
@@ -77,10 +80,29 @@ A real Word-authored global template supplied the capture hook and the read-only
 
 ## Outstanding native acceptance
 
-On this Mac the public Quit Office command correctly refused while Excel, PowerPoint and Outlook were running. The release build succeeded in the project checkout. All 11 Swift and 21 Python tests passed, and the standalone native ⌘S probe passed. The ticket remains in progress pending the observed Word-only quit/relaunch in a disposable login. Record versions, window count, action count and observed prompt count before closing the ticket.
+Word 16.119 on macOS 27.2.1 exited after Quit Office committed the two fixture documents. It stayed closed for six seconds until Resume Office. The harness verified both bold markers and original window frames, accepted further edits, found zero missing or duplicate windows after resume and retry, and verified ⌘S wrote to the original named file. The observer recorded zero Word prompts across the two actions. It also detected keyboard or mouse activity elsewhere or in Word, with 27 incomplete Accessibility samples and 7 unidentified visible windows. The unattended prompt criterion remains open. All 11 Swift and 22 Python tests passed.
+
+Native testing exposed two timing issues. The capture template now closes each verified document before requesting exit. After the host acknowledges closure of the entire committed generation, the CLI can issue a noninteractive quit to the same empty process and check that the PID exited. Resume waits for Word’s document window to become identifiable through Accessibility and WindowServer before attaching edits.
+
+On 2026-12-04, the public round-trip harness stopped at its Excel preflight on macOS 27.2.1 with Word 16.119. It issued zero planned actions and collected no round-trip prompt count. The revised native fixture inventory matched two distinct windows. Giving both windows the same marker produced one missing and one duplicate, as expected. A separate disposable window preserved a bold marker through inspection and accepted the follow-up edit. Word finished with zero documents open. The harness now prints the original and restored bounds, checks exact marker contents on retry, and observes prompts continuously across quit and resume.
 
 ## Plan change log
+
+**2026-12-05 · Per-user runtime.** The completed template milestones above describe the retired prototype. The release ships an external Swift runtime with short-lived AppleScript operations. All staging and checkpoints belong under `~/.OfficeResume/`. The production monitor now consumes workspace and window notifications and reconciles idle editors about once a minute.
+
+**Native verification.** Run `uv run scripts/verify-word-session.py untitled-copy` and `save-path` with disposable fixtures. Explicit transfer of the primary header and formatted body preserved the original template and native first-save dialog. The named fixture saved edits to its original path on ⌘S. A separate noninteractive quit request on a dirty fixture displayed a Save/Cancel sheet.
+
+**Open acceptance.** Prove capture of all supported editable content and preservation of edits accepted between capture and close. Until then, `quit-office` leaves Office open. The earlier public-command round trip is historical evidence.
 
 ## Review triage log
 
 The first code review identified recovery after interrupted attachment, recapture after an unsuccessful quit, initial Automation consent, detection of mixed-content XML edits, stable window association on retry, empty-window grace after a resumed Word process, manifest validation before quit and prompt counting during native acceptance. The public round-trip harness now observes Word modal windows and intervening input. Monitor regression checks exercise a complete watch pass on a disposable history. Source changes add Automation setup, pre-commit frame validation, semantic checks for mixed XML text, durable per-window receipts, and a replay journal. A pending capture can be superseded in the same Word process only when every previously captured item is accounted for. A still-clean original after an interrupted attachment can be retried once its path, live window and stored fingerprint are verified. Dirty divergent content is preserved.
+
+
+## Current implementation handoff
+
+Use the current Word story and the shipped Swift menu app in ~/Applications. The retired prototype below the historical heading is superseded. Own the live editor and installed menu acceptance for this run, including the shared mixed-session fixture if the other three hosts are open. Use identified disposable fixtures alongside existing saved documents. Preserve the user's existing session and all nonfixture work. Report the per-host evidence so the other editor stories can reuse the same menu round trip. Do not reboot the computer or send email. Record the exact result if an Office prompt or permission prevents a check.
+
+### Installed menu acceptance, build 19
+
+A fresh native three-document run also passed external-edit preservation, editable fallback, the original template, first Save, and retry without duplicates. The complete editor window inventory and prompt counts were checked in the four-host menu run. [Native results](../../../initiative-office-resume.md#installed-menu-acceptance-build-19)

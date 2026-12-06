@@ -1,0 +1,3 @@
+Named: live window rebound to private DOCX; close saved late bold text and header; original hash unchanged.
+Untitled: live window rebound to private DOCX; close saved late bold text and header; original hash unchanged.
+Direct close of a named document: late edit in original = True ; requested destination retained sentinel = True

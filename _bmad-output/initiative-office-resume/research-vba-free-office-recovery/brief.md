@@ -1,0 +1,3 @@
+# Research question
+
+Can a per-user Swift service preserve the complete editing session across a planned Office or macOS restart using VBA-free APIs? Include named, dirty and untitled Word, Excel and PowerPoint documents and editable unsent Outlook drafts. Keep app-owned files under `~/.OfficeResume`, preserve original-path and first-save behavior, and avoid administrator access and intermediate prompts. Compare native Apple events, on-demand Office.js, and mailbox-backed drafts. Test whether host-native save-on-close can cover an edit accepted after preparation. Explicitly account for an interrupted four-host operation, native-file identity and protected data.

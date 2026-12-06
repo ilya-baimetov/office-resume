@@ -1,0 +1,14 @@
+[[entry]]
+id = 1
+type = "story"
+title = "Resume Outlook windows and unfinished replies"
+description = "Restore the same unsent compose items and captured Outlook views in the correct account."
+verify = "Compare the reopened unsent reply, standalone draft and main views with their original mailbox items, conversation, recipients, body and attachment bytes. Quit Outlook with every draft verified in Drafts and retry a failed compose reopen."
+covers = ["E02-REQ-01", "E02-REQ-02", "E02-REQ-03"]
+okrs = ["OKR-1", "OKR-2"]
+invariants = ["INV-1", "INV-2", "INV-3", "INV-4", "INV-5", "INV-6"]
+context = ["_bmad-output/initiative-office-resume/tickets/epic-resume-outlook-work/epic-resume-outlook-work.md", "_bmad-output/initiative-office-resume/prd-office-resume/prd-office-resume.md", "_bmad-output/initiative-office-resume/architecture-office-resume/architecture-office-resume.md"]
+after = []
+hitl = true
+risk = "high"
+refine = true

@@ -1,0 +1,126 @@
+import XCTest
+@testable import OfficeResume
+
+final class EditorReconciliationTests: XCTestCase {
+    func testReturnedObjectSelectsOnlyItsNewPathlessDocument() throws {
+        let unrelated = EditorDocument(name: "Presentation1", path: "", saved: false)
+        let created = EditorDocument(name: "Presentation2", path: "", saved: false)
+        let named = EditorDocument(name: created.name, path: "/fixture.pptx", saved: true)
+        XCTAssertNil(try createdEditorDocument(created.name, excluding: [], in: [unrelated, named]))
+        XCTAssertEqual(try createdEditorDocument(created.name, excluding: [], in: [unrelated, named, created]), created)
+        XCTAssertThrowsError(try createdEditorDocument(created.name, excluding: [created.name], in: [created]))
+        XCTAssertThrowsError(try createdEditorDocument(created.name, excluding: [], in: [created, created]))
+    }
+
+    func testExcelTemplateRequiresExactPrivateBasenameAndNumericNativeSuffix() throws {
+        let template = URL(fileURLWithPath: "/fixtures/Restore-717EFBAA-072F-45D6-87CB-72B6941FB41F.xltx")
+        let stem = template.deletingPathExtension().lastPathComponent
+        let valid = EditorDocument(name: stem + "3", path: "", saved: false)
+        let unrelated = EditorDocument(name: "Book1", path: "", saved: false)
+        let prefixOnly = EditorDocument(name: stem + "3 (copy)", path: "", saved: false)
+        XCTAssertNil(try templateWorkbook(file: template, before: [], live: [unrelated, prefixOnly]))
+        XCTAssertNil(try templateWorkbook(file: template, before: [valid.name], live: [valid]))
+        XCTAssertEqual(try templateWorkbook(file: template, before: [], live: [unrelated, valid]), valid)
+        XCTAssertThrowsError(try templateWorkbook(file: template, before: [], live: [valid, EditorDocument(name: stem + "4", path: "", saved: false)]))
+    }
+
+    func testOverlappingExcelWindowsRequireAUniquePathlessWorkbookAndAXTitle() throws {
+        let file = URL(fileURLWithPath: "/fixtures/Restore-781E9B48-887C-45C5-A956-2B6429AE27CA.xltx")
+        let name = file.deletingPathExtension().lastPathComponent + "1"
+        let restored = EditorDocument(name: name, path: "", saved: false)
+        let other = EditorDocument(name: "Book1", path: "", saved: true)
+        // No window number is available for any of the three identical frames.
+        func matches(_ documents: [EditorDocument], _ titles: [String?], before: [String]? = ["untitled:Book1"],
+                     recorded: String? = nil, captions: [String]? = nil) throws -> [Int] {
+            try templateWorkbookViewIndices(file: file, recordedName: recorded ?? name, beforeRestore: before,
+                                            live: documents, captions: captions ?? [name], pathlessTitles: titles)
+        }
+        XCTAssertEqual(try matches([other, restored], ["Book1", name, "Book2"]), [1])
+        XCTAssertEqual(try matches([restored], [name + ":2", name + ":1"], captions: [name + ":1", name + ":2"]), [1, 0])
+        XCTAssertThrowsError(try matches([restored], [name, name]))
+        XCTAssertThrowsError(try matches([restored], ["Other workbook"]))
+        XCTAssertThrowsError(try matches([restored], [name], before: nil))
+        XCTAssertThrowsError(try matches([restored], [name], before: ["untitled:" + name]))
+        XCTAssertThrowsError(try matches([restored], [name], recorded: "Book1"))
+        XCTAssertThrowsError(try matches([restored, restored], [name]))
+        let savedAs = EditorDocument(name: name, path: "/fixtures/Saved.xlsx", saved: true)
+        XCTAssertThrowsError(try matches([savedAs, other], [name]))
+    }
+
+    func testOnlyTheReferencedPrimaryMasterReceivesAUniqueHiddenShape() throws {
+        let temp = try officeTemporaryDirectory().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        func tool(_ bin: String, _ args: [String]) throws -> Data {
+            let task = Process(), pipe = Pipe()
+            task.executableURL = URL(fileURLWithPath: "/usr/bin/" + bin)
+            task.currentDirectoryURL = temp
+            task.arguments = args
+            task.standardOutput = pipe
+            try task.run()
+            let result = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            guard task.terminationStatus == 0 else { throw Failure("Could not construct template fixture") }
+            return result
+        }
+        let resources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/OfficeResume/Resources/EditorSeeds")
+        let fixture = temp.appendingPathComponent("original.pptx")
+        try FileManager.default.copyItem(at: resources.appendingPathComponent("blank.pptx"), to: fixture)
+        let first = "ppt/slideMasters/slideMaster1.xml", primary = "ppt/slideMasters/slideMaster2.xml"
+        let relationships = "ppt/_rels/presentation.xml.rels"
+        let oldMaster = try tool("unzip", ["-p", fixture.path, first])
+        let links = String(decoding: try tool("unzip", ["-p", fixture.path, relationships]), as: UTF8.self)
+        for (part, data) in [(primary, oldMaster), (relationships, Data(links.replacingOccurrences(of: "slideMaster1.xml", with: "slideMaster2.xml").utf8))] {
+            let url = temp.appendingPathComponent(part)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url)
+        }
+        _ = try tool("zip", ["-dq", fixture.path, relationships])
+        _ = try tool("zip", ["-q", fixture.path, primary, relationships])
+        let token = "123456781234123412341234567890ab"
+        let before = try Data(contentsOf: fixture), output = temp.appendingPathComponent("transfer.potx")
+        try editorTemplate(.powerpoint, package: fixture, output: output, staging: temp, marker: token)
+        XCTAssertEqual(before, try Data(contentsOf: fixture))
+        XCTAssertEqual(oldMaster, try tool("unzip", ["-p", output.path, first]))
+        let xml = try XMLDocument(data: tool("unzip", ["-p", output.path, primary]))
+        let shape = try XCTUnwrap(try xml.nodes(forXPath: "//*[local-name()='sp'][.//*[local-name()='cNvPr' and @name='OfficeResumeTransfer_\(token)' and @hidden='1']]").first)
+        XCTAssertEqual(try shape.nodes(forXPath: ".//*[local-name()='t']").first?.stringValue, token)
+    }
+
+    func testInterruptedReceiptRequiresItsOwnLiveWindow() throws {
+        let expected = LiveWindow(launch: 100, number: 81)
+        let unrelated = LiveWindow(launch: 100, number: 82)
+        func find(_ identity: LiveWindow) -> String? { identity == expected ? "owned window" : nil }
+        XCTAssertThrowsError(try confirmedEditorWindow(nil, find: find))
+        XCTAssertThrowsError(try confirmedEditorWindow(unrelated, find: find))
+        XCTAssertEqual(try confirmedEditorWindow(expected, find: find), "owned window")
+    }
+
+    func testRepeatReopensMissingOriginalAndKeepsAnExistingDirtyCopy() async throws {
+        let path = "/fixtures/one.xlsx"
+        let unrelated = EditorDocument(name: "one.xlsx", path: "/elsewhere/one.xlsx", saved: true)
+        let reopened = EditorDocument(name: "one.xlsx", path: path, saved: true)
+        var calls: [String] = []
+        let result = try await namedEditorDocument(path, live: [unrelated]) { calls.append($0); return reopened }
+        XCTAssertEqual(calls, [path])
+        XCTAssertEqual(result, reopened)
+        let dirty = EditorDocument(name: "one.xlsx", path: path, saved: false)
+        let retained = try await namedEditorDocument(path, live: [dirty]) { _ in XCTFail("Reopened an existing original"); return reopened }
+        XCTAssertEqual(retained, dirty)
+        do {
+            _ = try await namedEditorDocument(path, live: []) { _ in unrelated }
+            XCTFail("An unrelated workbook satisfied a reopen request")
+        } catch { }
+    }
+
+    func testAdditionalViewsRequireAnUnambiguousHostTarget() throws {
+        XCTAssertEqual(try untitledCaptionIndices(["Book1:1", "Book1:2"], titles: ["Book2", "Book1:2", "Book1:1"]), [2, 1])
+        XCTAssertThrowsError(try untitledCaptionIndices(["Book1:1", "Book1:2"], titles: ["Book1:1", "Book2"]))
+        XCTAssertThrowsError(try untitledCaptionIndices(["Book1", "Book1"], titles: ["Book1", "Book1"]))
+        XCTAssertTrue(try needsAdditionalUntitledView(.excel, captured: 2, live: 1))
+        XCTAssertFalse(try needsAdditionalUntitledView(.excel, captured: 2, live: 2))
+        XCTAssertThrowsError(try needsAdditionalUntitledView(.excel, captured: 2, live: 3))
+        XCTAssertThrowsError(try needsAdditionalUntitledView(.powerpoint, captured: 2, live: 1))
+    }
+}

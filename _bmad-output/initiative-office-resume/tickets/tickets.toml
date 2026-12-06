@@ -2,7 +2,7 @@
 id = 1
 slug = "epic-resume-documents-after-relaunch"
 title = "Resume documents after relaunch"
-description = "Word, Excel and PowerPoint reopen editable documents with their final pre-quit changes."
+description = "Save named originals in place and reopen the best available editable untitled content across Word, Excel and PowerPoint."
 covers = ["CAP-1"]
 okrs = ["OKR-1", "OKR-2"]
 
@@ -21,3 +21,7 @@ title = "Resume the whole session"
 description = "Quit Office and Resume Office restore the complete session across app relaunch or Mac login."
 covers = ["CAP-3"]
 okrs = ["OKR-1", "OKR-2"]
+after = [
+    { epic = 1, needs = "Capture and restore Word, Excel, and PowerPoint documents." },
+    { epic = 2, needs = "Capture and reopen Outlook drafts and windows." },
+]

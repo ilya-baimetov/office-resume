@@ -8,7 +8,7 @@ final class WordAttachmentTests: XCTestCase {
     private func restoredAttempt() throws -> AttachmentAttempt {
         let original = WindowReceipt(path: "/tmp/example.docx", window: window)
         let started = AttachmentAttempt(id: UUID(), target: original)
-        let journal = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let journal = try officeTemporaryDirectory().appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: journal) }
         try JSONEncoder().encode(started).write(to: journal, options: .withoutOverwriting)
         let resumed = try JSONDecoder().decode(AttachmentAttempt.self, from: Data(contentsOf: journal))

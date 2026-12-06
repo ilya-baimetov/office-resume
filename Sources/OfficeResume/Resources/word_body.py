@@ -179,6 +179,13 @@ def verify_live(captured, reply):
     size = os.stat(reply).st_size
     if not 0 < size <= MAX_EXPANDED:
         raise ValueError("invalid Word restore response length")
+    if zipfile.is_zipfile(reply):
+        with zipfile.ZipFile(reply) as exported, zipfile.ZipFile(captured) as expected:
+            package_names(exported)
+            if simple_body(ET.fromstring(exported.read(DOC))) != simple_body(ET.fromstring(expected.read(DOC))):
+                raise ValueError("live Word text, formatting or layout differs from the capture")
+        return
+    # Interrupted restores from earlier versions can carry a Flat OPC proof.
     with open(reply, "rb") as f:
         status = f.readline(512).rstrip(b"\r\n")
         if status != b"VERIFY":

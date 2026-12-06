@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleIdentifier</key><string>local.office-resume.app</string>
+    <key>CFBundleName</key><string>Office Resume</string>
+    <key>CFBundleDisplayName</key><string>Office Resume</string>
+    <key>CFBundleExecutable</key><string>OfficeResume</string>
+    <key>CFBundleIconFile</key><string>OfficeResume.icns</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleVersion</key><string>28</string>
+    <key>CFBundleShortVersionString</key><string>0.3.25</string>
+    <key>LSMinimumSystemVersion</key><string>13.0</string>
+    <key>LSUIElement</key><true/>
+    <key>LSMultipleInstancesProhibited</key><true/>
+    <key>NSAppleEventsUsageDescription</key><string>Office Resume uses Automation to restore your Office windows and documents.</string>
+</dict></plist>

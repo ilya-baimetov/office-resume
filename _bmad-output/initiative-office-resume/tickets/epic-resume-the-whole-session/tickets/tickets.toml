@@ -1,0 +1,29 @@
+[[entry]]
+id = 1
+type = "story"
+title = "Quit and resume a mixed Office session from the menu"
+description = "Save a mixed Office session with one menu action and restore its running applications and windows with one menu action."
+verify = "With all four apps open, use both menu actions, count prompts, verify all exits and compare the reopened inventory."
+covers = ["E03-REQ-01", "E03-REQ-02", "E03-REQ-03", "E03-REQ-05"]
+okrs = ["OKR-1", "OKR-2"]
+invariants = ["INV-1", "INV-2", "INV-3", "INV-4", "INV-5", "INV-6"]
+context = ["_bmad-output/initiative-office-resume/tickets/epic-resume-the-whole-session/epic-resume-the-whole-session.md", "_bmad-output/initiative-office-resume/prd-office-resume/prd-office-resume.md", "_bmad-output/initiative-office-resume/architecture-office-resume/architecture-office-resume.md"]
+after = ["1.1", "1.2", "1.3", "2.1"]
+hitl = true
+risk = "high"
+refine = true
+
+[[entry]]
+id = 2
+type = "story"
+title = "Resume the saved session after Mac login"
+description = "Resume an intentionally closed session after login and recover available work after an unplanned exit."
+verify = "After Quit Office, restart the Mac in the existing login. Observe suppression until Resume, then confirm repeated Resume creates no duplicates."
+covers = ["E03-REQ-01", "E03-REQ-03", "E03-REQ-04", "E03-REQ-05"]
+okrs = ["OKR-1", "OKR-2"]
+invariants = ["INV-1", "INV-2", "INV-3", "INV-4", "INV-5", "INV-6"]
+context = ["_bmad-output/initiative-office-resume/tickets/epic-resume-the-whole-session/epic-resume-the-whole-session.md", "_bmad-output/initiative-office-resume/prd-office-resume/prd-office-resume.md", "_bmad-output/initiative-office-resume/architecture-office-resume/architecture-office-resume.md"]
+after = [1]
+hitl = true
+risk = "high"
+refine = true

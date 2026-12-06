@@ -8,7 +8,7 @@ on userHome()
 end userHome
 
 on rootDir()
-    return my userHome() & "/Library/Application Support/Office Resume/Word/"
+    return my userHome() & "/.OfficeResume/Word/"
 end rootDir
 
 on readUTF8(p)
@@ -26,7 +26,7 @@ on storeCall(op, token, body)
     set tmp to missing value
     try
         set base to my rootDir()
-        set helper to my userHome() & "/Library/Application Scripts/com.microsoft.Word/OfficeResume/word_store.py"
+        set helper to my userHome() & "/.OfficeResume/Runtime/word_store.py"
         set tmp to base & "message-" & ((current application's NSUUID's UUID()'s UUIDString()) as text)
         my writeUTF8(body, tmp)
         set resultText to do shell script "OFFICE_RESUME_WORD_ROOT=" & quoted form of base & " PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 " & quoted form of helper & " " & quoted form of op & " " & quoted form of token & " " & quoted form of tmp
@@ -94,31 +94,10 @@ on commit(s)
     return my splitCall("commit", s)
 end commit
 
+on closedDocuments(token)
+    return my storeCall("closed-documents", token, "")
+end closedDocuments
+
 on recordFailure(s)
     return my splitCall("fail", s)
 end recordFailure
-
-on restoreRequest(ignored)
-    try
-        set token to my readUTF8(my rootDir() & "restore-token")
-        if my storeCall("restore-authorized", token, "") is not "OK" then return "ERROR No active resume command"
-        return my readUTF8(my rootDir() & "restore-request.txt")
-    on error msg
-        return "ERROR " & msg
-    end try
-end restoreRequest
-
-on restoreResult(s)
-    set token to my readUTF8(my rootDir() & "restore-token")
-    if my storeCall("restore-authorized", token, "") is not "OK" then return "ERROR No active resume command"
-    set n to offset of linefeed in s
-    if n is not 37 then return "ERROR Invalid restore response"
-    set attempt to text 1 thru 36 of s
-    set parsed to current application's NSUUID's alloc()'s initWithUUIDString:attempt
-    if parsed is missing value then return "ERROR Invalid restore response ID"
-    set requestRows to paragraphs of (my readUTF8(my rootDir() & "restore-request.txt"))
-    if (count of requestRows) is not 3 then return "ERROR Invalid restore request"
-    if (item 3 of requestRows) is not attempt then return "ERROR Stale restore response"
-    my writeUTF8(text (n + 1) thru -1 of s, my rootDir() & "restore-proof-" & attempt & ".txt")
-    return "OK"
-end restoreResult

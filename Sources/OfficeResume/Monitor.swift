@@ -1,11 +1,20 @@
 import AppKit
 import Darwin
 
-private struct History: Codable {
+struct History: Codable {
     let boot: String
     let launch: Date
-    let windows: [Window]
+    var windows: [Window]
     var running: Bool
+    var setupOnly: Bool?
+
+    func openedForSetup(launch date: Date, observedSetupLaunch: Date?) -> Bool {
+        launch == date ? setupOnly == true : observedSetupLaunch == date
+    }
+
+    func holdingSetupLaunch(boot: String, launch: Date) -> History {
+        History(boot: boot, launch: launch, windows: windows, running: false, setupOnly: true)
+    }
 }
 
 private func bootID() throws -> String {
@@ -17,8 +26,15 @@ private func bootID() throws -> String {
     return String(cString: bytes)
 }
 
+private func isPrivateRecoveryFile(_ url: URL?) -> Bool {
+    guard let url else { return false }
+    return url.standardizedFileURL.path.hasPrefix(officeSupportDirectory.standardizedFileURL.path + "/")
+}
+
 // Only identified local files can be resumed unattended. Other content stays in its own recovery adapter.
-func watch(_ directory: URL, wordRoot: URL = wordSessionRoot) async throws {
+@MainActor
+func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Office: Date] = [:],
+           restoreCheckpoint: (Snapshot) async throws -> Void = restore) async throws {
     guard AXIsProcessTrusted() else { throw Failure("Accessibility access is required for monitoring") }
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                             attributes: [.posixPermissions: 0o700])
@@ -30,30 +46,53 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot) async throws {
     var emptySince: [Office: Date] = [:]
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
-    while !Task.isCancelled {
-        for app in Office.allCases where app != .outlook {
+    let events = MonitorEvents()
+    defer { events.stop() }
+    for await _ in events.stream {
+        try Task.checkCancellation()
+        let pending = events.takePending()
+        for app in Office.allCases where pending.contains(app) {
             let file = directory.appendingPathComponent(app.rawValue + ".json")
             do {
+                let sessionsRoot = wordRoot.deletingLastPathComponent().appendingPathComponent("Sessions")
+                // The first planned Quit can create Sessions while an automatic restore awaits Office.
+                // Take the same lock even on a fresh profile, before sampling the current instance.
+                guard let coordinatorLock = try WordCommandLock(sessionsRoot) else { continue }
+                defer { withExtendedLifetime(coordinatorLock) {} }
                 let commandLock = app == .word ? try WordCommandLock(wordRoot) : nil
                 defer { withExtendedLifetime(commandLock) {} }
                 if app == .word && commandLock == nil { continue }
+                let process = app.running
+                events.track(app, process: process)
+                if try interruptedHost(app, in: sessionsRoot) != nil { continue }
+                let session = try PlannedSession.read(sessionsRoot)
+                let host = session?.hosts[app.rawValue]
+                if let host, host.resumedLaunch == nil { continue }
                 let planned = app == .word ? try wordMonitorState(wordRoot) : nil
                 if planned?.pending == true { continue }
                 let oldData = FileManager.default.fileExists(atPath: file.path) ? try Data(contentsOf: file) : nil
-                let old = try oldData.map { try JSONDecoder().decode(History.self, from: $0) }
-                let process = app.running
+                var old = try oldData.map { try JSONDecoder().decode(History.self, from: $0) }
+                old?.windows.removeAll { isPrivateRecoveryFile($0.file) }
                 let newBoot = old.map { $0.boot != boot } ?? false
                 let relaunched = process?.launchDate.map { old?.launch != $0 } ?? false
                 let explicitResume = process?.launchDate.map { date in
-                    planned?.resumedLaunch.map { abs($0 - date.timeIntervalSince1970) < 0.01 } ?? false
+                    (host?.resumedLaunch?.timeIntervalSince1970 ?? planned?.resumedLaunch).map { abs($0 - date.timeIntervalSince1970) < 0.01 } ?? false
                 } ?? false
-                if let prior = old, !prior.windows.isEmpty, !explicitResume,
+                let pendingSession = session?.hosts.values.contains { $0.resumedLaunch == nil } == true
+                    || session?.outstandingOutlook?.isEmpty == false
+                // A receipt is for one launch. While a sibling is pending, it must not
+                // authorize replay of a captured editor after a crash or another boot.
+                let holdReplay = pendingSession && (host != nil || newBoot)
+                let openedForSetup = process?.launchDate.map { date in
+                    old?.openedForSetup(launch: date, observedSetupLaunch: setupLaunches[app]) ?? false
+                } ?? false
+                if let prior = old, !prior.windows.isEmpty, !explicitResume, !holdReplay, !openedForSetup,
                    (newBoot && prior.running || process != nil && relaunched) {
                     let state = Snapshot(version: 1, captured: Date(), apps: [app.rawValue: prior.windows], failures: [:])
                     // Retain the pre-restore state, including files on temporarily missing volumes.
                     try encoder.encode(state).write(to: directory.appendingPathComponent(app.rawValue + "-before-restore.json"),
                                                     options: .atomic)
-                    do { try await restore(state) }
+                    do { try await restoreCheckpoint(state) }
                     catch { print("\(app): \(error.localizedDescription). Previous checkpoint retained.") }
                     guard let launch = app.running?.launchDate else {
                         let suspended = History(boot: boot, launch: prior.launch, windows: prior.windows, running: false)
@@ -73,10 +112,25 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot) async throws {
                     }
                     continue
                 }
-                let entries = try windows(process).map(record).filter { $0.file != nil }
+                let currentWindows = try windows(process)
+                events.update(app, windows: currentWindows)
+                let entries = currentWindows.compactMap { window -> Window? in
+                    guard let file = documentURL(window), !isPrivateRecoveryFile(file) else { return nil }
+                    return record(window, file: file)
+                }
+                // Opening an editor only to review permission must not replay or clear its prior files.
+                if openedForSetup, entries.isEmpty, let prior = old, !prior.windows.isEmpty {
+                    let held = prior.holdingSetupLaunch(boot: boot, launch: launch)
+                    let data = try encoder.encode(held)
+                    if data != oldData { try data.write(to: file, options: .atomic) }
+                    continue
+                }
                 if entries.isEmpty, old?.windows.isEmpty == false, !(explicitResume && (relaunched || newBoot)) {
                     // Office can drop its windows before its process exits.
-                    if emptySince[app] == nil { emptySince[app] = Date() }
+                    if emptySince[app] == nil {
+                        emptySince[app] = Date()
+                        events.confirmEmptyLater(app)
+                    }
                     if Date().timeIntervalSince(emptySince[app]!) < 20 { continue }
                 } else { emptySince[app] = nil }
                 let latest = History(boot: boot, launch: launch, windows: entries, running: true)
@@ -84,6 +138,5 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot) async throws {
                 if data != oldData { try data.write(to: file, options: .atomic) }
             } catch { print("\(app): retained previous checkpoint (\(error.localizedDescription))") }
         }
-        try await Task.sleep(nanoseconds: 5_000_000_000)
     }
 }

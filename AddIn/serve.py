@@ -134,8 +134,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cert", required=True, type=Path)
     parser.add_argument("--key", required=True, type=Path)
-    parser.add_argument("--storage", type=Path, default=Path.home() / "Library/Application Support/Office Resume")
+    parser.add_argument("--storage", type=Path, default=Path.home() / ".OfficeResume")
     args = parser.parse_args()
+    profile = Path.home() / ".OfficeResume"
+    args.storage = args.storage.expanduser().resolve()
+    if not args.storage.is_relative_to(profile):
+        parser.error("storage must be inside ~/.OfficeResume")
     os.umask(0o077)
     args.storage.mkdir(mode=0o700, parents=True, exist_ok=True)
     keyfile = args.storage / "pairing"

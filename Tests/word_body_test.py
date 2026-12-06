@@ -4,6 +4,9 @@ import zipfile
 from pathlib import Path
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+from profile_scratch import temporary_root
+
 sys.path.insert(0, str(Path(__file__).parents[1] / "Sources/OfficeResume/Resources"))
 from word_body import can_restore_original, part_signature, restore_strategy, verify_live
 
@@ -22,7 +25,7 @@ def main_xml(text, bold=False, terminal=False):
 
 class WordBodyTest(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory()
+        self.directory = tempfile.TemporaryDirectory(dir=temporary_root())
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
 
@@ -79,6 +82,17 @@ class WordBodyTest(unittest.TestCase):
             else:
                 with self.assertRaisesRegex(ValueError, 'differs'):
                     verify_live(captured, reply)
+
+
+    def test_exported_docx_proof_requires_the_same_live_body(self):
+        captured = self.package("captured.docx", main_xml("new", bold=True, terminal=True))
+        proof = self.package("proof.docx", main_xml("new", bold=True, terminal=True))
+        verify_live(captured, proof)
+        for xml in (main_xml("old", bold=True, terminal=True), main_xml("new", terminal=True),
+                    main_xml("new", bold=True)):
+            proof = self.package("proof.docx", xml)
+            with self.assertRaises(ValueError):
+                verify_live(captured, proof)
 
 
 if __name__ == '__main__':

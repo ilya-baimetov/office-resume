@@ -1,0 +1,172 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Office Resume | C4 architecture</title><style>
+:root{color-scheme:light;--ink:#172e31;--sub:#445e61;--line:#ccd8d6;--teal:#125b58;--paper:#f7f9f6}*{box-sizing:border-box}html{scroll-padding-top:78px}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.55 "Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:#105b5b;text-underline-offset:3px}a:focus-visible,.pan:focus-visible,summary:focus-visible{outline:3px solid #ad6200;outline-offset:3px}main,header>div,nav>div,footer{max-width:1112px;margin:auto;padding-inline:clamp(16px,4vw,54px)}header{background:#103d3e;color:white;border-top:5px solid #7bb9a8}header>div{padding-block:45px 34px}.eyebrow,.meta,.level{font:600 12px/1.5 "IBM Plex Mono",ui-monospace,monospace;letter-spacing:.09em;text-transform:uppercase}.eyebrow{color:#b5ded3}h1,h2,h3,p{margin:0}h1{font-size:clamp(36px,6vw,64px);line-height:1.04;letter-spacing:-.055em;margin:13px 0 15px}header p{max-width:700px;color:#e0edeb;font-size:18px}nav{background:#fff;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:2}nav>div{display:flex;gap:clamp(10px,3vw,38px);overflow:auto}nav a{white-space:nowrap;text-decoration:none;font-weight:650;padding:13px 0;font-size:14px}nav a:hover,nav a[aria-current]{box-shadow:inset 0 -3px #14716a}section{margin-top:44px}.level{color:#256762}.level span{color:var(--sub);letter-spacing:0;text-transform:none}h2{font-size:clamp(27px,4vw,40px);line-height:1.18;letter-spacing:-.045em;margin:4px 0 8px}section>p{color:var(--sub);max-width:790px}.frame{margin:19px 0 0;border:1px solid #becfcb;border-radius:12px;overflow:hidden;background:white}.pan{overflow-x:auto;padding:8px 6px}.pan svg{display:block;width:100%;min-width:740px;height:auto}.scope{fill:#f6f9f7;stroke:#728987;stroke-width:1.5;stroke-dasharray:6 4}.boundary,.type{font-size:11px;font-weight:680;letter-spacing:.8px}.boundary{fill:#4a6666}.node rect{stroke-width:1.3}.node.ext rect{fill:#f1f4f3;stroke:#9cadaa}.node.owned rect{fill:#e0f0e8;stroke:#73a394}.node.focus rect{fill:#125a56;stroke:#125a56}.node text{fill:#183a3a}.node.focus text{fill:#fff}.node .type{fill:#455d5b}.node.focus .type{fill:#d1ebe1}.name{font-weight:650;font-size:18px;letter-spacing:-.45px}.body{font-size:14px}.wire{stroke:#506568;fill:none;stroke-width:1.7;stroke-linejoin:round}.edge{fill:#304d50;font-size:13px;font-weight:530;paint-order:stroke;stroke:white;stroke-width:4px;stroke-linejoin:round}figcaption{border-top:1px solid var(--line);padding:12px 18px;color:var(--sub);font-size:14px}.key{display:flex;flex-wrap:wrap;gap:10px 20px;margin-top:18px;color:var(--sub);font-size:13px}.key span{display:inline-flex;align-items:center;gap:6px}.key b{width:14px;height:12px;border:1px solid #84aba0;background:#e0f0e8;border-radius:3px}.key .f{background:#125a56}.key .x{background:#f1f4f3;border-color:#9cadaa}.key .d{border:1px dashed #728987;background:none}details{font-size:14px;padding:10px 1px;color:var(--sub)}summary{cursor:pointer;font-weight:600;color:#295b5c}details p{margin-top:6px}.tablewrap{overflow:auto;margin-top:16px}table{border-collapse:collapse;width:100%;text-align:left;background:white;font-size:14px}td,th{vertical-align:top;padding:12px 14px;border-bottom:1px solid var(--line)}thead{background:#e8eeea}tbody th{min-width:100px}h3{font-size:19px;margin-top:20px}.finding{border-left:4px solid #ab712a;padding:10px 16px;background:#f6efdf;color:#453b2b;margin:16px 0}footer{font-size:13px;color:var(--sub);padding-block:30px 42px}footer a{display:inline-block;margin-right:14px}code{overflow-wrap:anywhere} @media(max-width:600px){header>div{padding-block:27px}.pan{padding:3px}section{margin-top:31px}nav a{font-size:13px}td,th{padding:9px}} @media print{@page{size:A4 landscape;margin:10mm}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}header>div{padding:0}header{background:white;color:#103d3e;border:0}header p,.eyebrow{color:#294a48}h1{font-size:28px}nav,details{display:none}main,header>div,footer{max-width:none;padding-inline:0}section{margin-top:8px;break-inside:avoid}section+section{break-before:page}h2{font-size:24px}.pan svg{min-width:0;width:auto;max-width:100%;max-height:128mm;margin:auto}.frame{margin-top:6px}.key{margin-top:6px}.level,.meta{font-size:10px}footer{padding-block:12px}}
+</style></head><body>
+<header><div><div class="eyebrow">Office Resume for Mac · Technical design</div><h1>Office Resume architecture</h1><p>Planned Office restarts from one native menu bar app. Quit saves the session. Resume reopens the captured work.</p></div></header>
+
+<nav aria-label="Architecture views"><div><a href="#context">C1 · Context</a><a href="#containers">C2 · Containers</a><a href="#components">C3 · Components</a><a href="#evidence">Native evidence</a></div></nav><main>
+<div class="key" aria-label="Diagram key"><span><b class="f"></b>In focus</span><span><b></b>Inside scope</span><span><b class="x"></b>Outside this view’s scope</span><span><b class="d"></b>System or container boundary</span><span>→ Direction of interaction</span></div>
+<section id="context" aria-labelledby="h1"><div class="level">C1 <span> / System context</span></div>
+<h2 id="h1">One user, four Office apps</h2><p>The target covers saved, edited and untitled documents, Office windows and unfinished Outlook drafts in the current macOS login.</p>
+<figure class="frame"><div class="pan" tabindex="0" aria-label="Scrollable diagram">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 381" role="img" aria-labelledby="title1 desc1">
+<title id="title1">System context</title><desc id="desc1">The Mac user asks Office Resume to quit or resume. Office Resume captures and restores work through Word, Excel, PowerPoint and Outlook. macOS supplies login and app lifecycle events.</desc>
+
+<defs><marker id="arrow1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#506568"/></marker></defs>
+
+<path class="wire" d="M 241 129 H 365" marker-end="url(#arrow1)"/>
+<text x="303" y="116" text-anchor="middle" class="edge">Runs actions</text>
+<path class="wire" d="M 609 129 H 733" marker-end="url(#arrow1)"/>
+<text x="671" y="116" text-anchor="middle" class="edge">Restores work</text>
+<path class="wire" d="M 487 253 V 183" marker-end="url(#arrow1)"/>
+<text x="499" y="223" text-anchor="start" class="edge">Delivers login and app events</text>
+<g class="node ext"><rect x="17" y="77" width="224" height="86" rx="8"/>
+<text x="33" y="100" text-anchor="start" class="type">PERSON</text>
+<text x="33" y="127" text-anchor="start" class="name">Mac user</text>
+<text x="33" y="150" text-anchor="start" class="body">Works in one login.</text></g>
+<g class="node focus"><rect x="365" y="77" width="244" height="105" rx="8"/>
+<text x="381" y="100" text-anchor="start" class="type">SOFTWARE SYSTEM</text>
+<text x="381" y="127" text-anchor="start" class="name">Office Resume</text>
+<text x="381" y="150" text-anchor="start" class="body">Captures and restores the</text>
+<text x="381" y="169" text-anchor="start" class="body">user’s Office session.</text></g>
+<g class="node ext"><rect x="733" y="77" width="228" height="105" rx="8"/>
+<text x="749" y="100" text-anchor="start" class="type">EXTERNAL SYSTEMS</text>
+<text x="749" y="127" text-anchor="start" class="name">Office for Mac</text>
+<text x="749" y="150" text-anchor="start" class="body">Word, Excel, PowerPoint</text>
+<text x="749" y="169" text-anchor="start" class="body">and Outlook.</text></g>
+<g class="node ext"><rect x="365" y="253" width="244" height="86" rx="8"/>
+<text x="381" y="276" text-anchor="start" class="type">EXTERNAL SYSTEM</text>
+<text x="381" y="303" text-anchor="start" class="name">macOS</text>
+<text x="381" y="326" text-anchor="start" class="body">Runs the user session.</text></g></svg></div>
+<figcaption>After an intentional quit, the session stays closed across login until the user chooses <strong>Resume Office</strong>. Crash recovery uses the last usable checkpoint on a best-effort basis.</figcaption></figure>
+<details>
+<summary>Text description</summary><p>The user chooses Quit Office or Resume Office. Office Resume asks the Office apps to capture or reopen work. macOS supplies login and application events. Office updates run independently.</p></details></section>
+<section id="containers" aria-labelledby="h2"><div class="level">C2 <span> / Office Resume</span></div>
+<h2 id="h2">What runs on the Mac</h2><p>The proposed runtime runs entirely in the user’s macOS login, outside the Office processes. It keeps the live inventory small and requests content when a checkpoint is needed.</p>
+<figure class="frame"><div class="pan" tabindex="0" aria-label="Scrollable diagram">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 519" role="img" aria-labelledby="title2 desc2">
+<title id="title2">Containers</title><desc id="desc2">The Mac user and macOS enter the Swift runtime. It stores private checkpoints and uses cross-process APIs to interact with all four Office apps.</desc>
+<defs><marker id="arrow2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#506568"/></marker></defs>
+<rect class="scope" x="25" y="168" width="930" height="166" rx="12"/><text x="551" y="190" class="boundary" text-anchor="start">OFFICE RESUME  /  TARGET SYSTEM</text>
+<path class="wire" d="M 214 121 V 203" marker-end="url(#arrow2)"/><text x="201" y="155" class="edge" text-anchor="end">Runs Quit / Resume</text>
+<path class="wire" d="M 750 121 V 148 H 320 V 203" marker-end="url(#arrow2)"/><text x="531" y="140" class="edge" text-anchor="middle">Delivers app and window signals</text>
+<path class="wire" d="M 362 262 H 610" marker-end="url(#arrow2)"/><text x="486" y="250" class="edge" text-anchor="middle">Reads / writes checkpoints</text>
+<path class="wire" d="M 213 303 V 389" marker-end="url(#arrow2)"/><text x="229" y="366" class="edge" text-anchor="start">Inventories, captures and restores via host APIs</text>
+<g class="node ext"><rect x="60" y="21" width="300" height="100" rx="8"/>
+<text x="75" y="42" class="type" text-anchor="start">PERSON</text>
+<text x="75" y="69" class="name" text-anchor="start">Mac user</text>
+<text x="75" y="91" class="body" text-anchor="start">Works in the current login.</text>
+</g>
+<g class="node ext"><rect x="610" y="21" width="300" height="100" rx="8"/>
+<text x="625" y="42" class="type" text-anchor="start">EXTERNAL SYSTEM</text>
+<text x="625" y="69" class="name" text-anchor="start">macOS</text>
+<text x="625" y="91" class="body" text-anchor="start">NSWorkspace events and</text>
+<text x="625" y="108" class="body" text-anchor="start">Accessibility notifications.</text>
+</g>
+<g class="node focus"><rect x="60" y="203" width="302" height="100" rx="8"/>
+<text x="75" y="224" class="type" text-anchor="start">APPLICATION · SWIFT</text>
+<text x="75" y="251" class="name" text-anchor="start">Session runtime</text>
+<text x="75" y="273" class="body" text-anchor="start">Resident observers and on-demand</text>
+<text x="75" y="290" class="body" text-anchor="start">Quit Office / Resume Office actions.</text>
+</g>
+<g class="node owned"><rect x="610" y="203" width="300" height="100" rx="8"/>
+<text x="625" y="224" class="type" text-anchor="start">DATA STORE · LOCAL FILES</text>
+<text x="625" y="251" class="name" text-anchor="start">Private session store</text>
+<text x="625" y="273" class="body" text-anchor="start">~/.OfficeResume/</text>
+<text x="625" y="290" class="body" text-anchor="start">Word/, Monitor/ and Temp/.</text>
+</g>
+<g class="node ext"><rect x="60" y="389" width="302" height="100" rx="8"/>
+<text x="75" y="410" class="type" text-anchor="start">EXTERNAL SYSTEMS</text>
+<text x="75" y="437" class="name" text-anchor="start">Office for Mac</text>
+<text x="75" y="459" class="body" text-anchor="start">Word, Excel, PowerPoint and Outlook</text>
+<text x="75" y="476" class="body" text-anchor="start">own the live content.</text>
+</g>
+</svg></div>
+<figcaption>Resume uses external AppleScript for both supported named and untitled Word documents. The profile-only runtime has retired the VBA capture bridge. Optional Open at Login registers the same Swift app with macOS.</figcaption></figure>
+<details>
+<summary>Text description</summary><p>macOS delivers app lifecycle and supported Accessibility notifications. The Swift runtime queries each Office host, stages recovery data on disk and uses the local store to coordinate explicit Quit and Resume.</p></details></section>
+<section id="components" aria-labelledby="h3"><div class="level">C3 <span> / Session runtime</span></div>
+<h2 id="h3">How the runtime observes and reacts</h2><p>The Workspace and Accessibility observers run in Swift for the three document editors. Their callbacks trigger a fresh host inventory. The coordinator uses confirmed changes for background recovery and rechecks every host on an explicit Quit.</p>
+<figure class="frame"><div class="pan" tabindex="0" aria-label="Scrollable diagram">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 672" role="img" aria-labelledby="title3 desc3">
+<title id="title3">Components of the Swift runtime</title><desc id="desc3">Workspace and Accessibility observers feed an inventory reconciler. The reconciler detects item and view changes and informs the coordinator. The coordinator handles commands, asks host clients to prepare and close, publishes a generation, and uses a restore reconciler to reopen work.</desc>
+<defs><marker id="arrow3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#506568"/></marker></defs>
+<rect class="scope" x="10" y="10" width="960" height="643" rx="12"/><text x="30" y="32" class="boundary" text-anchor="start">SWIFT SESSION RUNTIME  /  TARGET COMPONENTS</text>
+<path class="wire" d="M 271 126 H 359" marker-end="url(#arrow3)"/><text x="315" y="116" class="edge" text-anchor="middle">App signals</text>
+<path class="wire" d="M 707 126 H 622" marker-end="url(#arrow3)"/><text x="665" y="116" class="edge" text-anchor="middle">UI signals</text>
+<path class="wire" d="M 490 171 V 283" marker-end="url(#arrow3)"/><text x="503" y="230" class="edge" text-anchor="start">Opened / closed items, view changes or gaps</text>
+<path class="wire" d="M 271 337 H 359" marker-end="url(#arrow3)"/><text x="315" y="326" class="edge" text-anchor="middle">Requests</text>
+<path class="wire" d="M 622 337 H 707" marker-end="url(#arrow3)"/><text x="664" y="326" class="edge" text-anchor="middle">Prepares</text>
+<path class="wire" d="M 434 383 V 442 H 147 V 515" marker-end="url(#arrow3)"/><text x="290" y="433" class="edge" text-anchor="middle">Stages and commits</text>
+<path class="wire" d="M 544 383 V 442 H 550 V 515" marker-end="url(#arrow3)"/><text x="538" y="486" class="edge" text-anchor="end">Resumes</text>
+<path class="wire" d="M 663 571 H 827 V 383" marker-end="url(#arrow3)"/><text x="813" y="468" class="edge" text-anchor="end">Reopens / verifies</text>
+<g class="node owned"><rect x="28" y="71" width="243" height="100" rx="8"/>
+<text x="43" y="92" class="type" text-anchor="start">OBSERVER · NSWORKSPACE</text>
+<text x="43" y="119" class="name" text-anchor="start">Workspace observer</text>
+<text x="43" y="141" class="body" text-anchor="start">Attaches on launch and wake.</text>
+<text x="43" y="158" class="body" text-anchor="start">Detaches on process exit.</text>
+</g>
+<g class="node owned"><rect x="359" y="71" width="263" height="100" rx="8"/>
+<text x="374" y="92" class="type" text-anchor="start">COMPONENT</text>
+<text x="374" y="119" class="name" text-anchor="start">Inventory reconciler</text>
+<text x="374" y="141" class="body" text-anchor="start">Diffs host items and their views.</text>
+<text x="374" y="158" class="body" text-anchor="start">Repairs gaps with a rescan.</text>
+</g>
+<g class="node owned"><rect x="707" y="71" width="244" height="100" rx="8"/>
+<text x="722" y="92" class="type" text-anchor="start">OBSERVER · ACCESSIBILITY</text>
+<text x="722" y="119" class="name" text-anchor="start">Per-host AX observer</text>
+<text x="722" y="141" class="body" text-anchor="start">Watches window creation,</text>
+<text x="722" y="158" class="body" text-anchor="start">destruction, focus and bounds.</text>
+</g>
+<g class="node owned"><rect x="28" y="283" width="243" height="100" rx="8"/>
+<text x="43" y="304" class="type" text-anchor="start">COMPONENT</text>
+<text x="43" y="331" class="name" text-anchor="start">Command handler</text>
+<text x="43" y="353" class="body" text-anchor="start">Receives Quit Office</text>
+<text x="43" y="370" class="body" text-anchor="start">and Resume Office.</text>
+</g>
+<g class="node focus"><rect x="359" y="283" width="263" height="100" rx="8"/>
+<text x="374" y="304" class="type" text-anchor="start">COMPONENT</text>
+<text x="374" y="331" class="name" text-anchor="start">Session coordinator</text>
+<text x="374" y="353" class="body" text-anchor="start">Checks intent and readiness.</text>
+<text x="374" y="370" class="body" text-anchor="start">Authorizes publication and close.</text>
+</g>
+<g class="node owned"><rect x="707" y="283" width="244" height="100" rx="8"/>
+<text x="722" y="304" class="type" text-anchor="start">COMPONENT</text>
+<text x="722" y="331" class="name" text-anchor="start">Office adapter clients</text>
+<text x="722" y="353" class="body" text-anchor="start">Read host items and content.</text>
+<text x="722" y="370" class="body" text-anchor="start">Execute authorized actions.</text>
+</g>
+<g class="node owned"><rect x="28" y="515" width="243" height="100" rx="8"/>
+<text x="43" y="536" class="type" text-anchor="start">COMPONENT</text>
+<text x="43" y="563" class="name" text-anchor="start">Generation repository</text>
+<text x="43" y="585" class="body" text-anchor="start">Publishes checkpoints under</text>
+<text x="43" y="602" class="body" text-anchor="start">~/.OfficeResume/</text>
+</g>
+<g class="node owned"><rect x="418" y="515" width="245" height="100" rx="8"/>
+<text x="433" y="536" class="type" text-anchor="start">COMPONENT</text>
+<text x="433" y="563" class="name" text-anchor="start">Restore reconciler</text>
+<text x="433" y="585" class="body" text-anchor="start">Matches items and views.</text>
+<text x="433" y="602" class="body" text-anchor="start">Preserves later edits on retry.</text>
+</g>
+</svg></div>
+<figcaption>A window notification can represent a dialog, another view of the same file, or a document window. The inventory reconciler derives logical document events by comparing host identities. An inline Outlook reply may change inside an existing window.</figcaption></figure>
+<details>
+<summary>Text description</summary><p>The workspace observer attaches to running Office processes and observes launch, exit and wake. Per-process Accessibility observers submit supported UI signals. On a signal or the one-minute fallback, the inventory reconciler queries the host through its adapter. A change during preparation invalidates readiness. Closing a window can occur before the observer runs, so final content must be captured while the document is still open.</p></details></section>
+<section id="evidence"><div class="level">Implementation evidence</div><h2>What runs today</h2><p>The diagrams describe the four-app target. Native tests establish different levels of support for each host.</p>
+<div class="tablewrap"><table><thead>
+<tr><th scope="col">Host</th><th scope="col">Observed in the prototype</th><th scope="col">Still to establish</th></tr></thead><tbody>
+
+<tr><th scope="row">Word</th><td>Resume reads compatible checkpoints. An external AppleScript fixture restored a pathless document with bold text and a primary header. Its first ⌘S opened Save.</td><td>External capture of final edits, prompt-free quit and coordination with another host.</td></tr>
+
+<tr><th scope="row">Excel</th><td>Inventory distinguished clean, edited and untitled workbooks. Formulas recalculated in native Excel.</td><td>On-demand capture and editable restore of an entire workbook session.</td></tr>
+
+<tr><th scope="row">PowerPoint</th><td>Saved-file windows reopened.</td><td>Dirty and untitled decks restored with editable slide objects.</td></tr>
+
+<tr><th scope="row">Outlook</th><td>A disposable compose window yielded its subject and plain-text body.</td><td>Verify each saved draft in its account before quitting Outlook. Retry any compose window that could not reopen. Check reply identity, formatting and attachments.</td></tr></tbody></table></div>
+<h3>What the external Swift observer saw</h3><p>On macOS 27.2.1, Word and Excel 16.119 each delivered a matching window-created and element-destroyed callback for a saved test file. The probe subscribed to creation on each application and destruction on each identified window. The runtime now uses observers for the three document editors. In a native run, a new Word window reached its checkpoint in 0.53 seconds. An idle PowerPoint reconciliation ran after 60.6 seconds. Outlook remains outside the monitor. PowerPoint, Outlook compose, multiple views and rapid changes need their own notification tests. <a href="../../../Sources/OfficeResume/Monitor.swift">Monitor implementation</a></p>
+<h3>Runtime lifetime</h3><p>Only the Swift monitor needs to stay resident. The Swift observers receive workspace and Accessibility callbacks. On-demand AppleScript runs in a separate osascript process that exits after the operation. The runtime uses no VBA or Word Startup template.</p>
+<h3>Memory and capture fidelity</h3><p>The retired Word macro retained up to 128 MiB of document XML during capture and serialized again for verification. Peak memory across Word and the runtime is unmeasured. The external design keeps metadata resident, processes one content artifact at a time where supported, and must re-prove rich and untitled Word recovery and original-path save. <a href="../../../AddIn/Reference/OfficeResumeCapture.bas">Word capture implementation</a></p>
+<h3 id="guard-result">What the earlier cross-app protection experiment found</h3><p class="finding">With Word and Excel 16.119 on macOS 27.2.1, Word rejected a scripted edit to a read-only document. Excel accepted an edit to an unlocked cell under sheet protection. Its value changed from 10 to 90 and a formula recalculated from 17 to 97. Both apps opened another file while the initial items were protected.</p>
+<p>The protections survived termination of the test coordinator. In a separate run, a live coordinator explicitly removed them when its deadline expired and both fixtures accepted edits again. The test used disposable files and native automation. It exercised neither physical keystrokes nor app shutdown. <a href="../../../scripts/verify-word-excel-guards.py">Native test script</a></p></section>
+</main>
+<footer><strong>Project references</strong><br><a href="architecture-office-resume.md">Architecture decisions</a><a href="../technical-design.md">Implementation record</a><a href="../prd-office-resume/prd-office-resume.md">Product requirements</a><a href="../../../README.md#native-verification">Native acceptance record</a><br>C4 notation · <a href="https://c4model.com/diagrams/system-context">System context</a><a href="https://c4model.com/diagrams/container">Container</a><a href="https://c4model.com/diagrams/component">Component</a></footer>
+</body></html>

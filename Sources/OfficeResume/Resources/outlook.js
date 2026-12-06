@@ -6,10 +6,10 @@ function readCheckpoint(path) {
     return JSON.parse(ObjC.unwrap(text));
 }
 
-function describe(w) {
+function describe(w, saveDraft, app) {
     const kind = w.class();
     const bounds = w.bounds();
-    if (kind === "mainWindow") return {kind, bounds, view: w.view()};
+    if (kind === "mainWindow") return {kind, bounds, view: w.view(), title: w.name()};
     const item = w.object();
     const type = item.class();
     if (!["incomingMessage", "outgoingMessage", "message"].includes(type)) {
@@ -21,6 +21,9 @@ function describe(w) {
     const draft = kind === "draftWindow" || (type === "outgoingMessage" && item.wasSent() === false);
     const result = {kind: draft ? "draft" : "message", id, accountID, bounds};
     if (draft) {
+        if (saveDraft) app.save(w);
+        if (item.wasSent() !== false || item.folder().id() !== item.account().drafts().id())
+            return {kind: "unprotected", reason: "The original unsent item was not found in its account's Drafts"};
         result.subject = item.subject();
         result.body = item.content();
         const addresses = items => items().map(r => r.emailAddress().address);
@@ -32,23 +35,47 @@ function describe(w) {
     return result;
 }
 
-function inspect(app) {
-    return app.windows().map(w => {
-        try { return describe(w); }
-        catch (_) { return {kind: "unresolved"}; }
-    });
+function readProperty(read) {
+    try { return read(); } catch (_) { return undefined; }
 }
 
-function resume(app, state) {
+function inspect(app, saveDraft) {
+    const entries = [];
+    for (const w of app.windows()) {
+        const windowClass = readProperty(() => w.class());
+        const bounds = readProperty(() => w.bounds());
+        const minimized = readProperty(() => w.miniaturized());
+        if (windowClass === "window" && bounds && bounds.width === 0 && bounds.height === 0 &&
+            minimized === false && readProperty(() => w.visible()) === false &&
+            readProperty(() => w.object()) === null) continue;
+        try { entries.push(describe(w, saveDraft, app)); }
+        catch (_) {
+            entries.push({kind: "unresolved", windowClass, bounds, minimized,
+                title: readProperty(() => w.name()), reason: "Outlook did not expose a usable item identity"});
+        }
+    }
+    return entries;
+}
+
+function resume(app, state, planned) {
     if (state.version !== 1 || !Array.isArray(state.windows)) throw new Error("Unknown Outlook checkpoint");
     let restored = 0;
     let skipped = 0;
     for (const entry of state.windows) {
         try {
+            if (planned && entry.kind === "draftText" && entry.verifiedInDrafts === true) continue;
             if (entry.kind === "unresolved") { skipped++; continue; }
             let live = app.windows();
             if (entry.kind === "mainWindow") {
-                const matches = live.filter(w => w.class() === "mainWindow" && w.view() === entry.view);
+                const matchingViews = () => app.windows().filter(w => w.class() === "mainWindow" && w.view() === entry.view);
+                let matches = matchingViews();
+                if (planned && !matches.length && state.windows.filter(w =>
+                    w.kind === "mainWindow" && w.view === entry.view).length === 1) {
+                    app.mainWindows.push(app.MainWindow({view: entry.view}));
+                    for (let attempt = 0; attempt < 20 && !matches.length; attempt++) {
+                        delay(0.2); matches = matchingViews();
+                    }
+                }
                 if (matches.length !== 1 || state.windows.filter(w =>
                     w.kind === "mainWindow" && w.view === entry.view).length !== 1) { skipped++; continue; }
                 matches[0].bounds = entry.bounds;
@@ -71,7 +98,9 @@ function resume(app, state) {
                         delay(0.2); matches = matching();
                     }
                 }
-                if (matches.length !== 1) { skipped++; continue; }
+                if (matches.length !== 1 || (entry.kind === "draft" && matches[0].class() !== "draftWindow")) {
+                    skipped++; continue;
+                }
                 matches[0].bounds = entry.bounds;
             }
             restored++;
@@ -82,10 +111,11 @@ function resume(app, state) {
 
 function run(args) {
     const app = Application("com.microsoft.Outlook");
-    if (args[0] === "capture") {
+    if (["capture", "prepare"].includes(args[0])) {
         if (!app.running()) throw new Error("Outlook is closed");
-        return JSON.stringify({version: 1, windows: inspect(app)});
+        return JSON.stringify({version: 1, windows: inspect(app, args[0] === "prepare")});
     }
-    if (args[0] === "restore") return JSON.stringify(resume(app, readCheckpoint(args[1])));
+    if (["restore", "planned-restore"].includes(args[0]))
+        return JSON.stringify(resume(app, readCheckpoint(args[1]), args[0] === "planned-restore"));
     throw new Error("Unknown operation");
 }

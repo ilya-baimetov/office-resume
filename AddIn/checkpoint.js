@@ -56,7 +56,7 @@ if (typeof Office !== "undefined" && typeof document !== "undefined") Office.onR
             status.textContent = "Checkpoint failed. " + error.message;
         } finally {
             button.disabled = false;
-            if (enabled) timer = setTimeout(tick, 30000);
+            if (enabled) timer = setTimeout(tick, 60000);
         }
     }
     button.onclick = () => {

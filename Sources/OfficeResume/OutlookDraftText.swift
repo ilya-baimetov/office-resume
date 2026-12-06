@@ -1,0 +1,166 @@
+import AppKit
+import ApplicationServices
+import CryptoKit
+
+// Ignore spell-check and selection attributes, which may change without an edit.
+func outlookFontFingerprint(_ text: NSAttributedString) -> String? {
+    var runs: [[String: Any]] = []
+    text.enumerateAttribute(NSAttributedString.Key("AXFont"), in: NSRange(location: 0, length: text.length)) {
+        font, range, _ in
+        if let font = font as? [String: Any] {
+            runs.append(["offset": range.location, "length": range.length, "font": font])
+        }
+    }
+    guard !runs.isEmpty, let data = try? JSONSerialization.data(withJSONObject: runs, options: .sortedKeys)
+    else { return nil }
+    return Data(SHA256.hash(data: data)).base64EncodedString()
+}
+
+private func composeFontFingerprint(_ body: AXUIElement, text: String) -> String? {
+    var range = CFRange(location: 0, length: text.utf16.count)
+    guard range.length > 0, let nativeRange = AXValueCreate(.cfRange, &range) else { return nil }
+    var result: CFTypeRef?
+    guard AXUIElementCopyParameterizedAttributeValue(body, kAXAttributedStringForRangeParameterizedAttribute as CFString,
+                                                     nativeRange, &result) == .success,
+          let rich = result as? NSAttributedString else { return nil }
+    return outlookFontFingerprint(rich)
+}
+
+// Capture editable content for independent text recovery and native draft verification.
+func composeText(in window: AXUIElement) -> [String: String]? {
+    var pending = [(window, false)]
+    var visited = Set<AXUIElement>()
+    var subjects: [AXUIElement] = [], bodies: [AXUIElement] = []
+    var attachmentGrids: [AXUIElement] = []
+    var hasRecipientField = false
+    var fields: [String: String] = [:]
+    while let (element, inWebArea) = pending.popLast() {
+        guard visited.insert(element).inserted else { continue }
+        guard visited.count <= 2048 else { return nil }
+        let role = attribute(element, kAXRoleAttribute) as? String
+        let identifier = attribute(element, kAXIdentifierAttribute) as? String
+        if identifier == "attachmentGrid" { attachmentGrids.append(element) }
+        if identifier == "accountPicker" { fields["from"] = attribute(element, kAXValueAttribute) as? String }
+        if let identifier, ["toTextField", "ccTextField", "bccTextField"].contains(identifier) {
+            let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
+            fields[identifier] = ([attribute(element, kAXValueAttribute) as? String ?? ""] +
+                children.compactMap { attribute($0, kAXValueAttribute) as? String }).joined(separator: "\n")
+        }
+        if role == kAXTextFieldRole {
+            if identifier == "subjectTextField" { subjects.append(element) }
+            if identifier == "toTextField" { hasRecipientField = true }
+        }
+        if inWebArea && role == kAXTextAreaRole {
+            var editable = DarwinBoolean(false)
+            if AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &editable) == .success,
+               editable.boolValue { bodies.append(element) }
+            continue
+        }
+        if role == kAXOutlineRole || role == kAXTableRole { continue }
+        let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        for child in children { pending.append((child, inWebArea || role == "AXWebArea")) }
+    }
+    guard hasRecipientField, subjects.count == 1, bodies.count == 1,
+          let subject = attribute(subjects[0], kAXValueAttribute) as? String,
+          let body = attribute(bodies[0], kAXValueAttribute) as? String else { return nil }
+    fields["subject"] = subject
+    fields["bodyText"] = body
+    fields["fontFingerprint"] = composeFontFingerprint(bodies[0], text: body)
+    fields["attachmentNames"] = "[]"
+    if let grid = attachmentGrids.first {
+        guard attachmentGrids.count == 1 else { return nil }
+        var children = [grid], seen = Set<AXUIElement>(), names: [String] = []
+        while let child = children.popLast() {
+            guard seen.insert(child).inserted else { continue }
+            guard seen.count <= 2048 else { return nil }
+            if attribute(child, kAXDescriptionAttribute) as? String == "Attachment name" {
+                guard let name = attribute(child, kAXValueAttribute) as? String, !name.isEmpty else { return nil }
+                names.append(name)
+            }
+            children += attribute(child, kAXChildrenAttribute) as? [AXUIElement] ?? []
+        }
+        guard let data = try? JSONEncoder().encode(names.sorted()) else { return nil }
+        fields["attachmentNames"] = String(decoding: data, as: UTF8.self)
+    }
+    return fields
+}
+
+struct OutlookWindowKey: Hashable {
+    let title: String
+    let x, y, width, height: Double
+
+    init?(_ entry: [String: Any]) {
+        guard let title = entry["title"] as? String, let bounds = entry["bounds"] as? [String: Double],
+              let x = bounds["x"], let y = bounds["y"], let width = bounds["width"], let height = bounds["height"],
+              width > 0, height > 0 else { return nil }
+        self.title = title
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    init?(_ window: AXUIElement) {
+        guard let title = attribute(window, kAXTitleAttribute) as? String,
+              let point = geometry(window, kAXPositionAttribute, .cgPoint, CGPoint.zero),
+              let size = geometry(window, kAXSizeAttribute, .cgSize, CGSize.zero) else { return nil }
+        self.title = title
+        (x, y, width, height) = (point.x, point.y, size.width, size.height)
+    }
+}
+
+func captureOutlookDraftText(_ entries: [[String: Any]], process: NSRunningApplication?) -> [[String: Any]] {
+    guard entries.contains(where: { $0["kind"] as? String == "unresolved" }),
+          let process, !process.isTerminated, AXIsProcessTrusted(),
+          let live = try? windows(process) else { return entries }
+    let keys = entries.map(OutlookWindowKey.init)
+    let views = live.compactMap { view in OutlookWindowKey(view).map { ($0, view) } }
+    return zip(entries, keys).map { entry, key in
+        guard entry["kind"] as? String == "unresolved", let key,
+              keys.filter({ $0 == key }).count == 1 else { return entry }
+        let matches = views.filter { $0.0 == key }
+        guard matches.count == 1, let fields = composeText(in: matches[0].1),
+              OutlookWindowKey(matches[0].1) == key else { return entry }
+        var result = entry
+        result["kind"] = "draftText"
+        result.merge(fields) { _, value in value }
+        result["reason"] = "Draft text captured. Outlook did not expose the mailbox item to reopen."
+        return result
+    }
+}
+
+// Export the saved text beside the checkpoint even if Outlook automation is unavailable.
+func recoverOutlookDraftText(from checkpoint: URL) throws -> [URL] {
+    guard let state = try JSONSerialization.jsonObject(with: Data(contentsOf: checkpoint)) as? [String: Any],
+          state["version"] as? Int == 1, let entries = state["windows"] as? [[String: Any]] else {
+        throw Failure("Unknown Outlook checkpoint")
+    }
+    let directory = checkpoint.appendingPathExtension("recovered")
+    var files: [URL] = []
+    for (index, entry) in entries.enumerated() where entry["kind"] as? String == "draftText" {
+        guard let subject = entry["subject"] as? String, let body = entry["bodyText"] as? String else {
+            throw Failure("Incomplete draft text at window " + String(index + 1))
+        }
+        if files.isEmpty {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+            let attrs = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard attrs.isDirectory == true, attrs.isSymbolicLink != true else {
+                throw Failure("Expected a local draft recovery directory")
+            }
+        }
+        let file = directory.appendingPathComponent("Draft-\(index + 1).txt")
+        let data = Data(("Subject: " + subject + "\n\n" + body).utf8)
+        do { try data.write(to: file, options: .withoutOverwriting) }
+        catch let error as CocoaError where error.code == .fileWriteFileExists {
+            let attrs = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard attrs.isRegularFile == true, attrs.isSymbolicLink != true,
+                  try Data(contentsOf: file) == data else {
+                throw Failure("Existing draft recovery file differs. Preserved it at " + file.path +
+                              ". Captured text remains in " + checkpoint.path)
+            }
+        }
+        files.append(file)
+    }
+    return files
+}
