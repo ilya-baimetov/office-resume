@@ -6,7 +6,7 @@ function readCheckpoint(path) {
     return JSON.parse(ObjC.unwrap(text));
 }
 
-function describe(w, saveDraft, app) {
+function describe(w, saveDraft, app, automatic) {
     const kind = w.class();
     const bounds = w.bounds();
     if (kind === "mainWindow") return {kind, bounds, view: w.view(), title: w.name()};
@@ -22,8 +22,10 @@ function describe(w, saveDraft, app) {
     const result = {kind: draft ? "draft" : "message", id, accountID, bounds};
     if (draft) {
         if (saveDraft) app.save(w);
-        if (item.wasSent() !== false || item.folder().id() !== item.account().drafts().id())
+        if (item.wasSent() !== false || item.folder().id() !== item.account().drafts().id()) {
+            if (automatic) throw new Error("The draft item is not available in its account's Drafts yet");
             return {kind: "unprotected", reason: "The original unsent item was not found in its account's Drafts"};
+        }
         result.subject = item.subject();
         result.body = item.content();
         const addresses = items => items().map(r => r.emailAddress().address);
@@ -39,7 +41,7 @@ function readProperty(read) {
     try { return read(); } catch (_) { return undefined; }
 }
 
-function inspect(app, saveDraft) {
+function inspect(app, saveDraft, automatic) {
     const entries = [];
     for (const w of app.windows()) {
         const windowClass = readProperty(() => w.class());
@@ -48,7 +50,7 @@ function inspect(app, saveDraft) {
         if (windowClass === "window" && bounds && bounds.width === 0 && bounds.height === 0 &&
             minimized === false && readProperty(() => w.visible()) === false &&
             readProperty(() => w.object()) === null) continue;
-        try { entries.push(describe(w, saveDraft, app)); }
+        try { entries.push(describe(w, saveDraft, app, automatic)); }
         catch (_) {
             entries.push({kind: "unresolved", windowClass, bounds, minimized,
                 title: readProperty(() => w.name()), reason: "Outlook did not expose a usable item identity"});
@@ -57,19 +59,20 @@ function inspect(app, saveDraft) {
     return entries;
 }
 
-function resume(app, state, planned) {
+function resume(app, state, mode) {
     if (state.version !== 1 || !Array.isArray(state.windows)) throw new Error("Unknown Outlook checkpoint");
     let restored = 0;
     let skipped = 0;
     for (const entry of state.windows) {
         try {
-            if (planned && entry.kind === "draftText" && entry.verifiedInDrafts === true) continue;
+            if (entry.kind === "draftText" && (mode === "automatic-restore" ||
+                (mode === "planned-restore" && entry.verifiedInDrafts === true))) continue;
             if (entry.kind === "unresolved") { skipped++; continue; }
             let live = app.windows();
             if (entry.kind === "mainWindow") {
                 const matchingViews = () => app.windows().filter(w => w.class() === "mainWindow" && w.view() === entry.view);
                 let matches = matchingViews();
-                if (planned && !matches.length && state.windows.filter(w =>
+                if (mode !== "restore" && !matches.length && state.windows.filter(w =>
                     w.kind === "mainWindow" && w.view === entry.view).length === 1) {
                     app.mainWindows.push(app.MainWindow({view: entry.view}));
                     for (let attempt = 0; attempt < 20 && !matches.length; attempt++) {
@@ -111,11 +114,11 @@ function resume(app, state, planned) {
 
 function run(args) {
     const app = Application("com.microsoft.Outlook");
-    if (["capture", "prepare"].includes(args[0])) {
+    if (["capture", "prepare", "automatic-capture"].includes(args[0])) {
         if (!app.running()) throw new Error("Outlook is closed");
-        return JSON.stringify({version: 1, windows: inspect(app, args[0] === "prepare")});
+        return JSON.stringify({version: 1, windows: inspect(app, args[0] === "prepare", args[0] === "automatic-capture")});
     }
-    if (["restore", "planned-restore"].includes(args[0]))
-        return JSON.stringify(resume(app, readCheckpoint(args[1]), args[0] === "planned-restore"));
+    if (["restore", "planned-restore", "automatic-restore"].includes(args[0]))
+        return JSON.stringify(resume(app, readCheckpoint(args[1]), args[0]));
     throw new Error("Unknown operation");
 }

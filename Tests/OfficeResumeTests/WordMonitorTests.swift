@@ -14,19 +14,33 @@ final class WordMonitorTests: XCTestCase {
         try FileManager.default.removeItem(at: sandbox)
     }
 
+    func testEditorsKeepLocalAndCloudDocumentIdentities() {
+        XCTAssertEqual(editorDocumentURL("/tmp/Presentation.pptx")?.path, "/tmp/Presentation.pptx")
+        let cloud = "https://example.test/Personal/Shared%20Deck.pptx"
+        let original = editorDocumentURL(cloud)
+        XCTAssertEqual(original?.absoluteString, cloud)
+        XCTAssertEqual(original.flatMap { editorOpenURL($0, app: .powerpoint) }?.absoluteString,
+                       "ms-powerpoint:ofe%7Cu%7C" + cloud)
+        XCTAssertEqual(original.flatMap { editorOpenURL($0, app: .word) }?.absoluteString,
+                       "ms-word:ofe%7Cu%7C" + cloud)
+        XCTAssertNil(editorDocumentURL("https://me:password@example.test/deck.pptx"))
+        XCTAssertNil(editorDocumentURL("file://another-host/deck.pptx"))
+        XCTAssertNil(editorDocumentURL("Presentation1"))
+    }
+
     @MainActor
     func testWindowSignalsCoalesceWithoutScanningOtherEditors() async {
         let events = MonitorEvents(center: NotificationCenter())
         defer { events.stop() }
         var wakes = events.stream.makeAsyncIterator()
         _ = await wakes.next()
-        XCTAssertEqual(events.takePending(), [.word, .excel, .powerpoint])
+        XCTAssertEqual(events.takePending(), [.word, .excel, .powerpoint, .outlook])
 
         events.signal([.word])
         events.signal([.word, .excel])
         events.signal([.outlook])
         _ = await wakes.next()
-        XCTAssertEqual(events.takePending(), [.word, .excel])
+        XCTAssertEqual(events.takePending(), [.word, .excel, .outlook])
         XCTAssertTrue(events.takePending().isEmpty)
     }
 

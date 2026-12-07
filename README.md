@@ -16,6 +16,8 @@ The local development image uses a persistent signing certificate. On the first 
 
 Open **Office Resume.app** in Finder and click its window icon in the macOS menu bar. The app lives in `~/Applications/`. The first two rows are **Open at Login** and **Accessibility**. Accessibility shows a green **OK** when permission is granted or a red **Fix** when it needs attention. Office Resume observes Office windows automatically when Accessibility is enabled. Click **Open at Login** to toggle it or **Accessibility** to open the corresponding macOS privacy pane. If an older build already appears enabled, remove its entry and add the installed app from `~/Applications/Office Resume.app`. Reopen the menu to check access. **Quit** exits Office Resume, stops observation and keeps the saved session. Reopen the app to start observing again.
 
+When Office Resume is running, quit and reopen an Office app the usual way. Word, Excel and PowerPoint reopen previously open saved files, including authenticated OneDrive files. Outlook restores supported windows and looks for open drafts in the original account’s Drafts folder. Standalone New Outlook message windows require an identity that the app can verify. Use **Quit Office** and **Resume Office** to explicitly capture a session before an update or to give untitled work a chance to be recovered.
+
 | Menu action | What it does |
 | --- | --- |
 | **Quit Office** | Saves edited named documents to their original files, captures editable untitled content where possible, and checks Outlook drafts in their account’s Drafts folder. Each eligible host quits after its checkpoint is published. |

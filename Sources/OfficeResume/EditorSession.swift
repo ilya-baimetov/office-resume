@@ -292,7 +292,7 @@ private struct EditorAdapter {
     }
 
     func openOriginal(_ path: String) async throws -> EditorDocument {
-        if app == .excel, let url = URL(string: path), url.scheme == "https", url.host != nil {
+        if app == .excel, let url = editorDocumentURL(path), !url.isFileURL {
             // Excel reports the OneDrive URL even when the File Provider has a local copy.
             // Let the same host resolve its saved identity, then verify it in the live model.
             let script = """
@@ -303,7 +303,14 @@ private struct EditorAdapter {
                 end run
                 """
             _ = try editorTool("/usr/bin/osascript", ["-", path], input: script)
-            return try await wait { $0.first { $0.path == path } }
+            return try await wait { $0.first { editorDocumentURL($0.path) == url } }
+        }
+        if let original = editorDocumentURL(path), !original.isFileURL {
+            guard let action = editorOpenURL(original, app: app),
+                  let handler = NSWorkspace.shared.urlForApplication(toOpen: action),
+                  Bundle(url: handler)?.bundleIdentifier == app.rawValue,
+                  NSWorkspace.shared.open(action) else { throw Failure("Editor could not open the cloud document") }
+            return try await wait { $0.first { editorDocumentURL($0.path) == original } }
         }
         guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path) else {
             throw Failure("Original is unavailable")
@@ -489,6 +496,88 @@ private struct EditorAdapter {
         _ = try await exact(file)
         guard isCaptured(file) else { throw Failure("The native capture was incomplete") }
     }
+}
+
+func editorDocumentURL(_ path: String) -> URL? {
+    if path.hasPrefix("/") { return URL(fileURLWithPath: path).standardizedFileURL }
+    guard let url = URL(string: path) else { return nil }
+    if url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost" { return url.standardizedFileURL }
+    guard url.scheme == "https", url.host != nil, url.user == nil, url.password == nil,
+          !url.absoluteString.contains("%7C"), !url.absoluteString.contains("|") else { return nil }
+    return url
+}
+
+func editorOpenURL(_ original: URL, app: Office) -> URL? {
+    guard !original.isFileURL, let document = editorDocumentURL(original.absoluteString) else { return nil }
+    let scheme: String
+    switch app {
+    case .word: scheme = "ms-word"
+    case .excel: scheme = "ms-excel"
+    case .powerpoint: scheme = "ms-powerpoint"
+    case .outlook: return nil
+    }
+    // Escape only the Office delimiters here. Foundation otherwise escapes the
+    // nested https colon, and Office treats the document as a malformed file path.
+    return URL(string: scheme + ":ofe%7Cu%7C" + document.absoluteString)
+}
+
+func editorWindowURL(_ view: AXUIElement) -> URL? {
+    guard let path = attribute(view, kAXDocumentAttribute) as? String else { return nil }
+    return editorDocumentURL(path)
+}
+
+private func editorCaptionMatches(_ view: AXUIElement, _ doc: EditorDocument, app: Office) -> Bool {
+    guard let caption = attribute(view, kAXTitleAttribute) as? String else { return false }
+    let allowedExtensions: [String]
+    switch app {
+    case .word: allowedExtensions = ["doc", "docx", "docm", "dot", "dotx", "dotm", "rtf", "odt", "txt"]
+    case .excel: allowedExtensions = ["xls", "xlsx", "xlsm", "xlsb", "xlt", "xltm", "xltx", "ods", "csv", "tsv"]
+    case .powerpoint: allowedExtensions = ["ppt", "pptx", "pptm", "pps", "ppsx", "ppsm", "pot", "potx", "potm", "odp"]
+    case .outlook: return false
+    }
+    let name = doc.name as NSString
+    let base = allowedExtensions.contains(name.pathExtension.lowercased()) ? name.deletingPathExtension : doc.name
+    return [doc.name, base].contains { caption == $0 || caption.hasPrefix($0 + " — ") || caption.hasPrefix($0 + "  -  ") }
+}
+
+@MainActor
+func captureEditorWindows(_ app: Office, views: [AXUIElement], process: NSRunningApplication) async throws -> [Window] {
+    let direct = views.map(editorWindowURL)
+    let needsInventory = direct.contains(nil)
+    let permitted = needsInventory ? await AutomationSetup().probe(process.processIdentifier, false) : .closed
+    let docs = permitted == .allowed ? try EditorAdapter(app).list() : []
+    guard app.running?.processIdentifier == process.processIdentifier else {
+        throw Failure("Editor relaunched during capture")
+    }
+    return zip(views, direct).compactMap { view, directURL in
+        if let directURL { return record(view, file: directURL) }
+        let matching = docs.filter { editorCaptionMatches(view, $0, app: app) }
+        guard matching.count == 1, let doc = matching.first else { return nil }
+        let file = editorDocumentURL(doc.path)
+        return file.map { record(view, file: $0) }
+    }
+}
+
+@MainActor
+func restoreEditorWindow(_ app: Office, original: URL, saved: Window) async throws {
+    let setup = AutomationSetup()
+    if app.running == nil {
+        guard let application = setup.installed(app) else { throw Failure("Editor is unavailable") }
+        _ = try await setup.open(application)
+    }
+    guard let process = app.running else { throw Failure("Editor did not open") }
+    try await setup.requireForCommand(app, capturedPID: process.processIdentifier)
+    let host = try EditorAdapter(app)
+    let current = try host.list().filter { editorDocumentURL($0.path) == original }
+    guard current.count <= 1 else { throw Failure("Document identity is ambiguous") }
+    let document: EditorDocument
+    if let opened = current.first { document = opened }
+    else { document = try await host.openOriginal(original.isFileURL ? original.path : original.absoluteString) }
+    let views = try windows(process)
+    let exact = views.filter { editorWindowURL($0) == original }
+    let match = exact.isEmpty ? views.filter { editorWindowURL($0) == nil && editorCaptionMatches($0, document, app: app) } : exact
+    guard match.count == 1, let view = match.first else { throw Failure("Editor window could not be identified") }
+    try place(view, saved)
 }
 
 func prepareEditorSession(_ app: Office, in directory: URL) async throws {

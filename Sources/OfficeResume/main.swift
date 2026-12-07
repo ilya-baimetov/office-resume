@@ -128,6 +128,12 @@ func restore(_ snapshot: Snapshot) async throws {
             // A file URI alone cannot identify multiple views of the same document.
             guard group.count == 1, let saved = group.first?.1 else { skipped += group.count; continue }
             do {
+                if !file.isFileURL, app != .outlook {
+                    guard editorDocumentURL(file.absoluteString) != nil else { throw Failure("Invalid cloud document URL") }
+                    try await restoreEditorWindow(app, original: file, saved: saved)
+                    restored += 1
+                    continue
+                }
                 guard file.isFileURL, FileManager.default.fileExists(atPath: file.path),
                       app != .outlook,
                       let application = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.rawValue)
@@ -147,6 +153,11 @@ func restore(_ snapshot: Snapshot) async throws {
                         if !found.isEmpty { break }
                         try await Task.sleep(nanoseconds: 250_000_000)
                     }
+                }
+                if found.isEmpty {
+                    try await restoreEditorWindow(app, original: file, saved: saved)
+                    restored += 1
+                    continue
                 }
                 guard found.count == 1, let window = found.first else { throw Failure("window identity unresolved") }
                 try place(window, saved)

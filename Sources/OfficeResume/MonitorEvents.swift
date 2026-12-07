@@ -8,16 +8,21 @@ private final class HostWindowObserver {
     private let observer: AXObserver
     private let onChange: () -> Void
     private var watched = Set<AXUIElement>()
+    private var watchedDraftFields = Set<AXUIElement>()
+    private var draftChange: DispatchWorkItem?
     private let notifications = [kAXUIElementDestroyedNotification, kAXMovedNotification,
                                  kAXResizedNotification, kAXWindowMiniaturizedNotification,
                                  kAXWindowDeminiaturizedNotification, kAXTitleChangedNotification]
 
     init?(process: NSRunningApplication, onChange: @escaping () -> Void) {
         var created: AXObserver?
-        let status = AXObserverCreate(process.processIdentifier, { _, _, _, context in
+        let status = AXObserverCreate(process.processIdentifier, { _, _, notification, context in
             guard let context else { return }
             MainActor.assumeIsolated {
-                Unmanaged<HostWindowObserver>.fromOpaque(context).takeUnretainedValue().onChange()
+                let host = Unmanaged<HostWindowObserver>.fromOpaque(context).takeUnretainedValue()
+                if notification as String == kAXValueChangedNotification {
+                    host.scheduleDraftChange()
+                } else { host.onChange() }
             }
         }, &created)
         guard status == .success, let created else { return nil }
@@ -25,7 +30,11 @@ private final class HostWindowObserver {
         self.process = process
         self.onChange = onChange
         let app = AXUIElementCreateApplication(process.processIdentifier)
-        for name in [kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification] {
+        var appNotifications = [kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification]
+        if process.bundleIdentifier == Office.outlook.rawValue {
+            appNotifications.append(kAXFocusedUIElementChangedNotification)
+        }
+        for name in appNotifications {
             guard subscribe(app, name) else { return nil }
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
@@ -46,16 +55,34 @@ private final class HostWindowObserver {
             for name in notifications { _ = subscribe(window, name) }
         }
         watched = current
+        if process.bundleIdentifier == Office.outlook.rawValue {
+            let fields = Set(windows.flatMap(outlookDraftFields))
+            for field in watchedDraftFields.subtracting(fields) {
+                AXObserverRemoveNotification(observer, field, kAXValueChangedNotification as CFString)
+            }
+            for field in fields.subtracting(watchedDraftFields) {
+                _ = subscribe(field, kAXValueChangedNotification)
+            }
+            watchedDraftFields = fields
+        }
+    }
+
+    private func scheduleDraftChange() {
+        draftChange?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.onChange() }
+        draftChange = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(750), execute: work)
     }
 
     deinit {
+        draftChange?.cancel()
         CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
     }
 }
 
 @MainActor
 final class MonitorEvents {
-    static let editors: Set<Office> = [.word, .excel, .powerpoint]
+    static let observedApps = Set(Office.allCases)
     let stream: AsyncStream<Void>
     private let continuation: AsyncStream<Void>.Continuation
     private let center: NotificationCenter
@@ -73,7 +100,7 @@ final class MonitorEvents {
             listeners.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 MainActor.assumeIsolated {
                     if name == NSWorkspace.didWakeNotification {
-                        self?.signal(Self.editors)
+                        self?.signal(Self.observedApps)
                     } else if let process = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                               let id = process.bundleIdentifier, let app = Office(rawValue: id) {
                         self?.signal([app])
@@ -82,16 +109,15 @@ final class MonitorEvents {
             })
         }
         fallback.schedule(deadline: .now() + .seconds(60), repeating: .seconds(60), leeway: .seconds(3))
-        fallback.setEventHandler { [weak self] in self?.signal(Self.editors) }
+        fallback.setEventHandler { [weak self] in self?.signal(Self.observedApps) }
         fallback.resume()
-        pending = Self.editors
+        pending = Self.observedApps
         continuation.yield()
     }
 
     func signal(_ apps: Set<Office>) {
-        let relevant = apps.intersection(Self.editors)
-        guard !relevant.isEmpty else { return }
-        pending.formUnion(relevant)
+        guard !apps.isEmpty else { return }
+        pending.formUnion(apps)
         guard flush == nil else { return }
         let work = DispatchWorkItem { [weak self] in
             self?.flush = nil

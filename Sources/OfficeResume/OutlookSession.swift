@@ -27,15 +27,18 @@ func runOutlookAutomation(_ process: Process, timeout: DispatchTimeInterval) thr
     return bytes
 }
 
-private func outlookScript(_ operation: String, file: URL) throws -> [String: Any] {
+private func outlookScriptBytes(_ operation: String, file: URL) throws -> Data {
     guard let url = Bundle.module.url(forResource: "outlook", withExtension: "js") else {
         throw Failure("The Outlook adapter is missing.")
     }
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
     process.arguments = ["-l", "JavaScript", url.path, operation, file.path]
-    let bytes = try runOutlookAutomation(process, timeout: .seconds(operation == "planned-restore" ? 40 : 15))
-    guard let result = try JSONSerialization.jsonObject(with: bytes) as? [String: Any] else {
+    return try runOutlookAutomation(process, timeout: .seconds(operation.hasSuffix("-restore") ? 40 : 15))
+}
+
+private func outlookScript(_ operation: String, file: URL) throws -> [String: Any] {
+    guard let result = try JSONSerialization.jsonObject(with: outlookScriptBytes(operation, file: file)) as? [String: Any] else {
         throw Failure("Outlook did not complete window automation.")
     }
     return result
@@ -63,6 +66,18 @@ private func outlookControls(_ root: AXUIElement) throws -> [AXUIElement] {
         }
     }
     return result
+}
+
+func outlookDraftFields(_ window: AXUIElement) -> [AXUIElement] {
+    let fields = (try? outlookControls(window)) ?? []
+    let composeIDs = ["subjectTextField", "toTextField", "ccTextField", "bccTextField", "accountPicker"]
+    guard fields.contains(where: { attribute($0, kAXIdentifierAttribute) as? String == "subjectTextField" }) else { return [] }
+    return fields.filter { element in
+        if let id = attribute(element, kAXIdentifierAttribute) as? String, composeIDs.contains(id) { return true }
+        guard attribute(element, kAXRoleAttribute) as? String == kAXTextAreaRole else { return false }
+        var editable = DarwinBoolean(false)
+        return AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &editable) == .success && editable.boolValue
+    }
 }
 
 private func axLabel(_ element: AXUIElement, equals label: String) -> Bool {
@@ -154,15 +169,18 @@ private func hasComposeSubject(_ window: AXUIElement, subject: String?) throws -
     return fields.only.flatMap { attribute($0, kAXValueAttribute) as? String } == subject
 }
 
-private func inspectOutlook(_ process: NSRunningApplication, file: URL, save: Bool, initial: [String: Any]? = nil) throws -> [OutlookEntry] {
+private func inspectOutlook(_ process: NSRunningApplication, file: URL, save: Bool, initial: [String: Any]? = nil,
+                            automatic: Bool = false) throws -> [OutlookEntry] {
     let result = try initial ?? outlookScript(save ? "prepare" : "capture", file: file)
     guard let entries = result["windows"] as? [OutlookEntry] else { throw Failure("Incomplete Outlook inventory.") }
     var enriched = captureOutlookDraftText(entries, process: process)
     let views = try windows(process)
     // Match in both directions so a closed window cannot survive in the checkpoint.
     var matched = Set<Int>()
+    var inlineDrafts: [OutlookEntry] = []
     for view in views {
         guard let key = OutlookWindowKey(view), key.width > 0, key.height > 0 else {
+            if automatic { continue }
             throw Failure("An Outlook window could not be identified.")
         }
         let matches = enriched.indices.filter { index in
@@ -174,20 +192,49 @@ private func inspectOutlook(_ process: NSRunningApplication, file: URL, save: Bo
             return [key.x, key.y, key.width, key.height] == ["x", "y", "width", "height"].compactMap { bounds[$0] }
         }
         guard let index = matches.only, matched.insert(index).inserted else {
+            if automatic { continue }
             throw Failure("An Outlook window changed or was not inventoried.")
         }
         if enriched[index]["kind"] as? String == "mainWindow" {
-            try checkMailSurface(view)
+            if automatic {
+                if let fields = composeText(in: view), let subject = fields["subject"] {
+                    // Leave an inline reply where the user is editing it. Reopen the
+                    // native mailbox draft after Outlook has saved it on ordinary quit.
+                    var draft: OutlookEntry = ["kind": "draftText", "title": subject, "inline": true]
+                    draft.merge(fields) { _, value in value }
+                    inlineDrafts.append(draft)
+                }
+            } else { try checkMailSurface(view) }
             if enriched[index]["view"] as? String == "mail view",
                let outline = try folderOutline(in: view), let row = axList(outline, kAXSelectedRowsAttribute).only {
                 enriched[index]["folderPath"] = try folderPath(row)
             }
         }
     }
+    if automatic {
+        return enriched.enumerated().compactMap { index, entry in
+            guard matched.contains(index), ["mainWindow", "draft", "message", "draftText"].contains(entry["kind"] as? String ?? "")
+            else { return nil }
+            return entry
+        } + inlineDrafts
+    }
     guard matched.count == enriched.count else { throw Failure("An Outlook window closed during inventory.") }
     guard enriched.allSatisfy({ ["mainWindow", "draft", "message", "draftText"].contains($0["kind"] as? String ?? "") })
     else { throw Failure("An Outlook window could not be protected and remains open.") }
     return enriched
+}
+
+@MainActor
+func captureAutomaticOutlook(_ process: NSRunningApplication, file: URL) async throws -> Data? {
+    let access = await AutomationSetup().probe(process.processIdentifier, false)
+    guard access == .allowed else { throw Failure("Outlook Automation: \(access.label)") }
+    let data = try await Task.detached { try outlookScriptBytes("automatic-capture", file: file) }.value
+    try Task.checkCancellation()
+    guard !process.isTerminated, let initial = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        throw Failure("Outlook closed during background capture")
+    }
+    let entries = try inspectOutlook(process, file: file, save: false, initial: initial, automatic: true)
+    return entries.isEmpty ? nil : try JSONSerialization.data(withJSONObject: ["version": 1, "windows": entries], options: [.sortedKeys])
 }
 
 private func focusOutlookWindow(_ window: AXUIElement, process: NSRunningApplication) throws {
@@ -591,11 +638,19 @@ struct OutlookRestoreProgress: Codable {
 }
 
 private func restoreNativeDraft(_ entry: OutlookEntry, _ process: NSRunningApplication,
-                                index: Int, hash: String, progress: OutlookRestoreProgress, navigation: DraftNavigation) throws -> LiveWindow {
-    guard entry["verifiedInDrafts"] as? Bool == true, let account = entry["accountLabel"] as? String,
-          account == (try accountForDraft(entry)), let title = entry["title"] as? String else { throw Failure("The draft recovery identity is incomplete.") }
+                                index: Int, hash: String, progress: OutlookRestoreProgress, navigation: DraftNavigation,
+                                automatic: Bool) throws -> LiveWindow {
+    let from = try accountForDraft(entry)
+    guard automatic || (entry["verifiedInDrafts"] as? Bool == true && entry["accountLabel"] as? String == from),
+          let title = entry["title"] as? String else { throw Failure("The draft recovery identity is incomplete.") }
     func candidates() throws -> [AXUIElement] {
-        try windows(process).filter { attribute($0, kAXTitleAttribute) as? String == title }
+        try windows(process).filter { view in
+            if automatic && entry["inline"] as? Bool == true {
+                guard let fields = composeText(in: view) else { return false }
+                return sameCompose(entry, fields)
+            }
+            return attribute(view, kAXTitleAttribute) as? String == title
+        }
     }
     let existing = try candidates()
     guard let launch = process.launchDate, existing.count <= 1 else {
@@ -631,7 +686,10 @@ private func reopenMailboxDraft(_ entry: OutlookEntry, navigation: DraftNavigati
         }
     }
     let compose: AXUIElement = try waitForOutlook(6, "Outlook could not identify the reopened compose window.") {
-        let candidates = try windows(process).filter { attribute($0, kAXTitleAttribute) as? String == entry["title"] as? String }
+        let candidates = try windows(process).filter { view in
+            if entry["inline"] as? Bool == true { return composeText(in: view).map { sameCompose(entry, $0) } == true }
+            return attribute(view, kAXTitleAttribute) as? String == entry["title"] as? String
+        }
         guard let view = candidates.only, try hasComposeSubject(view, subject: entry["subject"] as? String) else { return nil }
         return view
     }
@@ -650,12 +708,12 @@ private func reopenMailboxDraft(_ entry: OutlookEntry, navigation: DraftNavigati
     }
 }
 
-func restoreOutlookSession(from file: URL) async throws {
-    let finish = try await beginOutlookRestore(from: file)
+func restoreOutlookSession(from file: URL, automatic: Bool = false) async throws {
+    let finish = try await beginOutlookRestore(from: file, automatic: automatic)
     try finish()
 }
 
-func beginOutlookRestore(from file: URL) async throws -> () throws -> Void {
+func beginOutlookRestore(from file: URL, automatic: Bool = false) async throws -> () throws -> Void {
     let checkpoint = try Data(contentsOf: file)
     let entries = try checkpointEntries(checkpoint)
     if Office.outlook.running == nil {
@@ -664,21 +722,22 @@ func beginOutlookRestore(from file: URL) async throws -> () throws -> Void {
         _ = try await NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
     }
     let process = try requireOutlook()
+    if automatic { try await AutomationSetup().requireForCommand(.outlook, capturedPID: process.processIdentifier) }
     if !entries.isEmpty {
         let _: Bool = try waitForOutlook(15) {
             guard let views = try? windows(process), !views.isEmpty else { return nil }
             return true
         }
     }
-    let result = try outlookScript("planned-restore", file: file)
+    let result = try outlookScript(automatic ? "automatic-restore" : "planned-restore", file: file)
     return {
         try finishOutlookRestore(from: file, process: process, checkpoint: checkpoint, entries: entries,
-                                 skippedViews: result["skipped"] as? Int != 0)
+                                 skippedViews: result["skipped"] as? Int != 0, automatic: automatic)
     }
 }
 
 private func finishOutlookRestore(from file: URL, process: NSRunningApplication, checkpoint: Data,
-                                  entries: [OutlookEntry], skippedViews: Bool) throws {
+                                  entries: [OutlookEntry], skippedViews: Bool, automatic: Bool) throws {
     guard !process.isTerminated else { throw Failure("Outlook closed during recovery.") }
     var issues = skippedViews ? ["Outlook could not restore a saved view."] : []
     let progressURL = file.appendingPathExtension("progress.json")
@@ -689,7 +748,8 @@ private func finishOutlookRestore(from file: URL, process: NSRunningApplication,
     let navigation = DraftNavigation(process)
     for (index, entry) in entries.enumerated() where entry["kind"] as? String == "draftText" {
         do {
-            let identity = try restoreNativeDraft(entry, process, index: index, hash: hash, progress: progress, navigation: navigation)
+            let identity = try restoreNativeDraft(entry, process, index: index, hash: hash, progress: progress,
+                                                  navigation: navigation, automatic: automatic)
             if progress.windows[index] != identity {
                 progress.windows[index] = identity
                 try persist(JSONEncoder().encode(progress), to: progressURL)

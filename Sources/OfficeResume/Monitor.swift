@@ -7,13 +7,16 @@ struct History: Codable {
     var windows: [Window]
     var running: Bool
     var setupOnly: Bool?
+    var outlook: Data? = nil
+
+    var hasRecovery: Bool { !windows.isEmpty || outlook != nil }
 
     func openedForSetup(launch date: Date, observedSetupLaunch: Date?) -> Bool {
         launch == date ? setupOnly == true : observedSetupLaunch == date
     }
 
     func holdingSetupLaunch(boot: String, launch: Date) -> History {
-        History(boot: boot, launch: launch, windows: windows, running: false, setupOnly: true)
+        History(boot: boot, launch: launch, windows: windows, running: false, setupOnly: true, outlook: outlook)
     }
 }
 
@@ -31,7 +34,6 @@ private func isPrivateRecoveryFile(_ url: URL?) -> Bool {
     return url.standardizedFileURL.path.hasPrefix(officeSupportDirectory.standardizedFileURL.path + "/")
 }
 
-// Only identified local files can be resumed unattended. Other content stays in its own recovery adapter.
 @MainActor
 func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Office: Date] = [:],
            restoreCheckpoint: (Snapshot) async throws -> Void = restore) async throws {
@@ -86,20 +88,26 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                 let openedForSetup = process?.launchDate.map { date in
                     old?.openedForSetup(launch: date, observedSetupLaunch: setupLaunches[app]) ?? false
                 } ?? false
-                if let prior = old, !prior.windows.isEmpty, !explicitResume, !holdReplay, !openedForSetup,
+                if let prior = old, prior.hasRecovery, !explicitResume, !holdReplay, !openedForSetup,
                    (newBoot && prior.running || process != nil && relaunched) {
-                    let state = Snapshot(version: 1, captured: Date(), apps: [app.rawValue: prior.windows], failures: [:])
-                    // Retain the pre-restore state, including files on temporarily missing volumes.
-                    try encoder.encode(state).write(to: directory.appendingPathComponent(app.rawValue + "-before-restore.json"),
-                                                    options: .atomic)
-                    do { try await restoreCheckpoint(state) }
+                    let recoveryFile = directory.appendingPathComponent(app.rawValue + "-before-restore.json")
+                    do {
+                        if app == .outlook, let data = prior.outlook {
+                            try persist(data, to: recoveryFile)
+                            try await restoreOutlookSession(from: recoveryFile, automatic: true)
+                        } else {
+                            let state = Snapshot(version: 1, captured: Date(), apps: [app.rawValue: prior.windows], failures: [:])
+                            try encoder.encode(state).write(to: recoveryFile, options: .atomic)
+                            try await restoreCheckpoint(state)
+                        }
+                    }
                     catch { print("\(app): \(error.localizedDescription). Previous checkpoint retained.") }
                     guard let launch = app.running?.launchDate else {
-                        let suspended = History(boot: boot, launch: prior.launch, windows: prior.windows, running: false)
+                        let suspended = History(boot: boot, launch: prior.launch, windows: prior.windows, running: false, outlook: prior.outlook)
                         try encoder.encode(suspended).write(to: file, options: .atomic)
                         continue
                     }
-                    let resumed = History(boot: boot, launch: launch, windows: prior.windows, running: true)
+                    let resumed = History(boot: boot, launch: launch, windows: prior.windows, running: true, outlook: prior.outlook)
                     try encoder.encode(resumed).write(to: file, options: .atomic)
                     emptySince[app] = nil
                     continue
@@ -114,18 +122,27 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                 }
                 let currentWindows = try windows(process)
                 events.update(app, windows: currentWindows)
-                let entries = currentWindows.compactMap { window -> Window? in
-                    guard let file = documentURL(window), !isPrivateRecoveryFile(file) else { return nil }
-                    return record(window, file: file)
+                let entries: [Window]
+                var outlook: Data?
+                switch app {
+                case .outlook:
+                    entries = []
+                    if !openedForSetup && !currentWindows.isEmpty {
+                        outlook = try await captureAutomaticOutlook(process, file: file)
+                    }
+                default:
+                    entries = try await captureEditorWindows(app, views: currentWindows, process: process)
+                        .filter { !isPrivateRecoveryFile($0.file) }
                 }
+                let latest = History(boot: boot, launch: launch, windows: entries, running: true, outlook: outlook)
                 // Opening an editor only to review permission must not replay or clear its prior files.
-                if openedForSetup, entries.isEmpty, let prior = old, !prior.windows.isEmpty {
+                if openedForSetup, !latest.hasRecovery, let prior = old, prior.hasRecovery {
                     let held = prior.holdingSetupLaunch(boot: boot, launch: launch)
                     let data = try encoder.encode(held)
                     if data != oldData { try data.write(to: file, options: .atomic) }
                     continue
                 }
-                if entries.isEmpty, old?.windows.isEmpty == false, !(explicitResume && (relaunched || newBoot)) {
+                if !latest.hasRecovery, old?.hasRecovery == true, !(explicitResume && (relaunched || newBoot)) {
                     // Office can drop its windows before its process exits.
                     if emptySince[app] == nil {
                         emptySince[app] = Date()
@@ -133,7 +150,6 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     }
                     if Date().timeIntervalSince(emptySince[app]!) < 20 { continue }
                 } else { emptySince[app] = nil }
-                let latest = History(boot: boot, launch: launch, windows: entries, running: true)
                 let data = try encoder.encode(latest)
                 if data != oldData { try data.write(to: file, options: .atomic) }
             } catch { print("\(app): retained previous checkpoint (\(error.localizedDescription))") }
