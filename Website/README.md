@@ -7,6 +7,7 @@ The Cloudflare Worker serves the existing website and its `/api` routes. The mac
 | Setting | Purpose |
 | --- | --- |
 | `STRIPE_PRICE_MONTHLY`, `STRIPE_PRICE_YEARLY` | Live USD recurring prices for one Office Resume product |
+| `STRIPE_ANNUAL_INTRO_COUPON` | Stripe coupon for $40 off the first $50 annual invoice, with a 100-redemption limit. The Worker credential needs Coupons read access. |
 | `STRIPE_SECRET_KEY` | Server-only Stripe credential for Checkout, portal sessions, and subscription reads |
 | `STRIPE_WEBHOOK_SECRET` | Signing secret for the live `/api/webhooks/stripe` endpoint |
 | `STRIPE_PORTAL_CONFIGURATION` | Office Resume's Customer Portal configuration |
@@ -57,7 +58,7 @@ Apply `migrations/0003_installations.sql` for **Version installs** and `migratio
 
 Apply `migrations/0005_notion_mirror.sql` and `migrations/0006_notion_users.sql` and store `NOTION_SYNC_TOKEN` as an encrypted Worker secret. Scope the connection to the private OfficeResume page and its databases. The Worker syncs every two minutes. Downloads, Version Installs, and Users are reporting views of D1. The Worker locks the pages it mirrors in Notion. A Notion owner can unlock a page, and reporting edits still stay in Notion. Users groups downloads with verified attribution, recorded version installs, and tracked activations by email. The latest build is the highest reported build number. Dashboard counts are computed in D1 and can lead the row views during a backfill.
 
-In **Free Users**, add a row with a valid email to grant access. Move its row to Trash to revoke access. To change an existing email, remove its row and add a new one. Cloudflare keeps the existing grant if the connection cannot read a row and revokes it only after seeing the row in Trash. Add a new row to grant access again. The recipient still verifies their email in the Mac app.
+Apply `migrations/0008_complimentary_expiry.sql` before deploying one-year invitations. In **Free Users**, add an email to grant 365 days of access from the time Cloudflare confirms the row. The recipient signs in using that address. **Sync status** shows the expiry date. Existing open-ended grants retain their terms. Move the row to Trash to revoke access or to replace it with a fresh invitation. If the connection cannot read a row, Cloudflare waits for evidence that it was trashed before revoking the grant.
 
 ## Support incidents
 

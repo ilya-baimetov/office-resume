@@ -37,10 +37,11 @@ export function isAdminPath(path) {
   return path === "/admin" || path.startsWith("/admin/");
 }
 
-export async function hasComplimentaryAccess(db, email, legacyEmails) {
-  if (!db) return legacyEmails.has(email);
-  const row = await db.prepare("SELECT enabled FROM complimentary_access WHERE email = ?").bind(email).first();
-  return row ? row.enabled === 1 : legacyEmails.has(email);
+export async function complimentaryAccess(db, email, legacyEmails, now) {
+  const row = await db?.prepare("SELECT enabled, expires_at FROM complimentary_access WHERE email = ?").bind(email).first();
+  if (!row) return legacyEmails.has(email) ? { expiresAt: null } : null;
+  return row.enabled === 1 && (row.expires_at === null || row.expires_at > now)
+    ? { expiresAt: row.expires_at } : null;
 }
 
 const HEADERS = {
@@ -108,7 +109,7 @@ function filters(fields) {
   return { query, page };
 }
 
-async function readDashboard(db, legacyEmails, fields) {
+async function readDashboard(db, legacyEmails, fields, now) {
   const state = FILTERS.has(fields.state) ? fields.state : "all";
   const { query, page } = filters(fields);
   const statements = [
@@ -118,12 +119,12 @@ async function readDashboard(db, legacyEmails, fields) {
     db.prepare(`SELECT id, downloaded_at, installed_at, activated_at, email, source FROM downloads
       WHERE (${FILTERS.get(state)}) AND (instr(id, ?) > 0 OR instr(COALESCE(email, ''), ?) > 0)
       ORDER BY downloaded_at DESC, id DESC LIMIT ? OFFSET ?`).bind(query, query, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE),
-    db.prepare("SELECT email, enabled FROM complimentary_access ORDER BY email"),
+    db.prepare("SELECT email, enabled, expires_at FROM complimentary_access ORDER BY email"),
   ];
   const [counts, downloads, grants] = await db.batch(statements);
   const emails = new Set(legacyEmails);
   for (const grant of grants.results) {
-    if (grant.enabled) emails.add(grant.email);
+    if (grant.enabled && (grant.expires_at === null || grant.expires_at > now)) emails.add(grant.email);
     else emails.delete(grant.email);
   }
   return {
@@ -222,7 +223,7 @@ export function createAdminRoutes({ db, legacyEmails, origin, clientID, clientSe
           return redirect("/admin?notice=invalid#complimentary");
         }
         await db.prepare(`INSERT INTO complimentary_access (email, enabled, changed_at) VALUES (?, ?, ?)
-          ON CONFLICT(email) DO UPDATE SET enabled = excluded.enabled, changed_at = excluded.changed_at`)
+          ON CONFLICT(email) DO UPDATE SET enabled = excluded.enabled, changed_at = excluded.changed_at, expires_at = NULL`)
           .bind(email, action === "grant" ? 1 : 0, nowMillis()).run();
         return redirect("/admin?notice=" + action + "#complimentary");
       }
@@ -261,7 +262,7 @@ export function createAdminRoutes({ db, legacyEmails, origin, clientID, clientSe
       if ((method === "GET" && (path === "/admin" || path === "/admin/")) ||
           (method === "POST" && path === "/admin/downloads")) {
         const fields = method === "POST" ? await parseRequestBody(request) : {};
-        const data = await readDashboard(db, legacyEmails, fields);
+        const data = await readDashboard(db, legacyEmails, fields, nowMillis());
         return html(dashboard({ ...data, email: session.email, notice: url.searchParams.get("notice") }, escapeHTML));
       }
       return html(adminPage("Page unavailable", '<p><a href="/admin">Return to dashboard</a></p>'), 404);

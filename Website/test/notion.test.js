@@ -82,8 +82,10 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
     Email: { title: [{ text: { content: " USER@example.test " } }] },
   });
   await sync();
-  assert.equal(sql.prepare("SELECT enabled FROM complimentary_access WHERE email = ?").get("user@example.test").enabled, 1);
-  assert.equal(request.properties["Sync status"].rich_text[0].text.content, "Confirmed by Cloudflare");
+  const grant = sql.prepare("SELECT enabled, expires_at FROM complimentary_access WHERE email = ?").get("user@example.test");
+  assert.equal(grant.enabled, 1);
+  assert.equal(grant.expires_at, time + 365 * 86_400_000);
+  assert.equal(request.properties["Sync status"].rich_text[0].text.content, "Free until 2027-12-06 UTC");
   assert.equal(request.is_locked, true);
   assert.match(blocks[0].callout.rich_text[1].text.content, /1 total · 1 website/);
   assert.match(blocks[2].callout.rich_text[1].text.content, /1 active/);
@@ -127,6 +129,10 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
   await sync();
   assert.equal(sql.prepare("SELECT enabled FROM complimentary_access WHERE email = ?").get("user@example.test").enabled, 1);
   request.hidden = false;
+  time = grant.expires_at;
+  await sync();
+  assert.equal(request.properties["Sync status"].rich_text[0].text.content, "Expired 2027-12-06 UTC");
+  assert.match(blocks[2].callout.rich_text[1].text.content, /0 active/);
   request.in_trash = true;
   await sync();
   assert.equal(sql.prepare("SELECT enabled FROM complimentary_access WHERE email = ?").get("user@example.test").enabled, 0);
@@ -139,4 +145,10 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
   sql.prepare("UPDATE complimentary_access SET enabled = 0, changed_at = ? WHERE email = ?").run(time, "user@example.test");
   await sync();
   assert.equal(renewed.in_trash, true);
+
+  sql.prepare("INSERT INTO complimentary_access (email, enabled, changed_at) VALUES (?, 1, ?)").run("legacy@example.test", time);
+  await sync();
+  const legacy = [...pages.values()].find(page => page.properties.Email?.title[0].text.content === "legacy@example.test");
+  assert.equal(legacy.properties["Sync status"].rich_text[0].text.content, "Confirmed by Cloudflare");
+  assert.equal(sql.prepare("SELECT expires_at FROM complimentary_access WHERE email = ?").get("legacy@example.test").expires_at, null);
 });

@@ -1,6 +1,7 @@
 const NOTION_ORIGIN = "https://api.notion.com/v1";
 const NOTION_VERSION = "2025-09-03";
 const BATCH_SIZE = 3;
+const FREE_YEAR_MS = 365 * 24 * 60 * 60 * 1000;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const METRICS = ["Downloads", "Version installs", "Free users", "Last synced"];
 
@@ -140,10 +141,16 @@ async function trashAccessPage(notion, page) {
   await notion("PATCH", `/pages/${page.id}`, { in_trash: true });
 }
 
+function accessStatus(expiresAt, now) {
+  if (expiresAt === null) return "Confirmed by Cloudflare";
+  const day = new Date(expiresAt).toISOString().slice(0, 10);
+  return expiresAt > now ? `Free until ${day} UTC` : `Expired ${day} UTC`;
+}
+
 async function syncAccess(db, notion, source, now) {
   const [pages, { results }] = await Promise.all([
     activePages(notion, source),
-    db.prepare(`SELECT email, enabled, changed_at, notion_page_id FROM complimentary_access
+    db.prepare(`SELECT email, enabled, changed_at, notion_page_id, expires_at FROM complimentary_access
       WHERE enabled = 1 OR notion_page_id IS NOT NULL`).all(),
   ]);
   const known = new Map(results.map(row => [row.email, row]));
@@ -164,10 +171,11 @@ async function syncAccess(db, notion, source, now) {
       continue;
     }
 
+    const status = accessStatus(row.expires_at, now());
     if (!page.is_locked || plain(page.properties.Email?.title) !== row.email || page.properties.Request?.select ||
-        plain(page.properties["Sync status"]?.rich_text) !== "Confirmed by Cloudflare") {
+        plain(page.properties["Sync status"]?.rich_text) !== status) {
       await updatePage(notion, page.id, {
-        Email: title(row.email), Request: { select: null }, "Sync status": { rich_text: [richText("Confirmed by Cloudflare")] },
+        Email: title(row.email), Request: { select: null }, "Sync status": { rich_text: [richText(status)] },
       }, true);
     }
   }
@@ -188,25 +196,26 @@ async function syncAccess(db, notion, source, now) {
     if (!latest || latest.in_trash || latest.archived || latest.parent?.data_source_id !== source ||
         emailOn(latest) !== email || latest.last_edited_time !== page.last_edited_time) continue;
     const stamp = now();
-    const grant = await db.prepare(`INSERT INTO complimentary_access (email, enabled, changed_at, notion_page_id, notion_synced_at)
-      VALUES (?, 1, ?, ?, ?) ON CONFLICT(email) DO UPDATE SET enabled = 1,
+    const grant = await db.prepare(`INSERT INTO complimentary_access (email, enabled, changed_at, notion_page_id, notion_synced_at, expires_at)
+      VALUES (?, 1, ?, ?, ?, ?) ON CONFLICT(email) DO UPDATE SET enabled = 1,
         changed_at = CASE WHEN enabled = 1 THEN changed_at ELSE excluded.changed_at END,
+        expires_at = CASE WHEN enabled = 1 THEN expires_at ELSE excluded.expires_at END,
         notion_page_id = excluded.notion_page_id, notion_synced_at = excluded.changed_at
-      WHERE notion_page_id IS NULL AND (enabled = 1 OR changed_at <= ?) RETURNING changed_at`)
-      .bind(email, stamp, page.id, stamp, Date.parse(page.created_time)).first();
+      WHERE notion_page_id IS NULL AND (enabled = 1 OR changed_at <= ?) RETURNING expires_at`)
+      .bind(email, stamp, page.id, stamp, stamp + FREE_YEAR_MS, Date.parse(page.created_time)).first();
     if (!grant) {
       await setAccessStatus(notion, page, "This grant was revoked in Cloudflare. Add a new row to grant it again.");
       continue;
     }
     known.set(email, { notion_page_id: page.id });
-    await updatePage(notion, page.id, { Email: title(email), "Sync status": { rich_text: [richText("Confirmed by Cloudflare")] } }, true);
+    await updatePage(notion, page.id, { Email: title(email), "Sync status": { rich_text: [richText(accessStatus(grant.expires_at, stamp))] } }, true);
   }
 
   for (const row of results) {
     if (!row.enabled || row.notion_page_id || known.get(row.email)?.notion_page_id) continue;
     const page = await notion("POST", "/pages", {
       parent: { type: "data_source_id", data_source_id: source },
-      properties: { Email: title(row.email), "Sync status": { rich_text: [richText("Confirmed by Cloudflare")] } },
+      properties: { Email: title(row.email), "Sync status": { rich_text: [richText(accessStatus(row.expires_at, now()))] } },
     });
     await notion("PATCH", `/pages/${page.id}`, { is_locked: true });
     await db.prepare(`UPDATE complimentary_access SET notion_page_id = ?, notion_synced_at = ?
@@ -264,14 +273,15 @@ async function findDashboard(notion, id) {
 }
 
 async function updateDashboard(db, notion, kv, page, now) {
+  const stamp = now();
   const snapshot = await db.prepare(`SELECT count(*) AS downloads, count(installed_at) AS installed, count(activated_at) AS activated,
     count(CASE WHEN source = 'website' THEN 1 END) AS website,
     count(CASE WHEN source = 'in_app' THEN 1 END) AS in_app,
     (SELECT count(*) FROM app_installations) AS builds,
-    (SELECT count(*) FROM complimentary_access WHERE enabled = 1) AS grants FROM downloads`).first();
+    (SELECT count(*) FROM complimentary_access WHERE enabled = 1 AND (expires_at IS NULL OR expires_at > ?)) AS grants
+    FROM downloads`).bind(stamp).first();
   const cacheKey = `notion:dashboard:${page}`;
   const cache = await kv.get(cacheKey, "json");
-  const stamp = now();
   if (JSON.stringify(snapshot) === JSON.stringify(cache?.snapshot) && stamp - cache.updated < 15 * 60 * 1000) return;
   const blocks = cache?.blocks ?? await findDashboard(notion, page);
   const values = {

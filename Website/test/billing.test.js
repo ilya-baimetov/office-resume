@@ -365,6 +365,52 @@ test("checkout success page deep-links back into the app", async () => {
   assert.match(body, /office-resume:\/\/account\/complete\?action=billingRefresh/);
 });
 
+test("the capped annual offer uses the regular renewal price and cannot fall through to a full-price charge", async () => {
+  const now = () => Date.UTC(2026, 11, 7);
+  const store = new InMemoryEntitlementStore(now);
+  const email = "new-buyer@example.test";
+  const origin = "https://example.test";
+  const coupon = { id: "launch", amount_off: 4000, currency: "usd", duration: "once",
+    max_redemptions: 100, times_redeemed: 99, valid: true };
+  const posted = [];
+  let stripeRejects = false;
+  const app = createApp(store, { now, stripeSecretKey: "fixture-only", stripePriceMonthly: "price_monthly",
+    stripePriceYearly: "price_yearly", stripeAnnualIntroCoupon: "launch",
+    fetchImpl: async (url, init) => {
+      if (url.endsWith("/coupons/launch")) return Response.json(coupon);
+      assert.equal(url, "https://api.stripe.com/v1/checkout/sessions");
+      posted.push(new URLSearchParams(init.body));
+      if (stripeRejects) return Response.json({}, { status: 400 });
+      return Response.json({ url: "https://checkout.stripe.com/pay/cs_test", amount_subtotal: 5000,
+        amount_total: 1000, currency: "usd" });
+    },
+  });
+  const post = (entry, plan = "yearly") => app(new Request(origin + "/billing/checkout", {
+    method: "POST", body: new URLSearchParams({ entry, plan, offer: "intro" }),
+  }));
+  const pricing = entry => app(new Request(`${origin}/billing/pricing?entry=${entry}`));
+  const first = await store.createBillingEntry(email);
+  assert.match(await (await pricing(first)).text(), /\$10 USD.*first year/s);
+  assert.equal((await post(first, "monthly")).status, 400);
+  assert.equal((await post(first)).status, 303);
+  assert.equal(posted[0].get("line_items[0][price]"), "price_yearly");
+  assert.equal(posted[0].get("discounts[0][coupon]"), "launch");
+  assert.equal(posted[0].has("subscription_data[trial_period_days]"), false);
+
+  const second = await store.createBillingEntry(email);
+  stripeRejects = true;
+  assert.equal((await post(second)).status, 503);
+  assert.equal(posted.length, 2);
+  assert.equal(posted[1].get("discounts[0][coupon]"), "launch");
+
+  coupon.times_redeemed = 100;
+  const third = await store.createBillingEntry(email);
+  assert.doesNotMatch(await (await pricing(third)).text(), /\$10 USD/);
+  assert.equal((await post(third)).status, 409);
+  assert.equal(posted.length, 2);
+  assert.deepEqual(await (await app(new Request(origin + "/billing/intro-offer"))).json(), { available: false });
+});
+
 test("checkout cancel route redirects back to pricing with a fresh token and cancel state", async () => {
   const store = new InMemoryEntitlementStore();
   const app = createApp(store, {

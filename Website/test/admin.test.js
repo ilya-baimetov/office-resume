@@ -10,7 +10,7 @@ function database(t) {
   const sql = new DatabaseSync(":memory:");
   t.after(() => sql.close());
   for (const name of ["0001_downloads.sql", "0002_admin_and_complimentary_access.sql", "0003_installations.sql",
-    "0004_download_sources.sql", "0007_incidents.sql"]) {
+    "0004_download_sources.sql", "0007_incidents.sql", "0008_complimentary_expiry.sql"]) {
     sql.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), "utf8"));
   }
   const prepare = (query, args = []) => ({
@@ -22,6 +22,33 @@ function database(t) {
   const db = { prepare, batch: statements => Promise.all(statements.map(statement => statement.all())) };
   return { db, sql };
 }
+
+test("a timed Notion grant ends at its recorded expiry and falls back to normal access", async t => {
+  const { db, sql } = database(t);
+  const email = "invitee@example.test";
+  let time = Date.UTC(2026, 11, 7);
+  const now = () => time;
+  const expires = time + 365 * 86_400_000;
+  const store = new InMemoryEntitlementStore(now);
+  store.d1 = db;
+  const app = createApp(store, { now, freePassEmails: email });
+  await store.ensureTrialStart(email);
+  sql.prepare("INSERT INTO complimentary_access (email, enabled, changed_at, expires_at) VALUES (?, 1, ?, ?)")
+    .run(email, time, expires);
+  const lookup = async () => {
+    const token = await store.createSession(email);
+    const headers = { authorization: `Bearer ${token}` };
+    return (await app(new Request("https://example.test/entitlements/current", { headers }))).json();
+  };
+  assert.equal((await lookup()).validUntil, new Date(expires).toISOString());
+  time = expires - 1;
+  assert.equal((await lookup()).freePass, true);
+  time = expires;
+  assert.equal((await lookup()).isActive, false);
+  await store.upsertSubscription(email, { status: "active", plan: "yearly", validUntil: new Date(expires + 86_400_000).toISOString() });
+  assert.equal((await lookup()).isActive, true);
+  assert.equal((await lookup()).freePass, undefined);
+});
 
 test("diagnostic submission links only the verified account, retries safely, and exports a private text log", async t => {
   const { db, sql } = database(t);
