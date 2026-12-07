@@ -19,7 +19,7 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
   const kv = new Map();
   const env = {
     NOTION_SYNC_TOKEN: "fixture-token", NOTION_HOME_PAGE: "home", NOTION_DOWNLOADS: "downloads",
-    NOTION_INSTALLS: "installs", NOTION_FREE_USERS: "free", NOTION_USERS: "users", ENTITLEMENTS_DB: { prepare },
+    NOTION_INSTALLS: "installs", NOTION_FREE_USERS: "free", NOTION_USERS: "users", NOTION_INCIDENTS: "incidents", ENTITLEMENTS_DB: { prepare },
     ENTITLEMENTS_KV: {
       get: async (key, type) => kv.has(key) ? (type === "json" ? JSON.parse(kv.get(key)) : kv.get(key)) : null,
       put: async (key, value) => kv.set(key, value),
@@ -75,6 +75,9 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
   sql.prepare("INSERT INTO trials VALUES (?, ?)").run("verified-only@example.test", time);
   sql.prepare("INSERT INTO app_installations (installation_id, build, email, recorded_at) VALUES (?, ?, ?, ?)")
     .run("installation", 34, "user@example.test", time);
+  const incidentID = crypto.randomUUID();
+  sql.prepare("INSERT INTO incidents (id, received_at, account_email, app_version, build, log_json) VALUES (?, ?, ?, ?, ?, ?)")
+    .run(incidentID, time, "user@example.test", "0.5.0", 42, '{"test":"D1-private-log"}');
   const request = newPage({ data_source_id: "free" }, {
     Email: { title: [{ text: { content: " USER@example.test " } }] },
   });
@@ -88,6 +91,11 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
   const install = [...pages.values()].find(page => page.parent.data_source_id === "installs");
   assert.equal(install.properties.Build.number, 34);
   assert.equal(install.is_locked, true);
+  const incident = [...pages.values()].find(page => page.parent.data_source_id === "incidents");
+  assert.equal(incident.is_locked, true);
+  assert.equal(incident.properties.Log.url, `https://officeresume.com/admin/incidents/${incidentID}/log.txt`);
+  assert.equal(incident.properties.Status.select.name, "Open");
+  assert.ok(!JSON.stringify(incident).includes("D1-private-log"));
   const summary = [...pages.values()].find(page => page.parent.data_source_id === "users" &&
     page.properties.Email.title[0].text.content === "user@example.test");
   assert.equal(summary.properties["Latest build"].number, 34);
@@ -102,10 +110,13 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
 
   time += 120_000;
   sql.prepare("UPDATE downloads SET installed_at = ? WHERE id = ?").run(time, "web-download");
+  sql.prepare("UPDATE incidents SET resolved_at = ?, log_json = NULL, notion_dirty = 1 WHERE id = ?").run(time, incidentID);
   request.properties.Email.title[0].text.content = "renamed@example.test";
   await sync();
   assert.equal(download.properties.Installed.date.start, new Date(time).toISOString());
-  assert.equal(pages.size, 5);
+  assert.equal(pages.size, 6);
+  assert.equal(incident.properties.Status.select.name, "Resolved");
+  assert.equal(incident.properties.Log.url, null);
   assert.equal(request.properties.Email.title[0].text.content, "user@example.test");
   assert.equal(sql.prepare("SELECT enabled FROM complimentary_access WHERE email = ?").get("renamed@example.test"), undefined);
 

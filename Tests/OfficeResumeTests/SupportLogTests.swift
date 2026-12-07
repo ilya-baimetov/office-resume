@@ -11,7 +11,7 @@ final class SupportLogTests: XCTestCase {
         return directory
     }
 
-    private func report(_ log: SupportLog, officeVersions: [Office: String] = [:]) async -> String {
+    private func report(_ log: SupportLog, officeVersions: [Office: String] = [:]) async -> SupportReport {
         await log.report(appVersion: "0.4.8", appBuild: "37",
                          macOS: OperatingSystemVersion(majorVersion: 15, minorVersion: 3, patchVersion: 0),
                          officeVersions: officeVersions)
@@ -29,9 +29,9 @@ final class SupportLogTests: XCTestCase {
 
         let current = SupportLog(directory: directory, clock: { end })
         await current.prune()
-        let preview = await report(current)
+        let preview = await report(current).text
         let onDisk = try String(contentsOf: file, encoding: .utf8)
-        XCTAssertTrue(preview.contains("86399s ago · resumeOffice · restore · succeeded · Word"))
+        XCTAssertTrue(preview.contains("2027-01-14T08:00:01.000Z · resumeOffice · restore · succeeded · Word"))
         XCTAssertFalse(preview.contains("Outlook"))
         XCTAssertFalse(onDisk.contains("com.microsoft.Outlook"))
 
@@ -52,8 +52,15 @@ final class SupportLogTests: XCTestCase {
         await log.record(.monitoring, .finish, .failed, error: NSError(domain: privateText, code: 1234))
 
         let onDisk = try String(contentsOf: directory.appendingPathComponent("events.json"), encoding: .utf8)
-        let preview = await report(log, officeVersions: [.word: "16.101", .outlook: privateText])
-        for value in [onDisk, preview] {
+        let submission = await report(log, officeVersions: [.word: "16.101", .outlook: privateText])
+        let preview = submission.text
+        let encoded = try JSONEncoder().encode(submission)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        let events = try XCTUnwrap(payload["events"] as? [[String: Any]])
+        XCTAssertEqual(payload["format"] as? Int, 2)
+        XCTAssertEqual(events.first?["timestamp"] as? String, "2027-01-15T08:00:00.000Z")
+        XCTAssertEqual(events.first?["errorCode"] as? Int, -1001)
+        for value in [onDisk, preview, String(decoding: encoded, as: UTF8.self)] {
             XCTAssertFalse(value.contains("private@example.invalid"))
             XCTAssertFalse(value.contains("Contract.docx"))
             XCTAssertFalse(value.contains("SECRET-DRAFT"))

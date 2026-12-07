@@ -12,6 +12,45 @@ enum SupportOutcome: String, Codable, Sendable {
     case started, succeeded, failed, granted, denied
 }
 
+struct SupportReport: Encodable, Sendable {
+    struct Event: Encodable, Sendable {
+        let timestamp: String
+        let operation: SupportOperation
+        let stage: SupportStage
+        let outcome: SupportOutcome
+        let app: String?
+        let errorKind: String?
+        let errorCode: Int?
+        let elapsedMilliseconds: Int?
+
+        var text: String {
+            var fields = [timestamp, operation.rawValue, stage.rawValue, outcome.rawValue]
+            if let app { fields.append(app) }
+            if let errorKind { fields.append(errorKind) }
+            if let errorCode { fields.append("code=\(errorCode)") }
+            if let elapsedMilliseconds { fields.append("\(elapsedMilliseconds)ms") }
+            return fields.joined(separator: " · ")
+        }
+    }
+
+    let format = 2
+    let appVersion: String
+    let appBuild: String
+    let macOS: String
+    let officeVersions: [String: String]
+    let events: [Event]
+
+    var text: String {
+        var lines = ["Office Resume diagnostic report (format \(format))", "App \(appVersion) (build \(appBuild))", "macOS \(macOS)"]
+        for name in ["Word", "Excel", "PowerPoint", "Outlook"] {
+            if let version = officeVersions[name] { lines.append("\(name) \(version)") }
+        }
+        lines.append("")
+        lines += events.isEmpty ? ["No diagnostic events in the last 24 hours."] : events.map(\.text)
+        return lines.joined(separator: "\n")
+    }
+}
+
 actor SupportLog {
     static let retention: TimeInterval = 24 * 60 * 60
     static let maximumEvents = 256
@@ -81,33 +120,17 @@ actor SupportLog {
     }
 
     func report(appVersion: String?, appBuild: String?, macOS: OperatingSystemVersion,
-                officeVersions: [Office: String]) -> String {
-        let now = clock()
-        let entries = pruned(at: now)
-        var lines = [
-            "Office Resume diagnostic report (format 1)",
-            "App \(Self.version(appVersion)) (build \(Self.version(appBuild)))",
-            "macOS \(macOS.majorVersion).\(macOS.minorVersion).\(macOS.patchVersion)",
-        ]
-        for app in Office.allCases {
-            if let version = officeVersions[app] { lines.append("\(Self.name(app)) \(Self.version(version))") }
+                officeVersions: [Office: String]) -> SupportReport {
+        let timestamp = Date.ISO8601FormatStyle(includingFractionalSeconds: true, timeZone: .gmt)
+        let versions = Dictionary(uniqueKeysWithValues: officeVersions.map { (Self.name($0.key), Self.version($0.value)) })
+        let events = pruned(at: clock()).map { entry in
+            SupportReport.Event(timestamp: entry.date.formatted(timestamp), operation: entry.operation, stage: entry.stage,
+                outcome: entry.outcome, app: entry.app.map(Self.name), errorKind: entry.error?.kind.rawValue,
+                errorCode: entry.error?.code.flatMap { (-32_768...32_767).contains($0) ? $0 : nil },
+                elapsedMilliseconds: entry.elapsedMilliseconds.flatMap { (0...Int(Self.retention * 1000)).contains($0) ? $0 : nil })
         }
-        lines.append("")
-        if entries.isEmpty { lines.append("No diagnostic events in the last 24 hours.") }
-        for entry in entries {
-            let age = Int(now.timeIntervalSince(entry.date))
-            var fields = ["\(age)s ago", entry.operation.rawValue, entry.stage.rawValue, entry.outcome.rawValue]
-            if let app = entry.app { fields.append(Self.name(app)) }
-            if let failure = entry.error {
-                fields.append(failure.kind.rawValue)
-                if let code = failure.code, (-32_768...32_767).contains(code) { fields.append("code=\(code)") }
-            }
-            if let duration = entry.elapsedMilliseconds, (0...Int(Self.retention * 1000)).contains(duration) {
-                fields.append("\(duration)ms")
-            }
-            lines.append(fields.joined(separator: " · "))
-        }
-        return lines.joined(separator: "\n")
+        return SupportReport(appVersion: Self.version(appVersion), appBuild: Self.version(appBuild),
+            macOS: "\(macOS.majorVersion).\(macOS.minorVersion).\(macOS.patchVersion)", officeVersions: versions, events: events)
     }
 
     private func pruned(at now: Date) -> [Entry] {

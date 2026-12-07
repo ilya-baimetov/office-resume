@@ -77,21 +77,27 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
             back.curve(to: NSPoint(x: 4, y: 2), controlPoint1: NSPoint(x: 2, y: 2.9), controlPoint2: NSPoint(x: 2.9, y: 2))
             back.line(to: NSPoint(x: 15, y: 2))
             let front = NSBezierPath(roundedRect: NSRect(x: 5, y: 5, width: 15, height: 11), xRadius: 2, yRadius: 2)
-            let arrow = NSBezierPath()
-            arrow.move(to: NSPoint(x: 9, y: 13))
-            arrow.curve(to: NSPoint(x: 12, y: 10), controlPoint1: NSPoint(x: 9, y: 11), controlPoint2: NSPoint(x: 10, y: 10))
-            arrow.line(to: NSPoint(x: 16, y: 10))
-            arrow.move(to: NSPoint(x: 13.8, y: 8))
-            arrow.line(to: NSPoint(x: 16, y: 10))
-            arrow.line(to: NSPoint(x: 13.8, y: 12))
-            for path in [back, front, arrow] {
+            for path in [back, front] {
                 path.lineWidth = 1.6
                 path.lineJoinStyle = .round
                 path.lineCapStyle = .round
                 path.stroke()
             }
+            let arrow = NSBezierPath()
+            arrow.appendArc(withCenter: NSPoint(x: 12.5, y: 10.5), radius: 3.4,
+                            startAngle: 37, endAngle: 350, clockwise: false)
+            arrow.lineWidth = 1.2
+            arrow.lineCapStyle = .round
+            arrow.stroke()
+
+            NSColor.black.setFill()
+            let arrowhead = NSBezierPath()
+            arrowhead.move(to: NSPoint(x: 14.5, y: 9.1))
+            arrowhead.line(to: NSPoint(x: 16.95, y: 8.75))
+            arrowhead.line(to: NSPoint(x: 15.95, y: 10.65))
+            arrowhead.close()
+            arrowhead.fill()
             if updateAvailable {
-                NSColor.black.setFill()
                 NSBezierPath(ovalIn: NSRect(x: 21, y: 1, width: 4, height: 4)).fill()
             }
             return true
@@ -374,7 +380,9 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
                 appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
                 appBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
                 macOS: ProcessInfo.processInfo.operatingSystemVersion, officeVersions: officeVersions)
-            supportReport.present(report)
+            await supportReport.present(report) { id, report in
+                try await subscription.sendSupportReport(report, id: id)
+            }
         }
     }
 

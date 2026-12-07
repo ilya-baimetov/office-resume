@@ -35,6 +35,7 @@
     "NOTION_INSTALLS": "42fb73b9-298a-815b-a3bd-000bb4236336",
     "NOTION_FREE_USERS": "42fb73b9-298a-8147-a0fd-000be2b378da",
     "NOTION_USERS": "42fb73b9-298a-815e-a2fd-000b78af0876",
+    "NOTION_INCIDENTS": "42fb73b9-298a-81f9-8961-000b389ac343",
     "RESEND_FROM_EMAIL": "Office Resume <no-reply@notify.officeresume.com>",
     "STRIPE_BILLING_RETURN_URL": "https://officeresume.com/"
   }

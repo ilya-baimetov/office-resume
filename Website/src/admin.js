@@ -1,4 +1,6 @@
-import { dashboard, installationsPage, loginPage, adminPage } from "./admin-html.js";
+import { dashboard, installationsPage, incidentsPage, incidentPage, loginPage, adminPage } from "./admin-html.js";
+import { incidentText, LOG_RETENTION_AFTER_RESOLUTION } from "./incidents.js";
+import { isDownloadID } from "./downloads.js";
 
 const SESSION_COOKIE = "__Host-office-resume-admin";
 const SIGN_IN_COOKIE = "__Host-office-resume-google";
@@ -17,6 +19,19 @@ const FILTERS = new Map([
   ["activated", "activated_at IS NOT NULL"],
 ]);
 const PAGE_SIZE = 40;
+const INCIDENTS_PATH = "/admin/incidents";
+const INCIDENT_COLUMNS = "id, received_at, account_email, app_version, build, resolved_at, log_expires_at";
+
+function incidentRoute(path) {
+  const match = /^\/admin\/incidents\/([^/]+)(?:\/(log\.txt|resolve))?$/.exec(path);
+  return match && isDownloadID(match[1]) ? { id: match[1], action: match[2] } : null;
+}
+
+function incidentDestination(path) {
+  if (path === INCIDENTS_PATH) return path;
+  const incident = incidentRoute(path);
+  return incident ? `${INCIDENTS_PATH}/${incident.id}` : "/admin";
+}
 
 export function isAdminPath(path) {
   return path === "/admin" || path.startsWith("/admin/");
@@ -135,7 +150,7 @@ export function createAdminRoutes({ db, legacyEmails, origin, clientID, clientSe
   const callback = origin + GOOGLE_CALLBACK_PATH;
   const clearSignIn = cookie(SIGN_IN_COOKIE, "", 0);
 
-  async function signIn() {
+  async function signIn(destination) {
     if (!clientID || !clientSecret || !db) return html(loginPage("Google sign-in is not configured."), 503);
     const state = randomToken();
     const verifier = randomToken();
@@ -144,11 +159,11 @@ export function createAdminRoutes({ db, legacyEmails, origin, clientID, clientSe
       client_id: clientID, redirect_uri: callback, response_type: "code", scope: "openid email",
       state, code_challenge: await pkceChallenge(verifier), code_challenge_method: "S256", prompt: "select_account",
     }).toString();
-    return redirect(authorize.href, [cookie(SIGN_IN_COOKIE, state + "." + verifier, SIGN_IN_SECONDS)]);
+    return redirect(authorize.href, [cookie(SIGN_IN_COOKIE, `${state}.${verifier}.${destination}`, SIGN_IN_SECONDS)]);
   }
 
   async function completeSignIn(request, url) {
-    const [state, verifier] = requestCookie(request, SIGN_IN_COOKIE).split(".");
+    const [state, verifier, destination = "/admin"] = requestCookie(request, SIGN_IN_COOKIE).split(".");
     const returnedState = url.searchParams.get("state") ?? "";
     const code = url.searchParams.get("code");
     const fail = (message, status) => html(loginPage(message), status, { "Set-Cookie": clearSignIn });
@@ -170,7 +185,7 @@ export function createAdminRoutes({ db, legacyEmails, origin, clientID, clientSe
       db.prepare("INSERT INTO admin_sessions (token_hash, email, expires_at) VALUES (?, ?, ?)")
         .bind(await digest(token), email, now + SESSION_SECONDS * 1000),
     ]);
-    return redirect("/admin", [clearSignIn, cookie(SESSION_COOKIE, token, SESSION_SECONDS)]);
+    return redirect(incidentDestination(destination), [clearSignIn, cookie(SESSION_COOKIE, token, SESSION_SECONDS)]);
   }
 
   return async function adminRoute(request) {
@@ -183,7 +198,7 @@ export function createAdminRoutes({ db, legacyEmails, origin, clientID, clientSe
     }
 
     try {
-      if (method === "GET" && path === "/admin/google") return await signIn();
+      if (method === "GET" && path === "/admin/google") return await signIn(incidentDestination(url.searchParams.get("return")));
       if (method === "GET" && path === GOOGLE_CALLBACK_PATH) return await completeSignIn(request, url);
 
       const token = requestCookie(request, SESSION_COOKIE);
@@ -193,7 +208,7 @@ export function createAdminRoutes({ db, legacyEmails, origin, clientID, clientSe
         .bind(tokenHash, nowMillis()).first();
 
       if (!session) {
-        return html(loginPage(), method === "GET" && (path === "/admin" || path === "/admin/") ? 200 : 401);
+        return html(loginPage("", incidentDestination(path)), method === "GET" && (path === "/admin" || path === "/admin/") ? 200 : 401);
       }
       if (method === "POST" && path === "/admin/sign-out") {
         await db.prepare("DELETE FROM admin_sessions WHERE token_hash = ?").bind(tokenHash).run();
@@ -214,6 +229,34 @@ export function createAdminRoutes({ db, legacyEmails, origin, clientID, clientSe
       if (path === "/admin/installations" && (method === "GET" || method === "POST")) {
         const fields = method === "POST" ? (await parseRequestBody(request)) ?? {} : {};
         return html(installationsPage(await readInstallations(db, fields), escapeHTML));
+      }
+      if (method === "GET" && path === INCIDENTS_PATH) {
+        const { page } = filters({ page: url.searchParams.get("page") });
+        const { results } = await db.prepare(`SELECT ${INCIDENT_COLUMNS} FROM incidents
+          ORDER BY received_at DESC, id DESC LIMIT ? OFFSET ?`).bind(PAGE_SIZE + 1, (page - 1) * PAGE_SIZE).all();
+        return html(incidentsPage({ rows: results.slice(0, PAGE_SIZE), page, hasNext: results.length > PAGE_SIZE }, escapeHTML));
+      }
+      const incident = incidentRoute(path);
+      if (incident) {
+        const detail = `${INCIDENTS_PATH}/${incident.id}`;
+        const now = nowMillis();
+        if (method === "POST" && incident.action === "resolve") {
+          await db.prepare(`UPDATE incidents SET resolved_at = ?, log_expires_at = ?, notion_dirty = 1
+            WHERE id = ? AND resolved_at IS NULL`).bind(now, now + LOG_RETENTION_AFTER_RESOLUTION, incident.id).run();
+          return redirect(detail);
+        }
+        if (method === "GET" && incident.action === "log.txt") {
+          const row = await db.prepare(`SELECT id, received_at, log_json FROM incidents WHERE id = ? AND log_json IS NOT NULL
+            AND (log_expires_at IS NULL OR log_expires_at > ?)`).bind(incident.id, now).first();
+          if (!row) return html(adminPage("Log unavailable", `<p><a href="${detail}">Open incident</a></p>`), 404);
+          return reply(incidentText(row), 200, { "content-type": "text/plain; charset=utf-8",
+            "content-disposition": `attachment; filename="OfficeResume-${row.id}.txt"` });
+        }
+        if (method === "GET" && !incident.action) {
+          const row = await db.prepare(`SELECT ${INCIDENT_COLUMNS}, (log_json IS NOT NULL AND
+            (log_expires_at IS NULL OR log_expires_at > ?)) AS log_available FROM incidents WHERE id = ?`).bind(now, incident.id).first();
+          if (row) return html(incidentPage(row, escapeHTML));
+        }
       }
       if ((method === "GET" && (path === "/admin" || path === "/admin/")) ||
           (method === "POST" && path === "/admin/downloads")) {

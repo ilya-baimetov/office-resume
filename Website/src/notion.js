@@ -90,6 +90,24 @@ async function syncInstalls(db, notion, source) {
   }
 }
 
+async function syncIncidents(db, notion, source) {
+  const { results } = await db.prepare(`SELECT id, received_at, account_email, app_version, build, resolved_at,
+    log_json IS NOT NULL AS has_log, notion_page_id FROM incidents WHERE notion_dirty = 1 ORDER BY received_at, id LIMIT ?`)
+    .bind(BATCH_SIZE).all();
+  for (const row of results) {
+    const page = await upsertPage(notion, source, "Incident ID", row.id, row.notion_page_id, {
+      "Incident ID": title(row.id), Received: date(row.received_at),
+      Status: { select: { name: row.resolved_at === null ? "Open" : "Resolved" } },
+      "App version": { rich_text: [richText(row.app_version)] }, Build: { number: row.build },
+      "Verified email": { email: row.account_email },
+      Log: { url: row.has_log ? `https://officeresume.com/admin/incidents/${row.id}/log.txt` : null },
+    });
+    await db.prepare(`UPDATE incidents SET notion_page_id = ?,
+      notion_dirty = CASE WHEN resolved_at IS ? AND (log_json IS NOT NULL) = ? THEN 0 ELSE 1 END WHERE id = ?`)
+      .bind(page.id, row.resolved_at, row.has_log, row.id).run();
+  }
+}
+
 async function activePages(notion, source) {
   const pages = new Map();
   let cursor;
@@ -269,7 +287,7 @@ async function updateDashboard(db, notion, kv, page, now) {
 }
 
 export async function syncNotion(env, { fetchImpl = fetch.bind(globalThis), now = Date.now } = {}) {
-  const { NOTION_SYNC_TOKEN, NOTION_HOME_PAGE, NOTION_DOWNLOADS, NOTION_INSTALLS, NOTION_FREE_USERS, NOTION_USERS,
+  const { NOTION_SYNC_TOKEN, NOTION_HOME_PAGE, NOTION_DOWNLOADS, NOTION_INSTALLS, NOTION_FREE_USERS, NOTION_USERS, NOTION_INCIDENTS,
     ENTITLEMENTS_DB: db, ENTITLEMENTS_KV: kv } = env;
   if (!NOTION_SYNC_TOKEN || !NOTION_HOME_PAGE || !NOTION_DOWNLOADS || !NOTION_INSTALLS || !NOTION_FREE_USERS || !db || !kv) return;
   const notion = notionClient(NOTION_SYNC_TOKEN, fetchImpl);
@@ -278,4 +296,5 @@ export async function syncNotion(env, { fetchImpl = fetch.bind(globalThis), now 
   await syncInstalls(db, notion, NOTION_INSTALLS);
   if (NOTION_USERS) await syncUsers(db, notion, kv, NOTION_USERS);
   await updateDashboard(db, notion, kv, NOTION_HOME_PAGE, now);
+  if (NOTION_INCIDENTS) await syncIncidents(db, notion, NOTION_INCIDENTS);
 }

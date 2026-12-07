@@ -145,6 +145,21 @@ final class Subscription {
         return (data, http.statusCode)
     }
 
+    func sendSupportReport(_ report: SupportReport, id: UUID) async throws -> UUID {
+        struct Submission: Encodable {
+            let incidentID: String
+            let report: SupportReport
+        }
+        struct Receipt: Decodable { let incidentID: UUID }
+        let submission = Submission(incidentID: id.uuidString.lowercased(), report: report)
+        let (data, status) = try await request("support/incidents", body: submission, authorization: token)
+        if status == 429 { throw Failure("Too many reports were sent. Try again later.") }
+        guard status == 201, let receipt = try? JSONDecoder().decode(Receipt.self, from: data), receipt.incidentID == id else {
+            throw Failure("The report could not be saved. Try again, or copy it for support.")
+        }
+        return receipt.incidentID
+    }
+
     func start(email: String) async throws {
         var random = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, random.count, &random) == errSecSuccess else {

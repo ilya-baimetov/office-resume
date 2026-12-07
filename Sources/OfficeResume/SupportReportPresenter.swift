@@ -1,24 +1,54 @@
 import AppKit
 
 @MainActor
-final class SupportReportPresenter: NSObject, NSSharingServiceDelegate {
-    private static let recipient = "contact@officeresume.com"
-    private var emailService: NSSharingService?
-    private var pendingReport: String?
-
-    func present(_ report: String) {
+final class SupportReportPresenter {
+    func present(_ report: SupportReport, send: (UUID, SupportReport) async throws -> UUID) async {
+        let text = report.text
         let alert = NSAlert()
         alert.messageText = "Report a Problem"
-        alert.informativeText = "Review the last 24 hours of diagnostic events below. Email Report opens a draft for you to review and send."
-        alert.accessoryView = preview(report)
+        alert.informativeText = "Review the diagnostic events below. Send Report shares this log with Office Resume support. If you’re signed in, the report is linked to your account."
+        alert.accessoryView = preview(text)
         alert.addButton(withTitle: "Close").keyEquivalent = "\u{1b}"
         alert.addButton(withTitle: "Copy Report")
-        alert.addButton(withTitle: "Email Report…")
+        alert.addButton(withTitle: "Send Report")
         NSApp.activate(ignoringOtherApps: true)
         switch alert.runModal() {
-        case .alertSecondButtonReturn: copy(report)
-        case .alertThirdButtonReturn: email(report)
-        default: break
+        case .alertSecondButtonReturn: copy(text); return
+        case .alertThirdButtonReturn: break
+        default: return
+        }
+
+        // Retries reuse the same ID in case the Worker stored the report before the connection failed.
+        let id = UUID()
+        while true {
+            do {
+                let incident = try await send(id, report).uuidString.lowercased()
+                let receipt = NSAlert()
+                receipt.messageText = "Report sent"
+                receipt.informativeText = "Keep this incident ID if you need to follow up with support."
+                let field = NSTextField(labelWithString: incident)
+                field.isSelectable = true
+                receipt.accessoryView = field
+                receipt.addButton(withTitle: "Done")
+                receipt.addButton(withTitle: "Copy Incident ID")
+                NSApp.activate(ignoringOtherApps: true)
+                if receipt.runModal() == .alertSecondButtonReturn { copy(incident) }
+                return
+            } catch {
+                let failure = NSAlert()
+                failure.messageText = "Couldn’t send the report"
+                failure.informativeText = error.localizedDescription
+                failure.addButton(withTitle: "Close").keyEquivalent = "\u{1b}"
+                failure.addButton(withTitle: "Try Again")
+                failure.addButton(withTitle: "Copy Report")
+                NSApp.activate(ignoringOtherApps: true)
+                switch failure.runModal() {
+                case .alertSecondButtonReturn: continue
+                case .alertThirdButtonReturn: copy(text)
+                default: break
+                }
+                return
+            }
         }
     }
 
@@ -39,42 +69,6 @@ final class SupportReportPresenter: NSObject, NSSharingServiceDelegate {
         textView.setAccessibilityLabel("Diagnostic report preview")
         scrollView.documentView = textView
         return scrollView
-    }
-
-    private func email(_ report: String) {
-        let items = [report]
-        guard let service = NSSharingService(named: .composeEmail), service.canPerform(withItems: items) else {
-            showEmailFallback(report)
-            return
-        }
-        pendingReport = report
-        emailService = service
-        service.delegate = self
-        service.recipients = [Self.recipient]
-        service.subject = "Office Resume problem report"
-        service.perform(withItems: items)
-    }
-
-    func sharingService(_ sharingService: NSSharingService, didShareItems items: [Any]) {
-        guard sharingService === emailService else { return }
-        pendingReport = nil
-        emailService = nil
-    }
-
-    func sharingService(_ sharingService: NSSharingService, didFailToShareItems items: [Any], error: any Error) {
-        guard sharingService === emailService, let report = pendingReport else { return }
-        pendingReport = nil
-        emailService = nil
-        if (error as NSError).code != NSUserCancelledError { showEmailFallback(report) }
-    }
-
-    private func showEmailFallback(_ report: String) {
-        let alert = NSAlert()
-        alert.messageText = "Couldn’t open an email draft"
-        alert.informativeText = "Copy the report to send it to \(Self.recipient) using your email app or webmail."
-        alert.addButton(withTitle: "Close").keyEquivalent = "\u{1b}"
-        alert.addButton(withTitle: "Copy Report")
-        if alert.runModal() == .alertSecondButtonReturn { copy(report) }
     }
 
     private func copy(_ report: String) {

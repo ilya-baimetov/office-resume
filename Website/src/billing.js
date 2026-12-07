@@ -1,6 +1,7 @@
 import { createDeviceRoutes, DeviceLoginStore, digest } from "./device-login.js";
 import { isDownloadID, markDownloadInstalled, recordInstallations } from "./downloads.js";
 import { createAdminRoutes, hasComplimentaryAccess, isAdminPath } from "./admin.js";
+import { receiveIncident } from "./incidents.js";
 
 const JSON_HEADERS = { "content-type": "application/json", "cache-control": "no-store" };
 const HTML_HEADERS = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" };
@@ -1045,6 +1046,24 @@ export function createApp(store = null, options = {}) {
         helpers: { nowMillis, fetchImpl, escapeHTML, normalize, parseRequestBody, randomToken, timingSafeEqual, digest },
       });
       return adminRoutes(request);
+    }
+    if (request.method === "POST" && path === "/support/incidents") {
+      if (!resolvedStore.d1) return jsonResponse({ error: "Reports are temporarily unavailable." }, 503);
+      try {
+        const account = request.headers.has("Authorization") ? await ensureSession(request) : {};
+        if (account.error) return account.error;
+        await resolvedStore.ensureSchema?.();
+        deviceStore ??= new DeviceLoginStore(resolvedStore.d1, nowMillis);
+        const ip = request.headers.get("CF-Connecting-IP") ?? "local";
+        if (!await deviceStore.limit(await digest("support-report-ip:" + ip), 8)) {
+          return jsonResponse({ error: "Try again later." }, 429);
+        }
+        return await receiveIncident(request, { db: resolvedStore.d1, email: account.session?.email ?? null,
+          now: nowMillis(), json: jsonResponse });
+      } catch {
+        console.error("Office Resume incident submission failed.");
+        return jsonResponse({ error: "Reports are temporarily unavailable." }, 503);
+      }
     }
     if (request.method === "POST" && path === "/downloads/installed") {
       const { downloadID } = await parseRequestBody(request);

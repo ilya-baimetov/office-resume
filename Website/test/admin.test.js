@@ -4,12 +4,13 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createApp, InMemoryEntitlementStore } from "../src/billing.js";
 import { downloadSource, serveDownload } from "../src/downloads.js";
+import { expireIncidentLogs, LOG_RETENTION_AFTER_RESOLUTION } from "../src/incidents.js";
 
 function database(t) {
   const sql = new DatabaseSync(":memory:");
   t.after(() => sql.close());
   for (const name of ["0001_downloads.sql", "0002_admin_and_complimentary_access.sql", "0003_installations.sql",
-    "0004_download_sources.sql"]) {
+    "0004_download_sources.sql", "0007_incidents.sql"]) {
     sql.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), "utf8"));
   }
   const prepare = (query, args = []) => ({
@@ -21,6 +22,70 @@ function database(t) {
   const db = { prepare, batch: statements => Promise.all(statements.map(statement => statement.all())) };
   return { db, sql };
 }
+
+test("diagnostic submission links only the verified account, retries safely, and exports a private text log", async t => {
+  const { db, sql } = database(t);
+  sql.exec("CREATE TABLE login_limits (key TEXT PRIMARY KEY, bucket INTEGER NOT NULL, requests INTEGER NOT NULL)");
+  const origin = "https://officeresume.com";
+  const email = "buyer@example.test";
+  const admin = "admin@example.test";
+  const now = () => time;
+  let time = Date.UTC(2026, 11, 7, 4, 34);
+  const store = new InMemoryEntitlementStore(now);
+  store.d1 = db;
+  const app = createApp(store, { now });
+  const token = await store.createSession(email);
+  const adminToken = "b".repeat(64);
+  const tokenHash = Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(adminToken))).toString("hex");
+  sql.prepare("INSERT INTO admin_accounts (email) VALUES (?)").run(admin);
+  sql.prepare("INSERT INTO admin_sessions (token_hash, email, expires_at) VALUES (?, ?, ?)").run(tokenHash, admin, time + 2 * LOG_RETENTION_AFTER_RESOLUTION);
+  const cookie = `__Host-office-resume-admin=${adminToken}`;
+  const id = crypto.randomUUID();
+  const report = { format: 2, appVersion: "0.5.0", appBuild: "42", macOS: "15.3.0", officeVersions: { Word: "16.101" },
+    events: [{ timestamp: new Date(time).toISOString(), operation: "resumeOffice", stage: "restore", outcome: "failed",
+      app: "Word", errorKind: "cocoa", errorCode: 1, elapsedMilliseconds: 125 }] };
+  const submit = (payload, authorization, ip = "192.0.2.1") => app(new Request(origin + "/support/incidents", {
+    method: "POST", headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip,
+      ...(authorization && { Authorization: `Bearer ${authorization}` }) }, body: JSON.stringify(payload),
+  }));
+  const first = await submit({ incidentID: id, report }, token);
+  assert.equal(first.status, 201);
+  assert.deepEqual(await first.json(), { incidentID: id });
+  assert.equal((await submit({ incidentID: id, report }, token)).status, 201);
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM incidents").get().count, 1);
+  assert.equal(sql.prepare("SELECT account_email FROM incidents WHERE id = ?").get(id).account_email, email);
+  assert.equal((await submit({ incidentID: id, report })).status, 409);
+  assert.equal((await submit({ incidentID: crypto.randomUUID(), report }, "invalid-token")).status, 401);
+  assert.equal((await submit({ incidentID: crypto.randomUUID(), report: { ...report, file: "/Users/example/private.docx" } })).status, 400);
+  assert.equal((await submit({ incidentID: crypto.randomUUID(), report: { ...report, appVersion: "x".repeat(65536) } })).status, 400);
+  const signedOutID = crypto.randomUUID();
+  assert.equal((await submit({ incidentID: signedOutID, report })).status, 201);
+  assert.equal(sql.prepare("SELECT account_email FROM incidents WHERE id = ?").get(signedOutID).account_email, null);
+
+  const detail = `${origin}/admin/incidents/${id}`;
+  const download = () => app(new Request(detail + "/log.txt", { headers: { cookie } }));
+  const unauthorized = await app(new Request(detail + "/log.txt"));
+  assert.equal(unauthorized.status, 401);
+  assert.match(await unauthorized.text(), /\/admin\/google\?return=%2Fadmin%2Fincidents%2F/);
+  const file = await download();
+  assert.equal(file.status, 200);
+  assert.match(file.headers.get("content-disposition"), /attachment; filename="OfficeResume-.+\.txt"/);
+  assert.equal(file.headers.get("cache-control"), "private, no-store");
+  const text = await file.text();
+  assert.ok(text.includes(`Incident ${id}`));
+  assert.match(text, /restore · failed · Word · cocoa · code=1 · 125ms/);
+  assert.ok(!text.includes(email));
+
+  const resolve = headers => app(new Request(detail + "/resolve", { method: "POST", headers }));
+  assert.equal((await resolve({ cookie })).status, 403);
+  assert.equal((await resolve({ cookie, Origin: origin })).status, 303);
+  assert.equal((await download()).status, 200);
+  time += LOG_RETENTION_AFTER_RESOLUTION;
+  assert.equal((await download()).status, 404);
+  await expireIncidentLogs(db, time);
+  assert.equal(sql.prepare("SELECT log_json FROM incidents WHERE id = ?").get(id).log_json, null);
+  assert.ok(sql.prepare("SELECT log_json FROM incidents WHERE id = ?").get(signedOutID).log_json);
+});
 
 test("Google callback uses Worker-compatible fetch and rejects redirects before creating a session", async t => {
   const { db, sql } = database(t);

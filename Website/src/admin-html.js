@@ -54,11 +54,12 @@ export function adminPage(title, contents, narrow = true) {
   <style>${CSS}</style></head><body><main>${narrow ? '<section class="card narrow"><h1>' + title + '</h1>' + contents + '</section>' : contents}</main></body></html>`;
 }
 
-export function loginPage(message = "") {
+export function loginPage(message = "", destination = "/admin") {
+  const link = destination === "/admin" ? "/admin/google" : `/admin/google?return=${encodeURIComponent(destination)}`;
   return adminPage("Office Resume dashboard", `
     ${message ? `<p class="notice" role="status">${message}</p>` : ""}
-    <p class="muted">Sign in to see downloads and manage complimentary access.</p>
-    <a class="button primary" href="/admin/google">Sign in with Google</a>`);
+    <p class="muted">Sign in to the Office Resume dashboard.</p>
+    <a class="button primary" href="${link}">Sign in with Google</a>`);
 }
 
 function utcTime(value) {
@@ -85,6 +86,7 @@ export function dashboard(data, escape) {
   return adminPage("Office Resume dashboard", `
     <header><div><h1>Office Resume dashboard</h1><p class="muted">${escape(email)}</p></div>
     <div class="actions"><a class="button" href="/admin/installations">Version installs</a>
+    <a class="button" href="/admin/incidents">Support incidents</a>
     <form method="post" action="/admin/sign-out"><button>Sign out</button></form></div></header>
     <dl class="counts" aria-label="All-time totals">
       <div class="card"><dt>Downloaded</dt><dd>${totals.downloaded}</dd>
@@ -122,6 +124,31 @@ export function dashboard(data, escape) {
         <tbody>${grantRows || '<tr><td colspan="2">No complimentary accounts.</td></tr>'}</tbody>
       </table></div>
     </section>`, false);
+}
+
+export function incidentsPage({ rows, page, hasNext }, escape) {
+  const entries = rows.map(row => `<tr><td><a href="/admin/incidents/${escape(row.id)}"><code>${escape(row.id)}</code></a></td>
+    <td>${utcTime(row.received_at)}</td><td>${escape(row.app_version)} (${escape(row.build ?? "—")})</td>
+    <td>${escape(row.account_email ?? "Signed out")}</td><td>${row.resolved_at === null ? "Open" : "Resolved"}</td></tr>`).join("");
+  return adminPage("Support incidents", `<header><h1>Support incidents</h1><a href="/admin">Dashboard</a></header>
+    <section class="card"><div class="table-wrap"><table><caption>Timestamps in UTC</caption>
+    <thead><tr><th scope="col">Incident ID</th><th scope="col">Received</th><th scope="col">App version</th>
+    <th scope="col">Verified account</th><th scope="col">Status</th></tr></thead>
+    <tbody>${entries || '<tr><td colspan="5">No reports yet.</td></tr>'}</tbody></table></div>
+    <nav class="navigation" aria-label="Incident pages">
+    ${page > 1 ? `<a href="/admin/incidents?page=${page - 1}">Previous</a>` : ""}
+    ${hasNext ? `<a href="/admin/incidents?page=${page + 1}">Next</a>` : ""}</nav></section>`, false);
+}
+
+export function incidentPage(row, escape) {
+  const path = `/admin/incidents/${escape(row.id)}`;
+  return adminPage("Support incident", `<p><a href="/admin/incidents">All support incidents</a></p>
+    <p><code>${escape(row.id)}</code></p>
+    <p>Received ${utcTime(row.received_at)} UTC<br>Office Resume ${escape(row.app_version)} (build ${escape(row.build ?? "—")})<br>
+    ${escape(row.account_email ?? "Submitted while signed out")}</p>
+    <p>${row.resolved_at === null ? "Open" : `Resolved ${utcTime(row.resolved_at)} UTC`}</p>
+    ${row.log_available ? `<p><a class="button primary" href="${path}/log.txt">Download log.txt</a></p>` : "<p>The diagnostic log has expired.</p>"}
+    ${row.resolved_at === null ? `<form method="post" action="${path}/resolve"><button>Mark resolved</button></form>` : ""}`);
 }
 
 export function installationsPage({ total, rows, query, page, hasNext }, escape) {

@@ -28,7 +28,7 @@ The alpha includes adapters for Word, Excel, PowerPoint and Outlook. A host whos
 
 ## Developer builds and diagnostics
 
-Choose **Report a Problem…** in the menu bar to preview recent diagnostic events. The app keeps this log under `~/.OfficeResume/Diagnostics`, removes events older than 24 hours while running and on launch, and limits the number of entries. Copy the preview or choose **Email Report…** to open a draft addressed to support.
+Choose **Report a Problem…** in the menu bar to preview recent diagnostic events with UTC timestamps. The app keeps the log under `~/.OfficeResume/Diagnostics` and removes events older than 24 hours while running and on launch. Choose **Send Report** to share the previewed events with support and receive an incident ID, or **Copy Report** to copy the text locally.
 
 For public distribution, `scripts/build-package.sh` builds a universal DMG for Apple silicon and Intel Macs. It requires a **Developer ID Application** certificate with its private key in Keychain and a `notarytool` Keychain profile specified by `OFFICE_RESUME_NOTARY_PROFILE`. Set `OFFICE_RESUME_SIGNING_IDENTITY` to select a specific identity when several are available. The script signs the app and installer with hardened runtime, notarizes and staples the app before embedding it, then signs, notarizes, staples and checks the DMG with Gatekeeper. The public artifact is `.build/distribution/release/Office Resume.dmg`. [Apple’s notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
 

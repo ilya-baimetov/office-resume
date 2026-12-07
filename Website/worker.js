@@ -1,6 +1,7 @@
 import { createApp } from "./src/billing.js";
 import { serveDownload, downloadSource } from "./src/downloads.js";
 import { syncNotion } from "./src/notion.js";
+import { expireIncidentLogs } from "./src/incidents.js";
 
 const API_PREFIX = "/api";
 
@@ -13,6 +14,10 @@ function rewriteRequestForBackend(request) {
 
 export default {
   async scheduled(_controller, env) {
+    if (env.ENTITLEMENTS_DB) {
+      try { await expireIncidentLogs(env.ENTITLEMENTS_DB); }
+      catch { console.error("Office Resume incident log expiration failed."); }
+    }
     await syncNotion(env);
   },
 
