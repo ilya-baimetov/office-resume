@@ -26,6 +26,7 @@ function notionClient(token, fetchImpl) {
 }
 
 const richText = (content, annotations) => ({ type: "text", text: { content }, ...(annotations && { annotations }) });
+const linkedText = (content, url) => ({ rich_text: [{ type: "text", text: { content, link: { url } } }] });
 const title = value => ({ title: [richText(value)] });
 const date = value => ({ date: value === null ? null : { start: new Date(value).toISOString() } });
 const plain = runs => runs?.map(run => run.plain_text ?? run.text?.content ?? "").join("") ?? "";
@@ -95,12 +96,14 @@ async function syncIncidents(db, notion, source) {
     log_json IS NOT NULL AS has_log, notion_page_id FROM incidents WHERE notion_dirty = 1 ORDER BY received_at, id LIMIT ?`)
     .bind(BATCH_SIZE).all();
   for (const row of results) {
+    const detailURL = `https://officeresume.com/admin/incidents/${row.id}`;
     const page = await upsertPage(notion, source, "Incident ID", row.id, row.notion_page_id, {
       "Incident ID": title(row.id), Received: date(row.received_at),
       Status: { select: { name: row.resolved_at === null ? "Open" : "Resolved" } },
       "App version": { rich_text: [richText(row.app_version)] }, Build: { number: row.build },
       "Verified email": { email: row.account_email },
-      Log: { url: row.has_log ? `https://officeresume.com/admin/incidents/${row.id}/log.txt` : null },
+      Log: linkedText("incident", detailURL),
+      "Direct download": row.has_log ? linkedText("log", `${detailURL}/log.txt`) : { rich_text: [] },
     });
     await db.prepare(`UPDATE incidents SET notion_page_id = ?,
       notion_dirty = CASE WHEN resolved_at IS ? AND (log_json IS NOT NULL) = ? THEN 0 ELSE 1 END WHERE id = ?`)

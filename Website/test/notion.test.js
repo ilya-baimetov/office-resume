@@ -93,7 +93,9 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
   assert.equal(install.is_locked, true);
   const incident = [...pages.values()].find(page => page.parent.data_source_id === "incidents");
   assert.equal(incident.is_locked, true);
-  assert.equal(incident.properties.Log.url, `https://officeresume.com/admin/incidents/${incidentID}/log.txt`);
+  const detailURL = `https://officeresume.com/admin/incidents/${incidentID}`;
+  assert.deepEqual(incident.properties.Log.rich_text[0].text, { content: "incident", link: { url: detailURL } });
+  assert.deepEqual(incident.properties["Direct download"].rich_text[0].text, { content: "log", link: { url: `${detailURL}/log.txt` } });
   assert.equal(incident.properties.Status.select.name, "Open");
   assert.ok(!JSON.stringify(incident).includes("D1-private-log"));
   const summary = [...pages.values()].find(page => page.parent.data_source_id === "users" &&
@@ -116,7 +118,8 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
   assert.equal(download.properties.Installed.date.start, new Date(time).toISOString());
   assert.equal(pages.size, 6);
   assert.equal(incident.properties.Status.select.name, "Resolved");
-  assert.equal(incident.properties.Log.url, null);
+  assert.equal(incident.properties.Log.rich_text[0].text.link.url, detailURL);
+  assert.deepEqual(incident.properties["Direct download"].rich_text, []);
   assert.equal(request.properties.Email.title[0].text.content, "user@example.test");
   assert.equal(sql.prepare("SELECT enabled FROM complimentary_access WHERE email = ?").get("renamed@example.test"), undefined);
 
