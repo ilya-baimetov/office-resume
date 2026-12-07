@@ -131,15 +131,26 @@ final class Subscription {
 
     func complete(code: String) async throws {
         guard let nonce = verifier else { throw Failure("Request a new sign-in link from this Mac.") }
-        let (data, status) = try await request("auth/device/exchange", body: ["code": code, "verifier": nonce])
+        var signIn = ["code": code, "verifier": nonce]
+        let downloadID = DownloadAttribution.installedID(in: officeSupportDirectory)
+        if let downloadID {
+            signIn["downloadID"] = downloadID.uuidString.lowercased()
+        }
+        let (data, status) = try await request("auth/device/exchange", body: signIn)
         guard verifier == nonce else { return }
         guard status == 200 else { throw Failure("This link has expired or belongs to another sign-in.") }
-        struct Session: Decodable { let sessionToken: String }
+        struct Session: Decodable {
+            let sessionToken: String
+            let downloadLinked: Bool?
+        }
         let session = try JSONDecoder().decode(Session.self, from: data)
         try store(token: session.sessionToken, access: nil)
         access = nil
         token = session.sessionToken
         verifier = nil
+        if let downloadID, session.downloadLinked == true {
+            DownloadAttribution.clear(downloadID, in: officeSupportDirectory)
+        }
         try await refresh(force: true)
     }
 

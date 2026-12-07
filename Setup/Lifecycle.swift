@@ -121,6 +121,14 @@ struct Lifecycle {
         return value
     }
 
+    private func downloadID() -> UUID? {
+        guard Bundle(url: payload)?.object(forInfoDictionaryKey: "OfficeResumeRequiresSubscription") as? Bool == true,
+              let volume = try? payload.resourceValues(forKeys: [.volumeURLKey]).volume,
+              let plist = try? run("/usr/bin/hdiutil", ["info", "-plist"]),
+              let image = DownloadAttribution.diskImage(forVolume: volume, diskImages: Data(plist.utf8)) else { return nil }
+        return DownloadAttribution.id(forDiskImage: image)
+    }
+
     func install(reviewAutomation: Bool = false) async throws {
         try checkBundle(payload)
         let fd = try lockRoot()
@@ -173,6 +181,10 @@ struct Lifecycle {
             throw error
         }
         if installed.contains(legacyApp) { try fm.removeItem(at: legacyApp) }
+        if let downloadID = downloadID() {
+            try? DownloadAttribution.save(downloadID, in: root)
+            await DownloadAttribution.reportInstallation(downloadID)
+        }
     }
 
     func remove() async throws {

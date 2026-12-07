@@ -20,7 +20,8 @@
     "binding": "ASSETS",
     "run_worker_first": [
       "/api",
-      "/api/*"
+      "/api/*",
+      "/downloads/Office-Resume.dmg"
     ]
   },
   "keep_vars": true,

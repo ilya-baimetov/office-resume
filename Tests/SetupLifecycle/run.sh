@@ -5,7 +5,7 @@ mkdir -p "$HOME/.OfficeResume/Temp"
 stage=$(mktemp -d "$HOME/.OfficeResume/Temp/setup-test.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 swiftc Sources/OfficeResume/OpenAtLogin.swift Tests/SetupLifecycle/Fixture.swift -o "$stage/OfficeResume"
-swiftc Setup/Lifecycle.swift Tests/SetupLifecycle/Acceptance.swift -o "$stage/acceptance"
+swiftc Sources/OfficeResume/DownloadAttribution.swift Setup/Lifecycle.swift Tests/SetupLifecycle/Acceptance.swift -o "$stage/acceptance"
 for version in 1 2; do
     app="$stage/$version/Office Resume.app"
     mkdir -p "$app/Contents/MacOS"

@@ -22,3 +22,20 @@ Verify `notify.officeresume.com` for sending in Resend and leave click tracking 
 Run `npm test --prefix Website` to test the Worker. Use a separate Stripe sandbox and isolated test storage to verify sign-in, Checkout, portal cancellation, and the resulting macOS access changes.
 
 After `scripts/build-package.sh` passes notarization and Gatekeeper checks, place `.build/distribution/release/Office Resume.dmg` at `Website/site/downloads/Office-Resume.dmg`. Deploy it with the landing page's download link and verify that the downloaded file matches the local release. Cloudflare serves the disk image as a static asset. Keep the current signed disk image in the assets directory when deploying website updates. [Cloudflare static asset limits](https://developers.cloudflare.com/workers/platform/limits/#account-plan-limits)
+
+## Download attribution
+
+Apply `migrations/0001_downloads.sql` to the `office-resume-entitlements` D1 database before deploying download tracking. The Worker issues a fresh download ID in the redirect URL. Each ID counts once when a full DMG response is served. The bytes and `OfficeResume.dmg` filename are the same for every download.
+
+On macOS, Setup reads the ID from the browser's download-source metadata, keeps it temporarily under `~/.OfficeResume`, and reports installation after Setup succeeds. The first app sign-in with that ID records the verified email. The app clears the local ID after the server confirms the link. Downloads without source metadata still install and sign in, and their reports can remain unmatched. A served response does not confirm the browser received every byte.
+
+In the Cloudflare D1 console for `office-resume-entitlements`, run these queries:
+
+```sql
+SELECT count(*) AS downloaded, count(installed_at) AS installed,
+       count(activated_at) AS activated FROM downloads;
+SELECT id, datetime(downloaded_at / 1000, 'unixepoch') AS downloaded_utc,
+       datetime(installed_at / 1000, 'unixepoch') AS installed_utc,
+       datetime(activated_at / 1000, 'unixepoch') AS activated_utc, email
+FROM downloads ORDER BY downloaded_at DESC;
+```

@@ -1,4 +1,5 @@
 import { createDeviceRoutes, DeviceLoginStore, digest } from "./device-login.js";
+import { isDownloadID, markDownloadInstalled } from "./downloads.js";
 
 const JSON_HEADERS = { "content-type": "application/json", "cache-control": "no-store" };
 const HTML_HEADERS = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" };
@@ -1034,6 +1035,16 @@ export function createApp(store = null, options = {}) {
 
     const url = new URL(request.url);
     const path = url.pathname;
+    if (request.method === "POST" && path === "/downloads/installed") {
+      const { downloadID } = await parseRequestBody(request);
+      if (!isDownloadID(downloadID)) return jsonResponse({ error: "Invalid download ID." }, 400);
+      try {
+        await markDownloadInstalled(resolvedStore.d1, downloadID);
+      } catch {
+        return jsonResponse({ error: "Installation status temporarily unavailable." }, 503);
+      }
+      return new Response(null, { status: 204 });
+    }
     if (path.startsWith("/auth/device/")) {
       // The production handler shares the existing D1 identity and trial tables.
       await resolvedStore.ensureSchema?.();

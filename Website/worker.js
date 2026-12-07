@@ -1,4 +1,5 @@
 import { createApp } from "./src/billing.js";
+import { serveDownload, downloadPath } from "./src/downloads.js";
 
 const API_PREFIX = "/api";
 
@@ -12,6 +13,7 @@ function rewriteRequestForBackend(request) {
 export default {
   async fetch(request, env, context) {
     const url = new URL(request.url);
+    if (url.pathname === downloadPath) return serveDownload(request, env);
     if (url.pathname === API_PREFIX || url.pathname.startsWith(`${API_PREFIX}/`)) {
       if (!globalThis.__officeResumeUnifiedWorkerApp) {
         globalThis.__officeResumeUnifiedWorkerApp = createApp(null, {

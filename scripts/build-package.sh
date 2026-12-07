@@ -49,14 +49,14 @@ plist=/usr/libexec/PlistBuddy
 "$plist" -c 'Delete :NSAppleEventsUsageDescription' "$setup/Contents/Info.plist"
 if [ "$mode" = release ]; then
     for arch in arm64 x86_64; do
-        swiftc -O -target "$arch-apple-macosx13.0" Setup/Lifecycle.swift Setup/main.swift -o "$stage/setup-$arch"
+        swiftc -O -target "$arch-apple-macosx13.0" Sources/OfficeResume/DownloadAttribution.swift Setup/Lifecycle.swift Setup/main.swift -o "$stage/setup-$arch"
     done
     lipo -create "$stage/setup-arm64" "$stage/setup-x86_64" -output "$setup/Contents/MacOS/OfficeResumeSetup"
     for arch in arm64 x86_64; do
         lipo -verify_arch "$arch" "$setup/Contents/MacOS/OfficeResumeSetup"
     done
 else
-    MACOSX_DEPLOYMENT_TARGET=13.0 swiftc -O Setup/Lifecycle.swift Setup/main.swift -o "$setup/Contents/MacOS/OfficeResumeSetup"
+    MACOSX_DEPLOYMENT_TARGET=13.0 swiftc -O Sources/OfficeResume/DownloadAttribution.swift Setup/Lifecycle.swift Setup/main.swift -o "$setup/Contents/MacOS/OfficeResumeSetup"
 fi
 codesign -d --extract-certificates="$stage/signer" "$app"
 identity=$(shasum -a 1 "$stage/signer0" | cut -d' ' -f1)

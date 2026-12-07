@@ -1,3 +1,5 @@
+import { isDownloadID, markDownloadActivated } from "./downloads.js";
+
 const tokenPattern = /^[a-f0-9]{64}$/;
 const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const capacityWindow = 15 * 60_000;
@@ -117,7 +119,7 @@ export function createDeviceRoutes({ store, options, devices, helpers }) {
 <p><a href="office-resume://account/complete?code=${code}">Open Office Resume</a></p>`);
         }
         if (request.method === "POST" && path === "/auth/device/exchange") {
-            const { code, verifier } = await body(request);
+            const { code, verifier, downloadID } = await body(request);
             if (!tokenPattern.test(code ?? "") || !tokenPattern.test(verifier ?? "")) {
                 return json({ error: "Start sign-in again from Office Resume." }, 400);
             }
@@ -125,7 +127,9 @@ export function createDeviceRoutes({ store, options, devices, helpers }) {
             if (!email) return json({ error: "This link has expired or belongs to another sign-in." }, 401);
             const sessionToken = await store().createSession(email);
             await store().ensureTrialStart(email);
-            return json({ sessionToken });
+            const downloadLinked = devices.db && isDownloadID(downloadID)
+                && await markDownloadActivated(devices.db, downloadID, email);
+            return json(downloadLinked ? { sessionToken, downloadLinked: true } : { sessionToken });
         }
         return undefined;
     };
