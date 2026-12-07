@@ -7,7 +7,7 @@ const OFFICE_APPS = ["Word", "Excel", "PowerPoint", "Outlook"];
 const VERSION = /^(?:unknown|[0-9.]{1,24})$/;
 const UTC_TIMESTAMP = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
 const OPERATIONS = new Set(["app", "accessibility", "login", "monitoring", "quitOffice", "resumeOffice", "access", "update"]);
-const STAGES = new Set(["start", "finish", "permission", "prepare", "checkpoint", "close", "restore", "refresh", "signIn", "check", "install"]);
+const STAGES = new Set(["start", "finish", "permission", "prepare", "checkpoint", "close", "restore", "refresh", "signIn", "check", "install", "relaunch"]);
 const OUTCOMES = new Set(["started", "succeeded", "failed", "granted", "denied"]);
 const ERROR_KINDS = new Set(["cocoa", "posix", "network", "system", "office", "other"]);
 
@@ -19,14 +19,19 @@ const isVersion = value => typeof value === "string" && VERSION.test(value);
 const between = (value, min, max) => Number.isInteger(value) && value >= min && value <= max;
 
 function validateEvent(event) {
-  if (!hasOnlyFields(event, ["timestamp", "operation", "stage", "outcome", "app", "errorKind", "errorCode", "elapsedMilliseconds"])) return null;
-  const { timestamp, operation, stage, outcome, app, errorKind, errorCode, elapsedMilliseconds } = event;
+  if (!hasOnlyFields(event, ["timestamp", "operation", "stage", "outcome", "app", "errorKind", "errorCode", "elapsedMilliseconds", "updateBuilds"])) return null;
+  const { timestamp, operation, stage, outcome, app, errorKind, errorCode, elapsedMilliseconds, updateBuilds } = event;
   if (typeof timestamp !== "string" || !UTC_TIMESTAMP.test(timestamp) || !Number.isFinite(Date.parse(timestamp)) ||
       new Date(timestamp).toISOString() !== timestamp || !OPERATIONS.has(operation) || !STAGES.has(stage) || !OUTCOMES.has(outcome)) return null;
   if ((app !== undefined && !OFFICE_APPS.includes(app)) || (errorKind !== undefined && !ERROR_KINDS.has(errorKind))) return null;
   if (errorCode !== undefined && (!errorKind || errorKind === "office" || errorKind === "other" || !between(errorCode, -32768, 32767))) return null;
   if (elapsedMilliseconds !== undefined && !between(elapsedMilliseconds, 0, 86400000)) return null;
-  return { timestamp, operation, stage, outcome, app, errorKind, errorCode, elapsedMilliseconds };
+  if (updateBuilds !== undefined && (!hasOnlyFields(updateBuilds, ["previous", "target"]) || operation !== "update" ||
+      !["install", "relaunch"].includes(stage) || !between(updateBuilds.previous, 1, 9_999_999_999) ||
+      !between(updateBuilds.target, updateBuilds.previous + 1, 9_999_999_999))) return null;
+  if (stage === "relaunch" && (!updateBuilds || !["succeeded", "failed"].includes(outcome))) return null;
+  const builds = updateBuilds && { previous: updateBuilds.previous, target: updateBuilds.target };
+  return { timestamp, operation, stage, outcome, app, errorKind, errorCode, elapsedMilliseconds, updateBuilds: builds };
 }
 
 function validateReport(report) {
@@ -96,10 +101,11 @@ export function incidentText(incident) {
   lines.push("");
   if (report.events.length === 0) lines.push("No diagnostic events in the last 24 hours.");
   for (const event of report.events) {
-    const { timestamp, operation, stage, outcome, app, errorKind, errorCode, elapsedMilliseconds } = event;
+    const { timestamp, operation, stage, outcome, app, errorKind, errorCode, elapsedMilliseconds, updateBuilds } = event;
     const fields = [timestamp, operation, stage, outcome, app, errorKind];
     if (errorCode !== undefined) fields.push(`code=${errorCode}`);
     if (elapsedMilliseconds !== undefined) fields.push(`${elapsedMilliseconds}ms`);
+    if (updateBuilds) fields.push(`build ${updateBuilds.previous} → ${updateBuilds.target}`);
     lines.push(fields.filter(field => field !== undefined).join(" · "));
   }
   return lines.join("\n") + "\n";

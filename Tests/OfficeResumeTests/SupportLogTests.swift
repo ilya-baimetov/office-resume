@@ -88,4 +88,38 @@ final class SupportLogTests: XCTestCase {
         let events = try XCTUnwrap(JSONSerialization.jsonObject(with: diskData) as? [[String: Any]])
         XCTAssertEqual(events.count, SupportLog.maximumEvents)
     }
+
+    func testRelaunchLogsTheBuildTransitionExactlyOnce() async throws {
+        let directory = try workspace()
+        let start = now
+        let builds = UpdateBuilds(previous: 42, target: 43)
+        let old = SupportLog(directory: directory, clock: { start })
+        old.expectRelaunch(builds)
+        let receipt = directory.appendingPathComponent("pending-update.json")
+        let saved = try Data(contentsOf: receipt)
+
+        let new = SupportLog(directory: directory, clock: { start.addingTimeInterval(2) })
+        let firstLaunch = await new.recordRelaunch(runningBuild: 43)
+        XCTAssertTrue(firstLaunch)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: receipt.path))
+        // An interrupted cleanup must not create a second event on the next launch.
+        try saved.write(to: receipt)
+        let duplicateLaunch = await new.recordRelaunch(runningBuild: 43)
+        XCTAssertFalse(duplicateLaunch)
+        let exported = await report(new)
+        XCTAssertEqual(exported.events.count, 1)
+        XCTAssertEqual(exported.events.first?.updateBuilds, builds)
+        XCTAssertTrue(exported.text.contains("update · relaunch · succeeded · build 42 → 43"))
+    }
+
+    func testRelaunchIntoThePreviousBuildRecordsFailure() async throws {
+        let directory = try workspace()
+        let start = now
+        let log = SupportLog(directory: directory, clock: { start })
+        log.expectRelaunch(UpdateBuilds(previous: 42, target: 43))
+        let completed = await log.recordRelaunch(runningBuild: 42)
+        XCTAssertFalse(completed)
+        let exported = await report(log)
+        XCTAssertTrue(exported.text.contains("update · relaunch · failed · build 42 → 43"))
+    }
 }

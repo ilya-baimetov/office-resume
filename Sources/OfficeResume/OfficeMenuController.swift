@@ -14,6 +14,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
     private var refreshingAccess = false
     private weak var accessRefreshButton: NSButton?
     private var item: NSStatusItem?
+    private var showingUpdateConfirmation = false
     private var monitor: Task<Void, Never>?
     private enum Operation { case quit, resume, automation }
     private var setupLaunches: [Office: Date] = [:]
@@ -39,6 +40,11 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         let initialPermission: SupportOutcome = accessibilityTrusted ? .granted : .denied
         Task {
             await supportLog.record(.app, .start, .started)
+            if OfficeUpdates.isInstalled,
+               let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String).flatMap(Int.init),
+               await supportLog.recordRelaunch(runningBuild: build) {
+                showUpdateConfirmation()
+            }
             await supportLog.record(.accessibility, .permission, initialPermission)
         }
         subscription.load()
@@ -260,8 +266,9 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         if updates.configured {
             let updateTitle: String
             if updates.installing { updateTitle = "Installing Update…" }
+            else if updates.available { updateTitle = OfficeUpdates.downloadTitle }
             else if updates.interactive { updateTitle = "Checking for Updates…" }
-            else { updateTitle = updates.available ? "Update Available" : "Check for Updates…" }
+            else { updateTitle = "Check for Updates…" }
             let row = add(updateTitle, #selector(checkForUpdates), enabled: !working && !updates.interactive && updates.canCheck)
             row.image = NSImage(systemSymbolName: updates.available ? "arrow.down.circle.fill" : "arrow.down.circle",
                                 accessibilityDescription: nil)
@@ -293,15 +300,33 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         menu.addItem(.separator())
     }
 
+    private func showUpdateConfirmation() {
+        showingUpdateConfirmation = true
+        refreshStatusButton()
+        Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(15)) }
+            catch { return }
+            self?.showingUpdateConfirmation = false
+            self?.refreshStatusButton()
+        }
+    }
+
+    private func refreshStatusButton() {
+        guard let button = item?.button else { return }
+        let label: String
+        if showingUpdateConfirmation { label = "Office Resume, update installed" }
+        else if updates.available { label = "Office Resume, update available" }
+        else { label = "Office Resume" }
+        guard button.accessibilityLabel() != label else { return }
+        button.title = showingUpdateConfirmation ? "Updated" : ""
+        button.imagePosition = showingUpdateConfirmation ? .imageLeft : .imageOnly
+        button.image = Self.statusIcon(updateAvailable: updates.available && !showingUpdateConfirmation)
+        button.setAccessibilityLabel(label)
+    }
+
     private func refresh() {
         menu.removeAllItems()
-        if let button = item?.button {
-            let label = updates.available ? "Office Resume, update available" : "Office Resume"
-            if button.accessibilityLabel() != label {
-                button.image = Self.statusIcon(updateAvailable: updates.available)
-                button.setAccessibilityLabel(label)
-            }
-        }
+        refreshStatusButton()
         let login = OpenAtLogin.state
         addStatusRows(login: login)
         let trusted = accessibilityTrusted

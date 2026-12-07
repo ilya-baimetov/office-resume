@@ -70,7 +70,9 @@ test("diagnostic submission links only the verified account, retries safely, and
   const id = crypto.randomUUID();
   const report = { format: 2, appVersion: "0.5.0", appBuild: "42", macOS: "15.3.0", officeVersions: { Word: "16.101" },
     events: [{ timestamp: new Date(time).toISOString(), operation: "resumeOffice", stage: "restore", outcome: "failed",
-      app: "Word", errorKind: "cocoa", errorCode: 1, elapsedMilliseconds: 125 }] };
+      app: "Word", errorKind: "cocoa", errorCode: 1, elapsedMilliseconds: 125 },
+    { timestamp: new Date(time).toISOString(), operation: "update", stage: "relaunch", outcome: "succeeded",
+      updateBuilds: { previous: 39, target: 42 } }] };
   const submit = (payload, authorization, ip = "192.0.2.1") => app(new Request(origin + "/support/incidents", {
     method: "POST", headers: { "Content-Type": "application/json", "CF-Connecting-IP": ip,
       ...(authorization && { Authorization: `Bearer ${authorization}` }) }, body: JSON.stringify(payload),
@@ -101,6 +103,7 @@ test("diagnostic submission links only the verified account, retries safely, and
   const text = await file.text();
   assert.ok(text.includes(`Incident ${id}`));
   assert.match(text, /restore · failed · Word · cocoa · code=1 · 125ms/);
+  assert.match(text, /update · relaunch · succeeded · build 39 → 42/);
   assert.ok(!text.includes(email));
 
   const resolve = headers => app(new Request(detail + "/resolve", { method: "POST", headers }));

@@ -3,6 +3,8 @@ import Sparkle
 
 @MainActor
 final class OfficeUpdates: NSObject, SPUUpdaterDelegate {
+    static let downloadTitle = "Download Update"
+
     private enum Request {
         case check
         case install(build: String)
@@ -13,13 +15,16 @@ final class OfficeUpdates: NSObject, SPUUpdaterDelegate {
     private var supportLog: SupportLog?
     private var availableBuild: String?
     private var request: Request?
+    private var approvedBuilds: UpdateBuilds?
     private(set) var approvedInstall = false
 
     var available: Bool { availableBuild != nil }
     var interactive: Bool { request != nil }
-    var installing: Bool {
-        if case .install = request { return true }
-        return false
+    var installing: Bool { requestedBuild != nil }
+
+    private var requestedBuild: String? {
+        if case .install(let build) = request { return build }
+        return nil
     }
 
     static var isInstalled: Bool {
@@ -76,14 +81,37 @@ final class OfficeUpdates: NSObject, SPUUpdaterDelegate {
     fileprivate func choice(for item: SUAppcastItem, userInitiated: Bool) -> SPUUserUpdateChoice? {
         let canInstall = !item.isInformationOnlyUpdate && !item.isMajorUpgrade
         availableBuild = canInstall ? item.versionString : nil
-        // The menu click authorizes the offered build, including when Sparkle checks the feed again.
-        if userInitiated, canInstall, case .install(let build) = request, build == item.versionString {
+        if userInitiated, canInstall, request != nil {
+            let build = item.versionString
+            // A click on Download Update already authorizes the build that was offered.
+            if requestedBuild != build {
+                onChange?()
+                let alert = NSAlert()
+                alert.messageText = "Update available"
+                alert.informativeText = "Office Resume \(item.displayVersionString) (build \(build))\n\nOffice Resume will restart after installing the update."
+                alert.addButton(withTitle: Self.downloadTitle)
+                alert.addButton(withTitle: "Later").keyEquivalent = "\u{1b}"
+                NSApp.activate(ignoringOtherApps: true)
+                guard alert.runModal() == .alertFirstButtonReturn else { return .dismiss }
+            }
+            request = .install(build: build)
             approvedInstall = true
-            Task { await supportLog?.record(.update, .install, .started) }
+            if let source = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String).flatMap(Int.init),
+               let target = Int(build), source > 0, source < target {
+                approvedBuilds = UpdateBuilds(previous: source, target: target)
+            }
+            let builds = approvedBuilds
+            Task { await supportLog?.record(.update, .install, .started, updateBuilds: builds) }
+            onChange?()
             return .install
         }
         if userInitiated, !canInstall, case .check = request { return nil }
         return .dismiss
+    }
+
+    func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
+        guard let approvedBuilds, Int(item.versionString) == approvedBuilds.target else { return }
+        supportLog?.expectRelaunch(approvedBuilds)
     }
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: (any Error)?) {
@@ -92,11 +120,21 @@ final class OfficeUpdates: NSObject, SPUUpdaterDelegate {
         if noUpdate {
             availableBuild = nil
         }
-        let stage: SupportStage = approvedInstall ? .install : .check
-        let result: SupportOutcome = error == nil || (noUpdate && !installing) ? .succeeded : .failed
-        Task { await supportLog?.record(.update, stage, result, error: result == .failed ? error : nil) }
+        if approvedInstall {
+            if let error {
+                let builds = approvedBuilds
+                Task {
+                    if let builds { await supportLog?.recordInstallFailure(builds, error: error) }
+                    else { await supportLog?.record(.update, .install, .failed, error: error) }
+                }
+            }
+        } else {
+            let result: SupportOutcome = error == nil || (noUpdate && !installing) ? .succeeded : .failed
+            Task { await supportLog?.record(.update, .check, result, error: result == .failed ? error : nil) }
+        }
         request = nil
         approvedInstall = false
+        approvedBuilds = nil
         onChange?()
     }
 }
@@ -106,7 +144,7 @@ private final class OfficeUpdateDriver: SPUStandardUserDriver {
     weak var updates: OfficeUpdates?
 
     override func showUserInitiatedUpdateCheck(cancellation: @escaping () -> Void) {
-        if updates?.installing != true { super.showUserInitiatedUpdateCheck(cancellation: cancellation) }
+        // The menu already shows that a check is in progress.
     }
 
     override func showUpdateFound(with item: SUAppcastItem, state: SPUUserUpdateState,
@@ -116,6 +154,21 @@ private final class OfficeUpdateDriver: SPUStandardUserDriver {
         } else {
             super.showUpdateFound(with: item, state: state, reply: reply)
         }
+    }
+
+    override func showUpdateNotFoundWithError(_ error: any Error) async {
+        let value = (error as NSError).userInfo[SPUNoUpdateFoundReasonKey] as? NSNumber
+        let reason = value.flatMap { SPUNoUpdateFoundReason(rawValue: $0.int32Value) }
+        let alert = NSAlert()
+        alert.messageText = reason == .onLatestVersion || reason == .onNewerThanLatestVersion
+            ? "Office Resume is up to date" : "No compatible update available"
+        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+           let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
+            alert.informativeText = "Installed version \(version) (build \(build))"
+        }
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     override func showDownloadInitiated(cancellation: @escaping () -> Void) {

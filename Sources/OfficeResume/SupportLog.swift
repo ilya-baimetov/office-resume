@@ -5,11 +5,19 @@ enum SupportOperation: String, Codable, Sendable {
 }
 
 enum SupportStage: String, Codable, Sendable {
-    case start, finish, permission, prepare, checkpoint, close, restore, refresh, signIn, check, install
+    case start, finish, permission, prepare, checkpoint, close, restore, refresh, signIn, check, install, relaunch
 }
 
 enum SupportOutcome: String, Codable, Sendable {
     case started, succeeded, failed, granted, denied
+}
+
+struct UpdateBuilds: Codable, Equatable, Sendable {
+    let previous: Int
+    let target: Int
+
+    var isValid: Bool { previous > 0 && previous < target && target <= 9_999_999_999 }
+    var text: String { "build \(previous) → \(target)" }
 }
 
 struct SupportReport: Encodable, Sendable {
@@ -22,6 +30,7 @@ struct SupportReport: Encodable, Sendable {
         let errorKind: String?
         let errorCode: Int?
         let elapsedMilliseconds: Int?
+        let updateBuilds: UpdateBuilds?
 
         var text: String {
             var fields = [timestamp, operation.rawValue, stage.rawValue, outcome.rawValue]
@@ -29,6 +38,7 @@ struct SupportReport: Encodable, Sendable {
             if let errorKind { fields.append(errorKind) }
             if let errorCode { fields.append("code=\(errorCode)") }
             if let elapsedMilliseconds { fields.append("\(elapsedMilliseconds)ms") }
+            if let updateBuilds { fields.append(updateBuilds.text) }
             return fields.joined(separator: " · ")
         }
     }
@@ -65,6 +75,14 @@ actor SupportLog {
         let app: Office?
         let error: ErrorCode?
         let elapsedMilliseconds: Int?
+        var updateBuilds: UpdateBuilds? = nil
+        var updateID: UUID? = nil
+    }
+
+    private struct PendingUpdate: Codable {
+        let id: UUID
+        let builds: UpdateBuilds
+        let started: Date
     }
 
     private struct ErrorCode: Codable {
@@ -87,30 +105,90 @@ actor SupportLog {
     }
 
     private let file: URL
+    private let pendingUpdate: URL
     private let clock: @Sendable () -> Date
     private var nextExpiry = Date.distantPast
 
     init(directory: URL = officeSupportDirectory.appendingPathComponent("Diagnostics", isDirectory: true),
          clock: @escaping @Sendable () -> Date = { Date() }) {
         file = directory.appendingPathComponent("events.json")
+        pendingUpdate = directory.appendingPathComponent("pending-update.json")
         self.clock = clock
     }
 
     func record(_ operation: SupportOperation, _ stage: SupportStage, _ outcome: SupportOutcome,
-                app: Office? = nil, error: (any Error)? = nil, started: ContinuousClock.Instant? = nil) {
+                app: Office? = nil, error: (any Error)? = nil, started: ContinuousClock.Instant? = nil,
+                updateBuilds: UpdateBuilds? = nil) {
         let now = clock()
         let elapsed = started.map { start in
             let duration = start.duration(to: .now).components
             return min(Int(Self.retention * 1000), Int(duration.seconds) * 1000 + Int(duration.attoseconds / 1_000_000_000_000_000))
         }
-        do {
-            var recent = Self.recent(try read(), at: now)
-            recent.append(Entry(date: now, operation: operation, stage: stage, outcome: outcome,
-                                app: app, error: error.map(ErrorCode.init), elapsedMilliseconds: elapsed))
-            try write(Array(recent.suffix(Self.maximumEvents)))
-        } catch {
-            // A support log must never prevent an Office operation.
+        _ = try? append(Entry(date: now, operation: operation, stage: stage, outcome: outcome,
+                              app: app, error: error.map(ErrorCode.init), elapsedMilliseconds: elapsed,
+                              updateBuilds: updateBuilds))
+    }
+
+    // Sparkle can terminate the app as soon as this delegate callback returns.
+    nonisolated func expectRelaunch(_ builds: UpdateBuilds) {
+        guard builds.isValid else { return }
+        let receipt = PendingUpdate(id: UUID(), builds: builds, started: clock())
+        try? Self.writePrivate(JSONEncoder().encode(receipt), to: pendingUpdate)
+    }
+
+    func recordRelaunch(runningBuild: Int) -> Bool {
+        guard let receipt = readPendingUpdate() else { return false }
+        let now = clock()
+        guard receipt.started <= now, receipt.started.addingTimeInterval(Self.retention) > now else {
+            clearPendingUpdate(receipt)
+            return false
         }
+        let outcome: SupportOutcome = runningBuild == receipt.builds.target ? .succeeded : .failed
+        let recorded = finishUpdate(receipt, stage: .relaunch, outcome: outcome, error: nil)
+        return recorded && outcome == .succeeded
+    }
+
+    func recordInstallFailure(_ builds: UpdateBuilds, error: any Error) {
+        if let receipt = readPendingUpdate(), receipt.builds == builds {
+            finishUpdate(receipt, stage: .install, outcome: .failed, error: error)
+        } else {
+            record(.update, .install, .failed, error: error, updateBuilds: builds)
+        }
+    }
+
+    @discardableResult
+    private func finishUpdate(_ receipt: PendingUpdate, stage: SupportStage, outcome: SupportOutcome, error: (any Error)?) -> Bool {
+        do {
+            let recorded = try append(Entry(date: clock(), operation: .update, stage: stage, outcome: outcome, app: nil,
+                                            error: error.map(ErrorCode.init), elapsedMilliseconds: nil,
+                                            updateBuilds: receipt.builds, updateID: receipt.id))
+            clearPendingUpdate(receipt)
+            return recorded
+        } catch {
+            // Keep the receipt so a later launch can record the update result.
+            return false
+        }
+    }
+
+    private func readPendingUpdate() -> PendingUpdate? {
+        guard let path = try? profileDestination(pendingUpdate.path),
+              let data = try? Self.readPrivate(from: path, maximumBytes: 512),
+              let receipt = try? JSONDecoder().decode(PendingUpdate.self, from: data), receipt.builds.isValid else { return nil }
+        return receipt
+    }
+
+    private func clearPendingUpdate(_ receipt: PendingUpdate) {
+        guard readPendingUpdate()?.id == receipt.id, let path = try? profileDestination(pendingUpdate.path) else { return }
+        try? FileManager.default.removeItem(at: path)
+    }
+
+    @discardableResult
+    private func append(_ entry: Entry) throws -> Bool {
+        var recent = Self.recent(try read(), at: entry.date)
+        if let id = entry.updateID, recent.contains(where: { $0.updateID == id }) { return false }
+        recent.append(entry)
+        try write(Array(recent.suffix(Self.maximumEvents)))
+        return true
     }
 
     func prune() {
@@ -127,7 +205,8 @@ actor SupportLog {
             SupportReport.Event(timestamp: entry.date.formatted(timestamp), operation: entry.operation, stage: entry.stage,
                 outcome: entry.outcome, app: entry.app.map(Self.name), errorKind: entry.error?.kind.rawValue,
                 errorCode: entry.error?.code.flatMap { (-32_768...32_767).contains($0) ? $0 : nil },
-                elapsedMilliseconds: entry.elapsedMilliseconds.flatMap { (0...Int(Self.retention * 1000)).contains($0) ? $0 : nil })
+                elapsedMilliseconds: entry.elapsedMilliseconds.flatMap { (0...Int(Self.retention * 1000)).contains($0) ? $0 : nil },
+                updateBuilds: entry.updateBuilds.flatMap { $0.isValid ? $0 : nil })
         }
         return SupportReport(appVersion: Self.version(appVersion), appBuild: Self.version(appBuild),
             macOS: "\(macOS.majorVersion).\(macOS.minorVersion).\(macOS.patchVersion)", officeVersions: versions, events: events)
@@ -151,15 +230,30 @@ actor SupportLog {
     private func read() throws -> [Entry] {
         let path = try profileDestination(file.path)
         do {
-            let values = try path.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
-            guard values.isRegularFile == true, let size = values.fileSize, size <= Self.maximumBytes else { return [] }
-            let reader = try FileHandle(forReadingFrom: path)
-            defer { try? reader.close() }
-            guard let data = try reader.read(upToCount: Self.maximumBytes + 1), data.count <= Self.maximumBytes else { return [] }
+            guard let data = try Self.readPrivate(from: path, maximumBytes: Self.maximumBytes) else { return [] }
             return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             return []
         }
+    }
+
+    private static func readPrivate(from path: URL, maximumBytes: Int) throws -> Data? {
+        let values = try path.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values.isRegularFile == true, let size = values.fileSize, size <= maximumBytes else { return nil }
+        let reader = try FileHandle(forReadingFrom: path)
+        defer { try? reader.close() }
+        guard let data = try reader.read(upToCount: maximumBytes + 1), data.count <= maximumBytes else { return nil }
+        return data
+    }
+
+    private static func writePrivate(_ data: Data, to file: URL) throws {
+        let path = try profileDestination(file.path)
+        let files = FileManager.default
+        let directory = path.deletingLastPathComponent()
+        try files.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        try data.write(to: path, options: .atomic)
+        try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
     }
 
     private func write(_ entries: [Entry]) throws {
@@ -168,13 +262,9 @@ actor SupportLog {
         if entries.isEmpty {
             if files.fileExists(atPath: path.path) { try files.removeItem(at: path) }
         } else {
-            let directory = path.deletingLastPathComponent()
-            try files.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
             let data = try JSONEncoder().encode(entries)
-            guard data.count <= Self.maximumBytes else { return }
-            try data.write(to: path, options: .atomic)
-            try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+            guard data.count <= Self.maximumBytes else { throw CocoaError(.fileWriteOutOfSpace) }
+            try Self.writePrivate(data, to: path)
         }
         nextExpiry = entries.first?.date.addingTimeInterval(Self.retention) ?? .distantFuture
     }
