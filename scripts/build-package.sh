@@ -56,7 +56,8 @@ plist=/usr/libexec/PlistBuddy
 "$plist" -c 'Set :CFBundleName Office Resume Setup' "$setup/Contents/Info.plist"
 "$plist" -c 'Set :CFBundleDisplayName Office Resume Setup' "$setup/Contents/Info.plist"
 "$plist" -c 'Set :CFBundleExecutable OfficeResumeSetup' "$setup/Contents/Info.plist"
-"$plist" -c 'Delete :LSUIElement' "$setup/Contents/Info.plist"
+# Launch Setup as an agent so macOS never gives its dialogs a Dock tile.
+"$plist" -c 'Set :LSUIElement true' "$setup/Contents/Info.plist"
 "$plist" -c 'Delete :CFBundleURLTypes' "$setup/Contents/Info.plist"
 "$plist" -c 'Delete :NSAppleEventsUsageDescription' "$setup/Contents/Info.plist"
 if [ "$mode" = release ]; then

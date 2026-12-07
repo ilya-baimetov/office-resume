@@ -141,7 +141,7 @@ enum HostOperation<T> {
 /// Workers own different host journals. Only the completion consumer changes the shared ledger.
 func runHostOperations<T>(_ apps: [Office], perform: @escaping (Office) async throws -> HostOperation<T>,
                           beforeForeground: () async -> Void = {},
-                          completed: (Office, Result<T, Error>) throws -> Void) async throws {
+                          completed: (Office, Result<T, Error>) async throws -> Void) async throws {
     var foreground: [Office: () async throws -> T] = [:]
     try await withThrowingTaskGroup(of: (Office, Result<HostOperation<T>, Error>).self) { group in
         for app in apps {
@@ -152,9 +152,9 @@ func runHostOperations<T>(_ apps: [Office], perform: @escaping (Office) async th
         }
         for try await (app, result) in group {
             switch result {
-            case .success(.finished(let value)): try completed(app, .success(value))
+            case .success(.finished(let value)): try await completed(app, .success(value))
             case .success(.foreground(let finish)): foreground[app] = finish
-            case .failure(let error): try completed(app, .failure(error))
+            case .failure(let error): try await completed(app, .failure(error))
             }
         }
     }
@@ -166,7 +166,7 @@ func runHostOperations<T>(_ apps: [Office], perform: @escaping (Office) async th
         let result: Result<T, Error>
         do { result = .success(try await finish()) }
         catch { result = .failure(error) }
-        try completed(app, result)
+        try await completed(app, result)
     }
 }
 
@@ -235,7 +235,7 @@ private func prepareHost(_ app: Office, process: NSRunningApplication, previous:
     }
 }
 
-func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.allCases) async throws -> String {
+func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.allCases, supportLog: SupportLog? = nil) async throws -> String {
     let lock = try checkpointLock(root)
     defer { withExtendedLifetime(lock) {} }
     let previous = try PlannedSession.read(root)
@@ -255,25 +255,33 @@ func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.a
     }) { app, outcome in
         switch outcome {
         case .success(let entry):
+            await supportLog?.record(.quitOffice, .prepare, .succeeded, app: app)
             if app == .outlook, let prior = previousHosts[app.rawValue], prior.generation != entry.generation {
                 saved.outstandingOutlook = (saved.outstandingOutlook ?? []) + [prior]
             }
             saved.hosts[app.rawValue] = entry
             ready.append(app)
         case .failure(let error):
+            await supportLog?.record(.quitOffice, .prepare, .failed, app: app, error: error)
             errors.append("\(app): \(error.localizedDescription)")
         }
     }
     // Publish before closing even a single host. A failed write leaves every host running.
-    errors += try await publishAndQuit(saved, ready: ready, root: root, stop: quitCapturedHost)
+    errors += try await publishAndQuit(saved, ready: ready, root: root, supportLog: supportLog, stop: quitCapturedHost)
     if !errors.isEmpty { throw Failure(errors.joined(separator: "\n")) }
     return "Office session saved and closed"
 }
 
-func publishAndQuit(_ session: PlannedSession, ready: [Office], root: URL,
+func publishAndQuit(_ session: PlannedSession, ready: [Office], root: URL, supportLog: SupportLog? = nil,
                     stop: @escaping (Office, PlannedHost, URL) async throws -> Void) async throws -> [String] {
     guard !ready.isEmpty else { return [] }
-    try session.write(root)
+    do {
+        try session.write(root)
+        await supportLog?.record(.quitOffice, .checkpoint, .succeeded)
+    } catch {
+        await supportLog?.record(.quitOffice, .checkpoint, .failed, error: error)
+        throw error
+    }
     var failures: [String] = []
     try await runHostOperations(ready, perform: { app in
         guard let entry = session.hosts[app.rawValue] else { throw Failure("Missing host checkpoint.") }
@@ -286,13 +294,20 @@ func publishAndQuit(_ session: PlannedSession, ready: [Office], root: URL,
         try await stop(app, entry, root)
         return .finished(())
     }) { app, outcome in
-        if case let .failure(error) = outcome { failures.append("\(app): \(error.localizedDescription)") }
+        switch outcome {
+        case .success:
+            await supportLog?.record(.quitOffice, .close, .succeeded, app: app)
+        case .failure(let error):
+            await supportLog?.record(.quitOffice, .close, .failed, app: app, error: error)
+            failures.append("\(app): \(error.localizedDescription)")
+        }
     }
     return failures
 }
 
 func resumePlannedOffice(root: URL = plannedSessionRoot,
-                         authorize customAuthorization: ((Office) async throws -> Void)? = nil) async throws -> String {
+                         authorize customAuthorization: ((Office) async throws -> Void)? = nil,
+                         supportLog: SupportLog? = nil) async throws -> String {
     let authorize: (Office) async throws -> Void = customAuthorization ?? { try await AutomationSetup().requireForCommand($0) }
     let lock = try checkpointLock(root)
     defer { withExtendedLifetime(lock) {} }
@@ -394,7 +409,9 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
             if interrupted[app.rawValue]?.generation == entry.generation {
                 try FileManager.default.removeItem(at: preparingFile(app, in: root))
             }
+            await supportLog?.record(.resumeOffice, .restore, .succeeded, app: app)
         } catch {
+            await supportLog?.record(.resumeOffice, .restore, .failed, app: app, error: error)
             errors.append("\(app): \(error.localizedDescription)")
             if entry.resumedLaunch != nil {
                 entry.resumedLaunch = nil

@@ -10,6 +10,7 @@ final class OfficeUpdates: NSObject, SPUUpdaterDelegate {
 
     private var updater: SPUUpdater?
     private var onChange: (() -> Void)?
+    private var supportLog: SupportLog?
     private var availableBuild: String?
     private var request: Request?
     private(set) var approvedInstall = false
@@ -30,7 +31,7 @@ final class OfficeUpdates: NSObject, SPUUpdaterDelegate {
     var configured: Bool { updater != nil }
     var canCheck: Bool { updater?.canCheckForUpdates == true && updater?.sessionInProgress == false }
 
-    func start(onChange: @escaping () -> Void) {
+    func start(supportLog: SupportLog? = nil, onChange: @escaping () -> Void) {
         let bundle = Bundle.main
         let bundleURL = bundle.bundleURL
         let files = FileManager.default
@@ -39,12 +40,14 @@ final class OfficeUpdates: NSObject, SPUUpdaterDelegate {
               files.isWritableFile(atPath: bundleURL.deletingLastPathComponent().path) else { return }
         let driver = OfficeUpdateDriver(hostBundle: bundle, delegate: nil)
         driver.updates = self
+        self.supportLog = supportLog
         let updater = SPUUpdater(hostBundle: bundle, applicationBundle: bundle, userDriver: driver, delegate: self)
         do {
             try updater.start()
             self.onChange = onChange
             self.updater = updater
         } catch {
+            Task { await supportLog?.record(.update, .start, .failed, error: error) }
             NSLog("Office Resume could not start its updater: %@", error.localizedDescription)
         }
     }
@@ -76,6 +79,7 @@ final class OfficeUpdates: NSObject, SPUUpdaterDelegate {
         // The menu click authorizes the offered build, including when Sparkle checks the feed again.
         if userInitiated, canInstall, case .install(let build) = request, build == item.versionString {
             approvedInstall = true
+            Task { await supportLog?.record(.update, .install, .started) }
             return .install
         }
         if userInitiated, !canInstall, case .check = request { return nil }
@@ -83,9 +87,14 @@ final class OfficeUpdates: NSObject, SPUUpdaterDelegate {
     }
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: (any Error)?) {
-        if let error = error as NSError?, error.domain == SUSparkleErrorDomain, error.code == Int(SUError.noUpdateError.rawValue) {
+        let failure = error as NSError?
+        let noUpdate = failure?.domain == SUSparkleErrorDomain && failure?.code == Int(SUError.noUpdateError.rawValue)
+        if noUpdate {
             availableBuild = nil
         }
+        let stage: SupportStage = approvedInstall ? .install : .check
+        let result: SupportOutcome = error == nil || (noUpdate && !installing) ? .succeeded : .failed
+        Task { await supportLog?.record(.update, stage, result, error: result == .failed ? error : nil) }
         request = nil
         approvedInstall = false
         onChange?()

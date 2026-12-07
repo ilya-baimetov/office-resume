@@ -19,6 +19,9 @@ final class SetupController: NSObject, NSApplicationDelegate {
     private func showActions() {
         let exists = lifecycle.hasInstallation
         let panel = NSAlert()
+        if let iconURL = Bundle.main.url(forResource: "OfficeResume", withExtension: "icns") {
+            panel.icon = NSImage(contentsOf: iconURL)
+        }
         panel.messageText = "Office Resume Setup"
         panel.informativeText = exists
             ? "Update Office Resume for this account. Your saved sessions and settings will be kept."
@@ -43,32 +46,33 @@ final class SetupController: NSObject, NSApplicationDelegate {
             confirm.addButton(withTitle: "Remove").hasDestructiveAction = true
             guard confirm.runModal() == .alertSecondButtonReturn else { showActions(); return }
         }
+        let review = permissions.state == .on
         busy = true
         Task {
-            let result = NSAlert()
+            let result: NSAlert?
             do {
                 if removing {
                     try await lifecycle.remove()
+                    let confirmation = NSAlert()
+                    confirmation.messageText = "Office Resume removed"
+                    confirmation.informativeText = "The app’s files, login registration and privacy permissions were cleared for this account."
+                    result = confirmation
                 } else {
-                    let review = permissions.state == .on
                     try await lifecycle.install(reviewAutomation: review)
-                    if review {
-                        busy = false
-                        NSApp.terminate(nil)
-                        return
-                    }
+                    result = nil
                 }
-                result.messageText = removing ? "Office Resume removed" : "Office Resume is running"
-                result.informativeText = removing ? "The app’s files, login registration and privacy permissions were cleared for this account." :
-                    "Open Office Resume in the menu bar. If it asks for Accessibility, click the Accessibility row and select the installed copy in ~/Applications."
             } catch {
-                result.alertStyle = .warning
-                result.messageText = removing ? "Removal did not finish" : "Installation did not finish"
-                result.informativeText = error.localizedDescription
+                let warning = NSAlert()
+                warning.alertStyle = .warning
+                warning.messageText = removing ? "Removal did not finish" : "Installation did not finish"
+                warning.informativeText = error.localizedDescription
+                result = warning
             }
             busy = false
-            NSApp.activate(ignoringOtherApps: true)
-            result.runModal()
+            if let result {
+                NSApp.activate(ignoringOtherApps: true)
+                result.runModal()
+            }
             NSApp.terminate(nil)
         }
     }
@@ -77,7 +81,7 @@ final class SetupController: NSObject, NSApplicationDelegate {
 MainActor.assumeIsolated {
     let application = NSApplication.shared
     let controller = SetupController()
-    application.setActivationPolicy(.regular)
+    application.setActivationPolicy(.accessory)
     application.delegate = controller
     withExtendedLifetime(controller) { application.run() }
 }

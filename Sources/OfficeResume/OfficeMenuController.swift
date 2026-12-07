@@ -6,6 +6,9 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
     private let menu = NSMenu()
     private let subscription = Subscription()
     private let updates = OfficeUpdates()
+    private let supportLog = SupportLog()
+    private let supportReport = SupportReportPresenter()
+    private var presentingSupportReport = false
     private var displayedAccess = false
     private var displayedSubscriptionStatus: AccessStatus?
     private var refreshingAccess = false
@@ -33,8 +36,13 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         statusItem.menu = menu
         // Read our own authorization outside accessibility-driven menu inspection.
         accessibilityTrusted = AXIsProcessTrusted()
+        let initialPermission: SupportOutcome = accessibilityTrusted ? .granted : .denied
+        Task {
+            await supportLog.record(.app, .start, .started)
+            await supportLog.record(.accessibility, .permission, initialPermission)
+        }
         subscription.load()
-        updates.start { [weak self] in self?.refresh() }
+        updates.start(supportLog: supportLog) { [weak self] in self?.refresh() }
         let timer = Timer(timeInterval: 60, target: self, selector: #selector(recheckAccess), userInfo: nil, repeats: true)
         timer.tolerance = 3
         accessTimer = timer
@@ -107,10 +115,12 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
     }
 
     @objc private func recheckAccess() {
+        Task { await supportLog.prune() }
         updateSubscription()
         let granted = AXIsProcessTrusted()
         guard granted != accessibilityTrusted else { return }
         accessibilityTrusted = granted
+        Task { await supportLog.record(.accessibility, .permission, granted ? .granted : .denied) }
         if granted {
             monitorError = nil
             startMonitorIfReady()
@@ -133,6 +143,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
             } catch is CancellationError {
                 // Recovery and permission changes can cancel the observer loop.
             } catch {
+                await supportLog.record(.monitoring, .finish, .failed, error: error)
                 monitorError = error.localizedDescription
             }
             monitor = nil
@@ -301,6 +312,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
             add("Approve Login Item…", #selector(openLoginSettings))
         }
         menu.addItem(.separator())
+        add("Report a Problem…", #selector(showSupportReport))
         let quit = add("Quit", #selector(closeApp), enabled: !working && !updates.installing)
         quit.setAccessibilityLabel("Quit")
         quit.attributedTitle = NSAttributedString(string: quit.title, attributes: [
@@ -321,20 +333,49 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         updates.check()
     }
 
-    private func showDetails(_ title: String, _ details: String) {
+    private func showDetails(_ title: String, _ details: String, offerReport: Bool = false) {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = title
         alert.informativeText = details
+        if offerReport {
+            alert.addButton(withTitle: "Done")
+            alert.addButton(withTitle: "Report a Problem…")
+        }
         NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+        if alert.runModal() == .alertSecondButtonReturn, offerReport { showSupportReport() }
     }
 
     @objc private func showIssue() {
         guard let current = currentIssue else { return }
         issue = nil
-        showDetails(current.title, current.details)
+        showDetails(current.title, current.details, offerReport: true)
         refresh()
+    }
+
+    @objc private func showSupportReport() {
+        menu.cancelTracking()
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in
+            MainActor.assumeIsolated { self?.presentSupportReport() }
+        }
+    }
+
+    private func presentSupportReport() {
+        guard !presentingSupportReport else { return }
+        presentingSupportReport = true
+        let officeVersions = Dictionary(uniqueKeysWithValues: Office.allCases.compactMap { app -> (Office, String)? in
+            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.rawValue),
+                  let version = Bundle(url: url)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return nil }
+            return (app, version)
+        })
+        Task {
+            defer { presentingSupportReport = false }
+            let report = await supportLog.report(
+                appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                appBuild: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String,
+                macOS: ProcessInfo.processInfo.operatingSystemVersion, officeVersions: officeVersions)
+            supportReport.present(report)
+        }
     }
 
     @objc private func openLoginSettings() {
@@ -344,7 +385,10 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
 
     @objc private func toggleLogin() {
         do { try OpenAtLogin.toggle() }
-        catch { issue = ("Login item needs attention", error.localizedDescription) }
+        catch {
+            issue = ("Login item needs attention", error.localizedDescription)
+            Task { await supportLog.record(.login, .finish, .failed, error: error) }
+        }
         refresh()
     }
 
@@ -359,10 +403,15 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         issue = nil
         refresh()
         Task {
+            let command: SupportOperation = quit ? .quitOffice : .resumeOffice
+            let started = ContinuousClock.now
+            await supportLog.record(command, .start, .started)
             await observing?.value
             do {
-                _ = quit ? try await quitPlannedOffice() : try await resumePlannedOffice()
+                _ = quit ? try await quitPlannedOffice(supportLog: supportLog) : try await resumePlannedOffice(supportLog: supportLog)
+                await supportLog.record(command, .finish, .succeeded, started: started)
             } catch {
+                await supportLog.record(command, .finish, .failed, error: error, started: started)
                 issue = (quit ? "Quit Office needs attention" : "Restore needs attention", error.localizedDescription)
             }
             operation = nil
@@ -399,8 +448,12 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
                     accessRefreshButton?.isEnabled = subscription.signedIn
                 }
             }
-            do { try await subscription.refresh(force: force) }
+            do {
+                try await subscription.refresh(force: force)
+                if force { await supportLog.record(.access, .refresh, subscription.signedIn ? .succeeded : .denied) }
+            }
             catch {
+                await supportLog.record(.access, .refresh, .failed, error: error)
                 if force, subscription.signedIn {
                     menu.cancelTracking()
                     showDetails("Couldn’t refresh access", error.localizedDescription)
@@ -456,10 +509,14 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let email = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
+            await supportLog.record(.access, .signIn, .started)
             do {
                 try await subscription.start(email: email)
                 showDetails("Check your email", "Confirm the link and click Open Office Resume on this Mac.")
-            } catch { showDetails("Couldn’t send sign-in link", error.localizedDescription) }
+            } catch {
+                await supportLog.record(.access, .signIn, .failed, error: error)
+                showDetails("Couldn’t send sign-in link", error.localizedDescription, offerReport: true)
+            }
         }
     }
 
@@ -471,8 +528,13 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
             if let code = parts.queryItems?.first(where: { $0.name == "code" })?.value,
                code.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil, subscription.waitingForEmail {
                 Task {
-                    do { try await subscription.complete(code: code) }
-                    catch { showDetails("Couldn’t sign in", error.localizedDescription) }
+                    do {
+                        try await subscription.complete(code: code)
+                        await supportLog.record(.access, .signIn, .succeeded)
+                    } catch {
+                        await supportLog.record(.access, .signIn, .failed, error: error)
+                        showDetails("Couldn’t sign in", error.localizedDescription, offerReport: true)
+                    }
                     reconcileSubscription()
                 }
             } else if parts.queryItems?.contains(where: { $0.name == "action" && $0.value == "billingRefresh" }) == true {

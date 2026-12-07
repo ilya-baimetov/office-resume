@@ -9,7 +9,7 @@ struct Failure: LocalizedError {
     var errorDescription: String? { message }
 }
 
-enum Office: String, Codable, CaseIterable {
+enum Office: String, Codable, CaseIterable, Sendable {
     case word = "com.microsoft.Word"
     case excel = "com.microsoft.Excel"
     case powerpoint = "com.microsoft.Powerpoint"
