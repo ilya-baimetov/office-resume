@@ -1,0 +1,281 @@
+const NOTION_ORIGIN = "https://api.notion.com/v1";
+const NOTION_VERSION = "2025-09-03";
+const BATCH_SIZE = 3;
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const METRICS = ["Downloads", "Version installs", "Free users", "Last synced"];
+
+class NotionError extends Error {
+  constructor(status) {
+    super(`Notion request returned HTTP ${status}`);
+    this.status = status;
+  }
+}
+
+function notionClient(token, fetchImpl) {
+  return async (method, path, body) => {
+    const response = await fetchImpl(NOTION_ORIGIN + path, {
+      method,
+      redirect: "manual",
+      headers: { Authorization: `Bearer ${token}`, "Notion-Version": NOTION_VERSION, "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!response.ok) throw new NotionError(response.status);
+    return response.json();
+  };
+}
+
+const richText = (content, annotations) => ({ type: "text", text: { content }, ...(annotations && { annotations }) });
+const title = value => ({ title: [richText(value)] });
+const date = value => ({ date: value === null ? null : { start: new Date(value).toISOString() } });
+const plain = runs => runs?.map(run => run.plain_text ?? run.text?.content ?? "").join("") ?? "";
+
+async function retrievePage(notion, id) {
+  try {
+    return await notion("GET", `/pages/${id}`);
+  } catch (error) {
+    if (error instanceof NotionError && error.status === 404) return null;
+    throw error;
+  }
+}
+
+const updatePage = (notion, id, properties, lock = false) => notion("PATCH", `/pages/${id}`, {
+  properties, ...(lock ? { is_locked: true } : {}),
+});
+
+async function upsertPage(notion, source, key, value, id, properties) {
+  if (id) {
+    try {
+      return await updatePage(notion, id, properties, true);
+    } catch (error) {
+      if (!(error instanceof NotionError) || error.status !== 404) throw error;
+    }
+  }
+  const matches = await notion("POST", `/data_sources/${source}/query`, {
+    filter: { property: key, title: { equals: value } }, page_size: 2,
+  });
+  if (matches.results.length > 1) throw new Error("Duplicate Notion key");
+  if (matches.results.length === 1) return updatePage(notion, matches.results[0].id, properties, true);
+  const page = await notion("POST", "/pages", { parent: { type: "data_source_id", data_source_id: source }, properties });
+  return notion("PATCH", `/pages/${page.id}`, { is_locked: true });
+}
+
+async function syncDownloads(db, notion, source) {
+  const { results } = await db.prepare(`SELECT id, source, downloaded_at, installed_at, activated_at, email, notion_page_id
+    FROM downloads WHERE notion_dirty = 1 ORDER BY downloaded_at, id LIMIT ?`).bind(BATCH_SIZE).all();
+  for (const row of results) {
+    const page = await upsertPage(notion, source, "Download ID", row.id, row.notion_page_id, {
+      "Download ID": title(row.id),
+      Source: { select: { name: row.source === "in_app" ? "In-app update" : "Website" } },
+      Downloaded: date(row.downloaded_at), Installed: date(row.installed_at), Activated: date(row.activated_at),
+      "Verified email": { email: row.email },
+    });
+    await db.prepare(`UPDATE downloads SET notion_page_id = ?,
+      notion_dirty = CASE WHEN installed_at IS ? AND activated_at IS ? AND email IS ? THEN 0 ELSE 1 END
+      WHERE id = ?`).bind(page.id, row.installed_at, row.activated_at, row.email, row.id).run();
+  }
+}
+
+async function syncInstalls(db, notion, source) {
+  const { results } = await db.prepare(`SELECT installation_id, build, email, recorded_at FROM app_installations
+    WHERE notion_page_id IS NULL ORDER BY recorded_at, installation_id, build LIMIT ?`).bind(BATCH_SIZE).all();
+  for (const row of results) {
+    const key = `${row.installation_id}/${row.build}`;
+    const page = await upsertPage(notion, source, "Install ID", key, null, {
+      "Install ID": title(key), "Installation ID": { rich_text: [richText(row.installation_id)] },
+      Build: { number: row.build }, "Verified email": { email: row.email }, Recorded: date(row.recorded_at),
+    });
+    await db.prepare("UPDATE app_installations SET notion_page_id = ? WHERE installation_id = ? AND build = ?")
+      .bind(page.id, row.installation_id, row.build).run();
+  }
+}
+
+async function activePages(notion, source) {
+  const pages = new Map();
+  let cursor;
+  do {
+    const result = await notion("POST", `/data_sources/${source}/query`, {
+      page_size: 100, ...(cursor ? { start_cursor: cursor } : {}),
+    });
+    for (const page of result.results) {
+      if (page.parent?.data_source_id === source && !page.in_trash && !page.archived) pages.set(page.id, page);
+    }
+    cursor = result.has_more ? result.next_cursor : null;
+  } while (cursor);
+  return pages;
+}
+
+function emailOn(page) {
+  return plain(page.properties.Email?.title).trim().toLowerCase();
+}
+
+async function setAccessStatus(notion, page, status) {
+  if (plain(page.properties["Sync status"]?.rich_text) !== status) {
+    await updatePage(notion, page.id, { "Sync status": { rich_text: [richText(status)] } });
+  }
+}
+
+async function trashAccessPage(notion, page) {
+  await notion("PATCH", `/pages/${page.id}`, { in_trash: true });
+}
+
+async function syncAccess(db, notion, source, now) {
+  const [pages, { results }] = await Promise.all([
+    activePages(notion, source),
+    db.prepare(`SELECT email, enabled, changed_at, notion_page_id FROM complimentary_access
+      WHERE enabled = 1 OR notion_page_id IS NOT NULL`).all(),
+  ]);
+  const known = new Map(results.map(row => [row.email, row]));
+  for (const row of results) {
+    if (!row.notion_page_id) continue;
+
+    // Missing permissions and moved pages are not evidence of a removal.
+    const page = pages.get(row.notion_page_id) ?? await retrievePage(notion, row.notion_page_id);
+    pages.delete(row.notion_page_id);
+    if (!page || page.parent?.data_source_id !== source) continue;
+    const removed = page.in_trash || page.archived;
+    if (!row.enabled || removed) {
+      if (!removed) await trashAccessPage(notion, page);
+      const changedAt = row.enabled ? now() : row.changed_at;
+      await db.prepare(`UPDATE complimentary_access SET enabled = 0, changed_at = ?, notion_synced_at = ?, notion_page_id = NULL
+        WHERE email = ? AND changed_at = ? AND notion_page_id = ?`)
+        .bind(changedAt, changedAt, row.email, row.changed_at, row.notion_page_id).run();
+      continue;
+    }
+
+    if (!page.is_locked || plain(page.properties.Email?.title) !== row.email || page.properties.Request?.select ||
+        plain(page.properties["Sync status"]?.rich_text) !== "Confirmed by Cloudflare") {
+      await updatePage(notion, page.id, {
+        Email: title(row.email), Request: { select: null }, "Sync status": { rich_text: [richText("Confirmed by Cloudflare")] },
+      }, true);
+    }
+  }
+
+  for (const page of [...pages.values()].sort((a, b) => a.created_time?.localeCompare(b.created_time) || a.id.localeCompare(b.id))) {
+    const email = emailOn(page);
+    if (email.length > 254 || !EMAIL.test(email)) {
+      if (email) await setAccessStatus(notion, page, "Enter a valid email address.");
+      continue;
+    }
+    if (known.get(email)?.notion_page_id) {
+      await setAccessStatus(notion, page, "This email already has a row.");
+      continue;
+    }
+
+    // Re-read a new row before granting in case the admin changed or trashed it.
+    const latest = await retrievePage(notion, page.id);
+    if (!latest || latest.in_trash || latest.archived || latest.parent?.data_source_id !== source ||
+        emailOn(latest) !== email || latest.last_edited_time !== page.last_edited_time) continue;
+    const stamp = now();
+    const grant = await db.prepare(`INSERT INTO complimentary_access (email, enabled, changed_at, notion_page_id, notion_synced_at)
+      VALUES (?, 1, ?, ?, ?) ON CONFLICT(email) DO UPDATE SET enabled = 1,
+        changed_at = CASE WHEN enabled = 1 THEN changed_at ELSE excluded.changed_at END,
+        notion_page_id = excluded.notion_page_id, notion_synced_at = excluded.changed_at
+      WHERE notion_page_id IS NULL AND (enabled = 1 OR changed_at <= ?) RETURNING changed_at`)
+      .bind(email, stamp, page.id, stamp, Date.parse(page.created_time)).first();
+    if (!grant) {
+      await setAccessStatus(notion, page, "This grant was revoked in Cloudflare. Add a new row to grant it again.");
+      continue;
+    }
+    known.set(email, { notion_page_id: page.id });
+    await updatePage(notion, page.id, { Email: title(email), "Sync status": { rich_text: [richText("Confirmed by Cloudflare")] } }, true);
+  }
+
+  for (const row of results) {
+    if (!row.enabled || row.notion_page_id || known.get(row.email)?.notion_page_id) continue;
+    const page = await notion("POST", "/pages", {
+      parent: { type: "data_source_id", data_source_id: source },
+      properties: { Email: title(row.email), "Sync status": { rich_text: [richText("Confirmed by Cloudflare")] } },
+    });
+    await notion("PATCH", `/pages/${page.id}`, { is_locked: true });
+    await db.prepare(`UPDATE complimentary_access SET notion_page_id = ?, notion_synced_at = ?
+      WHERE email = ? AND enabled = 1 AND changed_at = ? AND notion_page_id IS NULL`)
+      .bind(page.id, row.changed_at, row.email, row.changed_at).run();
+  }
+}
+
+async function syncUsers(db, notion, kv, source) {
+  const cursorKey = `notion:users:${source}:cursor`;
+  const current = await kv.get(cursorKey) ?? "";
+  const { results } = await db.prepare(`WITH users AS (
+    SELECT email FROM trials WHERE email > ?1
+    UNION SELECT email FROM downloads WHERE email > ?1
+    UNION SELECT email FROM app_installations WHERE email > ?1
+    ORDER BY email LIMIT ?2
+  )
+  SELECT email,
+    (SELECT started_at FROM trials WHERE trials.email = users.email) AS first_verified,
+    (SELECT COUNT(*) FROM downloads WHERE downloads.email = users.email) AS downloads,
+    (SELECT COUNT(*) FROM downloads WHERE downloads.email = users.email AND activated_at IS NOT NULL) AS activations,
+    (SELECT MIN(activated_at) FROM downloads WHERE downloads.email = users.email) AS first_activated,
+    (SELECT MAX(activated_at) FROM downloads WHERE downloads.email = users.email) AS last_activated,
+    (SELECT COUNT(*) FROM app_installations WHERE app_installations.email = users.email) AS installs,
+    (SELECT MAX(build) FROM app_installations WHERE app_installations.email = users.email) AS latest_build,
+    MAX(COALESCE((SELECT MAX(recorded_at) FROM app_installations WHERE app_installations.email = users.email), 0),
+      COALESCE((SELECT MAX(installed_at) FROM downloads WHERE downloads.email = users.email), 0)) AS last_installed
+  FROM users ORDER BY email`).bind(current, BATCH_SIZE).all();
+  for (const row of results) {
+    await upsertPage(notion, source, "Email", row.email, null, {
+      Email: title(row.email), Downloads: { number: row.downloads }, "Version installs": { number: row.installs },
+      "Latest build": { number: row.latest_build }, "Last installed": date(row.last_installed || null),
+      "First verified": date(row.first_verified),
+      Activations: { number: row.activations }, "First activated": date(row.first_activated), "Last activated": date(row.last_activated),
+    });
+  }
+  const next = results.length === BATCH_SIZE ? results.at(-1).email : "";
+  if (current !== next) await kv.put(cursorKey, next);
+}
+
+async function findDashboard(notion, id) {
+  const blocks = {};
+  async function visit(parent) {
+    const response = await notion("GET", `/blocks/${parent}/children?page_size=100`);
+    for (const block of response.results) {
+      const content = plain(block[block.type]?.rich_text);
+      const label = METRICS.find(metric => content.startsWith(`${metric} ·`) || content.startsWith(`${metric}:`));
+      if (label && ["callout", "paragraph"].includes(block.type)) blocks[label] = { id: block.id, type: block.type };
+      if (block.has_children && ["column_list", "column", "callout"].includes(block.type)) await visit(block.id);
+    }
+  }
+  await visit(id);
+  if (!METRICS.every(label => blocks[label])) throw new Error("The OfficeResume dashboard counters could not be found");
+  return blocks;
+}
+
+async function updateDashboard(db, notion, kv, page, now) {
+  const snapshot = await db.prepare(`SELECT count(*) AS downloads, count(installed_at) AS installed, count(activated_at) AS activated,
+    count(CASE WHEN source = 'website' THEN 1 END) AS website,
+    count(CASE WHEN source = 'in_app' THEN 1 END) AS in_app,
+    (SELECT count(*) FROM app_installations) AS builds,
+    (SELECT count(*) FROM complimentary_access WHERE enabled = 1) AS grants FROM downloads`).first();
+  const cacheKey = `notion:dashboard:${page}`;
+  const cache = await kv.get(cacheKey, "json");
+  const stamp = now();
+  if (JSON.stringify(snapshot) === JSON.stringify(cache?.snapshot) && stamp - cache.updated < 15 * 60 * 1000) return;
+  const blocks = cache?.blocks ?? await findDashboard(notion, page);
+  const values = {
+    Downloads: `${snapshot.downloads} total · ${snapshot.website} website · ${snapshot.in_app} in-app`,
+    "Version installs": `${snapshot.builds} builds · ${snapshot.installed} downloads installed · ${snapshot.activated} activated`,
+    "Free users": `${snapshot.grants} active`,
+  };
+  for (const [label, value] of Object.entries(values)) {
+    const { id, type } = blocks[label];
+    await notion("PATCH", `/blocks/${id}`, { [type]: { rich_text: [richText(label, { bold: true }), richText(` · ${value}`)] } });
+  }
+  const { id, type } = blocks["Last synced"];
+  const utc = new Date(stamp).toISOString().slice(0, 16).replace("T", " ");
+  await notion("PATCH", `/blocks/${id}`, { [type]: { rich_text: [richText(`Last synced: ${utc} UTC`, { italic: true })] } });
+  await kv.put(cacheKey, JSON.stringify({ blocks, snapshot, updated: stamp }));
+}
+
+export async function syncNotion(env, { fetchImpl = fetch.bind(globalThis), now = Date.now } = {}) {
+  const { NOTION_SYNC_TOKEN, NOTION_HOME_PAGE, NOTION_DOWNLOADS, NOTION_INSTALLS, NOTION_FREE_USERS, NOTION_USERS,
+    ENTITLEMENTS_DB: db, ENTITLEMENTS_KV: kv } = env;
+  if (!NOTION_SYNC_TOKEN || !NOTION_HOME_PAGE || !NOTION_DOWNLOADS || !NOTION_INSTALLS || !NOTION_FREE_USERS || !db || !kv) return;
+  const notion = notionClient(NOTION_SYNC_TOKEN, fetchImpl);
+  await syncAccess(db, notion, NOTION_FREE_USERS, now);
+  await syncDownloads(db, notion, NOTION_DOWNLOADS);
+  await syncInstalls(db, notion, NOTION_INSTALLS);
+  if (NOTION_USERS) await syncUsers(db, notion, kv, NOTION_USERS);
+  await updateDashboard(db, notion, kv, NOTION_HOME_PAGE, now);
+}

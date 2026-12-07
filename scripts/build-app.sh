@@ -75,11 +75,12 @@ if [ "$mode" != release ]; then
 fi
 if [ "$mode" = release ]; then
     /usr/libexec/PlistBuddy -c 'Add :OfficeResumeRequiresSubscription bool true' "$bundle/Contents/Info.plist"
+    /usr/libexec/PlistBuddy -c 'Merge App/Updates.plist' "$bundle/Contents/Info.plist"
     for arch in arm64 x86_64; do
         triple="$arch-apple-macosx13.0"
         arch_scratch="$scratch/release-$arch"
-        swift build --scratch-path "$arch_scratch" -c release --triple "$triple" --product office-resume
-        products=$(swift build --scratch-path "$arch_scratch" -c release --triple "$triple" --show-bin-path)
+        swift build --disable-keychain --disable-netrc --scratch-path "$arch_scratch" -c release --triple "$triple" --product office-resume
+        products=$(swift build --disable-keychain --disable-netrc --scratch-path "$arch_scratch" -c release --triple "$triple" --show-bin-path)
         lipo -verify_arch "$arch" "$products/office-resume"
         cp "$products/office-resume" "$stage/$arch"
     done
@@ -88,23 +89,36 @@ if [ "$mode" = release ]; then
         lipo -verify_arch "$arch" "$bundle/Contents/MacOS/OfficeResume"
     done
 else
-    swift build --scratch-path "$scratch" -c release --product office-resume
-    products=$(swift build --scratch-path "$scratch" -c release --show-bin-path)
+    arch_scratch="$scratch"
+    swift build --disable-keychain --disable-netrc --scratch-path "$scratch" -c release --product office-resume
+    products=$(swift build --disable-keychain --disable-netrc --scratch-path "$scratch" -c release --show-bin-path)
     cp "$products/office-resume" "$bundle/Contents/MacOS/OfficeResume"
 fi
 ditto "$products/OfficeResume_OfficeResume.bundle" "$bundle/Contents/Resources/OfficeResume_OfficeResume.bundle"
+framework="$bundle/Contents/Frameworks/Sparkle.framework"
+sparkle_artifact="$arch_scratch/artifacts/sparkle/Sparkle"
+mkdir -p "$bundle/Contents/Frameworks"
+ditto "$sparkle_artifact/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework" "$framework"
+cp "$sparkle_artifact/LICENSE" "$bundle/Contents/Resources/Sparkle-LICENSE.txt"
+# The app runs unsandboxed and only needs Sparkle's transient installer and updater.
+rm -rf "$framework/XPCServices" "$framework/Versions/B/XPCServices"
 set -- --force --sign "$identity"
 if [ -n "${keychain:-}" ]; then
     set -- "$@" --keychain "$keychain"
 fi
 if [ "$mode" = release ]; then
-    set -- "$@" --options runtime --timestamp --entitlements App/Release.entitlements
+    set -- "$@" --options runtime --timestamp
 fi
-codesign "$@" "$bundle"
+for component in "$framework/Versions/B/Autoupdate" "$framework/Versions/B/Updater.app" "$framework"; do
+    codesign "$@" "$component"
+done
 if [ "$mode" = release ]; then
+    codesign "$@" --entitlements App/Release.entitlements "$bundle"
     codesign --verify --strict --test-requirement '=anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$bundle"
+else
+    codesign "$@" "$bundle"
 fi
-codesign --verify --strict "$bundle"
+codesign --verify --deep --strict "$bundle"
 for installed in "$HOME/Applications/Office Resume.app" "$HOME/.OfficeResume/Office Resume.app"; do
     [ "$mode" = install ] && [ -d "$installed" ] || continue
     # A signed-to-signed upgrade must retain the identity approved in System Settings.

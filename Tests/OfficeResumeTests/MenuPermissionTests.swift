@@ -17,4 +17,21 @@ final class MenuPermissionTests: XCTestCase {
             XCTAssertEqual(row.action, NSSelectorFromString("openAccessibility"))
         }
     }
+
+    @MainActor
+    func testAccessRowExposesSeparateActionsAndKeepsSignOutInAccount() throws {
+        let controller = OfficeMenuController()
+        let row = controller.accessRow(status: .complimentary)
+        let stack = try XCTUnwrap(row.view as? NSStackView)
+        let buttons = stack.arrangedSubviews.compactMap { $0 as? NSButton }
+        XCTAssertEqual(row.accessibilityLabel(), "Access, Complimentary")
+        XCTAssertEqual(buttons.map { $0.accessibilityLabel() }, ["Refresh Access", "Account"])
+        XCTAssertEqual(buttons.map(\.action), [NSSelectorFromString("refreshSubscription"), NSSelectorFromString("showAccount")])
+        XCTAssertEqual(row.action, NSSelectorFromString("showAccount"))
+        XCTAssertGreaterThan(stack.frame.width, 0)
+
+        let signedOut = controller.accessRow(status: .signedOut)
+        let signedOutStack = try XCTUnwrap(signedOut.view as? NSStackView)
+        XCTAssertEqual(signedOutStack.arrangedSubviews.compactMap { ($0 as? NSButton)?.title }, ["Sign In…"])
+    }
 }

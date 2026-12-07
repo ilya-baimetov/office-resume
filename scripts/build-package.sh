@@ -11,6 +11,8 @@ esac
 keychain=${OFFICE_RESUME_SIGNING_KEYCHAIN:-}
 if [ "$mode" = release ]; then
     : "${OFFICE_RESUME_NOTARY_PROFILE:?Set OFFICE_RESUME_NOTARY_PROFILE to a notarytool Keychain profile.}"
+    : "${OFFICE_RESUME_UPDATE_KEY_FILE:?Set OFFICE_RESUME_UPDATE_KEY_FILE to the private Sparkle signing key file.}"
+    [ -r "$OFFICE_RESUME_UPDATE_KEY_FILE" ]
     xcrun notarytool history --keychain-profile "$OFFICE_RESUME_NOTARY_PROFILE" >/dev/null
     scripts/build-app.sh --release
     app=".build/release-bundle/Office Resume.app"
@@ -36,6 +38,16 @@ if [ "$mode" = release ]; then
     xcrun notarytool submit "$stage/app.zip" --keychain-profile "$OFFICE_RESUME_NOTARY_PROFILE" --wait
     xcrun stapler staple "$payload"
     xcrun stapler validate "$payload"
+    sparkle="${OFFICE_RESUME_BUILD_DIR:-.build}/release-arm64/artifacts/sparkle/Sparkle/bin"
+    version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$payload/Contents/Info.plist")
+    build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$payload/Contents/Info.plist")
+    update="OfficeResume-$version-$build.zip"
+    mkdir "$stage/updates"
+    ditto -c -k --sequesterRsrc --keepParent "$payload" "$stage/updates/$update"
+    "$sparkle/generate_appcast" --ed-key-file "$OFFICE_RESUME_UPDATE_KEY_FILE" \
+        --download-url-prefix 'https://officeresume.com/updates/' --link 'https://officeresume.com/' \
+        --maximum-deltas 0 "$stage/updates"
+    "$sparkle/sign_update" --ed-key-file "$OFFICE_RESUME_UPDATE_KEY_FILE" --verify "$stage/updates/appcast.xml"
 fi
 cp App/OfficeResume.icns "$setup/Contents/Resources/"
 cp App/Info.plist "$setup/Contents/Info.plist"
@@ -84,5 +96,11 @@ if [ "$mode" = release ]; then
     spctl --assess --type open --context context:primary-signature "$image"
 fi
 hdiutil verify "$image" >/dev/null
+if [ "$mode" = release ]; then
+    update_destination="$(dirname "$destination")/updates"
+    mkdir -p "$update_destination"
+    mv -f "$stage/updates/$update" "$update_destination/$update"
+    mv -f "$stage/updates/appcast.xml" "$update_destination/appcast.xml"
+fi
 mv -f "$image" "$destination"
 printf '%s\n' "$destination"

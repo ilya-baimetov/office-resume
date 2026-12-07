@@ -131,6 +131,14 @@ struct Lifecycle {
 
     func install(reviewAutomation: Bool = false) async throws {
         try checkBundle(payload)
+        func version(_ url: URL) throws -> Int {
+            let data = try Data(contentsOf: url.appendingPathComponent("Contents/Info.plist"))
+            let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+            guard let raw = info?["CFBundleVersion"] as? String,
+                  let number = Int(raw) else { throw SetupError("Unrecognized application build number.") }
+            return number
+        }
+        let nextBuild = try version(payload)
         let fd = try lockRoot()
         defer { close(fd) }
         let installed = try installedBundles()
@@ -143,14 +151,7 @@ struct Lifecycle {
             if !previous.hasPrefix("cdhash ") {
                 try run("/usr/bin/codesign", ["--verify", "--strict", "--test-requirement", "=" + previous, payload.path])
             }
-            func version(_ url: URL) throws -> Int {
-                let data = try Data(contentsOf: url.appendingPathComponent("Contents/Info.plist"))
-                let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
-                guard let raw = info?["CFBundleVersion"] as? String,
-                      let number = Int(raw) else { throw SetupError("Unrecognized application build number.") }
-                return number
-            }
-            if try version(payload) < version(old) { throw SetupError("A newer version is already installed.") }
+            if try nextBuild < version(old) { throw SetupError("A newer version is already installed.") }
         }
         let staging = applications.appendingPathComponent(".office-resume-setup-" + UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: staging, withIntermediateDirectories: false)
@@ -168,6 +169,11 @@ struct Lifecycle {
         }
         let exists = installed.contains(app)
         if exists { try swap() } else { try fm.moveItem(at: next, to: app) }
+        let downloadID = downloadID()
+        let previousDownloadID = DownloadAttribution.installedID(in: root)
+        let supersededUpdate = DownloadAttribution.update(forBuild: nextBuild, in: root)
+        if let supersededUpdate { DownloadAttribution.clear(supersededUpdate, in: root) }
+        if let downloadID { try? DownloadAttribution.save(downloadID, in: root) }
         do {
             let cfg = NSWorkspace.OpenConfiguration()
             cfg.activates = reviewAutomation
@@ -177,14 +183,16 @@ struct Lifecycle {
                 throw SetupError("macOS launched Office Resume from another location.")
             }
         } catch {
+            if let supersededUpdate { try? DownloadAttribution.save(supersededUpdate, in: root) }
+            if let downloadID, DownloadAttribution.installedID(in: root) == downloadID {
+                if let previousDownloadID { try? DownloadAttribution.save(previousDownloadID, in: root) }
+                else { DownloadAttribution.clear(downloadID, in: root) }
+            }
             if exists { try swap() } else { try fm.removeItem(at: app) }
             throw error
         }
         if installed.contains(legacyApp) { try fm.removeItem(at: legacyApp) }
-        if let downloadID = downloadID() {
-            try? DownloadAttribution.save(downloadID, in: root)
-            await DownloadAttribution.reportInstallation(downloadID)
-        }
+        if let downloadID { await DownloadAttribution.reportInstallation(downloadID) }
     }
 
     func remove() async throws {

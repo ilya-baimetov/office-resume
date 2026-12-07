@@ -2,8 +2,35 @@ import Darwin
 import Foundation
 
 enum DownloadAttribution {
+    struct Update: Codable {
+        let id: UUID
+        let build: Int
+    }
+
     private static func receipt(in root: URL) -> URL {
         root.appendingPathComponent("download-id")
+    }
+
+    private static func updateReceipt(in root: URL) -> URL {
+        root.appendingPathComponent("update-download.json")
+    }
+
+    static func update(forBuild build: Int, in root: URL) -> Update? {
+        let url = updateReceipt(in: root)
+        let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        guard values?.isRegularFile == true, values?.isSymbolicLink == false,
+              let size = values?.fileSize, size <= 128, let data = try? Data(contentsOf: url),
+              let update = try? JSONDecoder().decode(Update.self, from: data), update.build == build else { return nil }
+        return update
+    }
+
+    static func save(_ update: Update, in root: URL) throws {
+        try JSONEncoder().encode(update).write(to: updateReceipt(in: root), options: .atomic)
+    }
+
+    static func clear(_ update: Update, in root: URL) {
+        guard self.update(forBuild: update.build, in: root)?.id == update.id else { return }
+        try? FileManager.default.removeItem(at: updateReceipt(in: root))
     }
 
     static func installedID(in root: URL) -> UUID? {

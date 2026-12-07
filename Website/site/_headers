@@ -1,3 +1,10 @@
 /downloads/Office-Resume.dmg
   Content-Type: application/x-apple-diskimage
   Content-Disposition: attachment; filename="OfficeResume.dmg"
+
+/updates/appcast.xml
+  Content-Type: application/rss+xml; charset=utf-8
+  Cache-Control: public, max-age=300, must-revalidate
+
+/updates/*.zip
+  Cache-Control: public, max-age=31536000, immutable

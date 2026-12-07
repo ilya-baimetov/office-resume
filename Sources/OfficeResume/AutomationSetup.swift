@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Carbon
 
 enum AutomationAccess: Equatable {
@@ -93,7 +94,7 @@ struct AutomationSetup {
                 if access != .closed, let current = pid(app) {
                     guard current == process else { break }
                     guard access != .allowed else { return }
-                    throw Failure("\(app.displayName) Automation: \(access.label). Open Office Resume Setup, select “Review Office Automation permissions after installation”, choose Update Office Resume, and review \(app.displayName).")
+                    throw Failure("\(app.displayName) Automation: \(access.label). Open Office Resume Setup, select “Review permissions after installation”, choose Update Office Resume, and review \(app.displayName).")
                 }
             }
             if attempt < 99 { try await Task.sleep(nanoseconds: 100_000_000) }
@@ -123,8 +124,13 @@ struct AutomationSetup {
 
     func present(didLaunch: (Office, pid_t) -> Void) async {
         let review = NSAlert()
-        review.messageText = "Set up Office Automation"
-        review.informativeText = "macOS may ask once for each Office app you select. Selecting a closed app allows Office Resume to open it and leave it running."
+        review.messageText = "Set up Office Resume permissions"
+        review.informativeText = "Allow Accessibility to restore windows, and Automation to control the Office apps you select. Selecting a closed app lets Office Resume open it to request permission."
+        let accessibilityTrusted = AXIsProcessTrusted()
+        let accessibility = NSButton(checkboxWithTitle: accessibilityTrusted ? "Accessibility · Allowed" : "Accessibility · Needs approval",
+                                     target: nil, action: nil)
+        accessibility.isEnabled = !accessibilityTrusted
+        accessibility.state = .on
         var buttons: [Office: NSButton] = [:]
         var states: [Office: AutomationAccess] = [:]
         for app in Office.allCases {
@@ -135,12 +141,13 @@ struct AutomationSetup {
             button.state = state == .unasked || state == .allowed ? .on : .off
             buttons[app] = button
         }
-        let rows = NSStackView(views: Office.allCases.compactMap { buttons[$0] })
+        let rows = NSStackView(views: [accessibility] + Office.allCases.compactMap { buttons[$0] })
         rows.orientation = .vertical
         rows.alignment = .leading
         rows.setFrameSize(rows.fittingSize)
         review.accessoryView = rows
-        let canRequest = buttons.values.contains(where: { $0.isEnabled })
+        let canRequest = accessibility.isEnabled || buttons.values.contains(where: { $0.isEnabled })
+        guard canRequest || states.values.contains(.denied) else { return }
         if canRequest { review.addButton(withTitle: "Request Access") }
         review.addButton(withTitle: canRequest ? "Later" : "Done")
         if states.values.contains(.denied) { review.addButton(withTitle: "Open Automation Settings") }
@@ -153,18 +160,26 @@ struct AutomationSetup {
         }
         guard canRequest, result == .alertFirstButtonReturn else { return }
         let selected = Office.allCases.filter { buttons[$0]?.isEnabled == true && buttons[$0]?.state == .on }
-        guard !selected.isEmpty else { return }
         for app in selected {
             states[app] = await request(app, allowLaunch: states[app] == .closed, didLaunch: didLaunch)
         }
-        let summary = NSAlert()
-        summary.messageText = "Office Automation permissions"
-        summary.informativeText = Office.allCases.compactMap { app in states[app].map { "\(app.displayName) · \($0.label)" } }
-            .joined(separator: "\n")
-        summary.addButton(withTitle: "Done")
-        if states.values.contains(.denied) { summary.addButton(withTitle: "Open Automation Settings") }
-        NSApp.activate(ignoringOtherApps: true)
-        if summary.runModal() == .alertSecondButtonReturn { openSettings() }
+        if !selected.isEmpty && states.values.contains(.denied) {
+            let summary = NSAlert()
+            summary.messageText = "Office Automation permissions"
+            summary.informativeText = Office.allCases.compactMap { app in states[app].map { "\(app.displayName) · \($0.label)" } }
+                .joined(separator: "\n")
+            summary.addButton(withTitle: "Done")
+            summary.addButton(withTitle: "Open Automation Settings")
+            NSApp.activate(ignoringOtherApps: true)
+            if summary.runModal() == .alertSecondButtonReturn {
+                openSettings()
+                return
+            }
+        }
+        if accessibility.isEnabled && accessibility.state == .on && !AXIsProcessTrusted() {
+            let option = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            _ = AXIsProcessTrustedWithOptions([option: true] as CFDictionary)
+        }
     }
 
     private func openSettings() {

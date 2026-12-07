@@ -1,5 +1,6 @@
 import { createApp } from "./src/billing.js";
-import { serveDownload, downloadPath } from "./src/downloads.js";
+import { serveDownload, downloadSource } from "./src/downloads.js";
+import { syncNotion } from "./src/notion.js";
 
 const API_PREFIX = "/api";
 
@@ -11,10 +12,16 @@ function rewriteRequestForBackend(request) {
 }
 
 export default {
+  async scheduled(_controller, env) {
+    await syncNotion(env);
+  },
+
   async fetch(request, env, context) {
     const url = new URL(request.url);
-    if (url.pathname === downloadPath) return serveDownload(request, env);
-    if (url.pathname === API_PREFIX || url.pathname.startsWith(`${API_PREFIX}/`)) {
+    const source = downloadSource(url.pathname);
+    if (source) return serveDownload(request, env, source);
+    const isAdmin = url.pathname === "/admin" || url.pathname.startsWith("/admin/");
+    if (isAdmin || url.pathname === API_PREFIX || url.pathname.startsWith(`${API_PREFIX}/`)) {
       if (!globalThis.__officeResumeUnifiedWorkerApp) {
         globalThis.__officeResumeUnifiedWorkerApp = createApp(null, {
           env,
@@ -23,7 +30,7 @@ export default {
       }
 
       return globalThis.__officeResumeUnifiedWorkerApp(
-        rewriteRequestForBackend(request),
+        isAdmin ? request : rewriteRequestForBackend(request),
         env,
         context,
       );

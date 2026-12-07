@@ -26,11 +26,11 @@ final class SetupController: NSObject, NSApplicationDelegate {
         panel.addButton(withTitle: exists ? "Update Office Resume" : "Install Office Resume")
         panel.addButton(withTitle: "Remove Office Resume…")
         panel.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        let automation = NSButton(checkboxWithTitle: "Review Office Automation permissions after installation",
+        let permissions = NSButton(checkboxWithTitle: "Review permissions after installation",
                                   target: nil, action: nil)
-        automation.state = .on
-        automation.sizeToFit()
-        panel.accessoryView = automation
+        permissions.state = .on
+        permissions.sizeToFit()
+        panel.accessoryView = permissions
         let choice = panel.runModal()
         let removing = choice == .alertSecondButtonReturn
         guard choice == .alertFirstButtonReturn || removing else { NSApp.terminate(nil); return }
@@ -50,7 +50,7 @@ final class SetupController: NSObject, NSApplicationDelegate {
                 if removing {
                     try await lifecycle.remove()
                 } else {
-                    let review = automation.state == .on
+                    let review = permissions.state == .on
                     try await lifecycle.install(reviewAutomation: review)
                     if review {
                         busy = false

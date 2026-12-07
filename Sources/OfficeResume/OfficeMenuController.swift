@@ -5,8 +5,11 @@ import ApplicationServices
 final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private let subscription = Subscription()
+    private let updates = OfficeUpdates()
     private var displayedAccess = false
-    private var displayedSubscriptionStatus = ""
+    private var displayedSubscriptionStatus: AccessStatus?
+    private var refreshingAccess = false
+    private weak var accessRefreshButton: NSButton?
     private var item: NSStatusItem?
     private var monitor: Task<Void, Never>?
     private enum Operation { case quit, resume, automation }
@@ -31,6 +34,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         // Read our own authorization outside accessibility-driven menu inspection.
         accessibilityTrusted = AXIsProcessTrusted()
         subscription.load()
+        updates.start { [weak self] in self?.refresh() }
         let timer = Timer(timeInterval: 60, target: self, selector: #selector(recheckAccess), userInfo: nil, repeats: true)
         timer.tolerance = 3
         accessTimer = timer
@@ -56,8 +60,8 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         updateSubscription()
     }
 
-    private static func statusIcon() -> NSImage {
-        let image = NSImage(size: NSSize(width: 22, height: 18), flipped: true) { _ in
+    private static func statusIcon(updateAvailable: Bool = false) -> NSImage {
+        let image = NSImage(size: NSSize(width: updateAvailable ? 26 : 22, height: 18), flipped: true) { _ in
             NSColor.black.setStroke()
             let back = NSBezierPath()
             back.move(to: NSPoint(x: 2, y: 11))
@@ -77,6 +81,10 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
                 path.lineJoinStyle = .round
                 path.lineCapStyle = .round
                 path.stroke()
+            }
+            if updateAvailable {
+                NSColor.black.setFill()
+                NSBezierPath(ovalIn: NSRect(x: 21, y: 1, width: 4, height: 4)).fill()
             }
             return true
         }
@@ -173,7 +181,54 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         return row
     }
 
+    func accessRow(status: AccessStatus) -> NSMenuItem {
+        let signedIn = status != .signedOut
+        let description = "Access, " + status.title
+        let label = NSTextField(labelWithString: "Access · " + status.title)
+        let title = NSMutableAttributedString(string: label.stringValue, attributes: [.font: NSFont.menuFont(ofSize: 0)])
+        let color: NSColor = switch status {
+        case .trial, .complimentary, .active: .systemGreen
+        case .inactive: .systemOrange
+        case .signedOut: .secondaryLabelColor
+        }
+        title.addAttribute(.foregroundColor, value: color,
+                           range: (title.string as NSString).range(of: status.title, options: .backwards))
+        label.attributedStringValue = title
+        label.setAccessibilityLabel(description)
+
+        let account = NSButton(title: signedIn ? "Account…" : "Sign In…", target: self, action: #selector(showAccount))
+        account.controlSize = .small
+        account.bezelStyle = .rounded
+        account.setAccessibilityLabel(signedIn ? "Account" : "Sign In")
+
+        let controls = NSStackView(views: [label])
+        controls.orientation = .horizontal
+        controls.alignment = .centerY
+        controls.spacing = 8
+        controls.edgeInsets = NSEdgeInsets(top: 4, left: 14, bottom: 4, right: 14)
+        accessRefreshButton = nil
+        if signedIn {
+            let icon = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil) ?? NSImage()
+            let refresh = NSButton(image: icon, target: self, action: #selector(refreshSubscription))
+            refresh.controlSize = .small
+            refresh.bezelStyle = .rounded
+            refresh.toolTip = "Refresh Access (⌘R)"
+            refresh.setAccessibilityLabel("Refresh Access")
+            refresh.isEnabled = !refreshingAccess
+            controls.addArrangedSubview(refresh)
+            accessRefreshButton = refresh
+        }
+        controls.addArrangedSubview(account)
+        controls.setFrameSize(controls.fittingSize)
+        let row = NSMenuItem(title: description, action: #selector(showAccount), keyEquivalent: "")
+        row.target = self
+        row.setAccessibilityLabel(description)
+        row.view = controls
+        return row
+    }
+
     private func addStatusRows(login: OpenAtLogin.State) {
+        menu.addItem(accessibilityRow(granted: accessibilityTrusted))
         let loginValue: String
         switch login {
         case .on: loginValue = "On"
@@ -185,7 +240,25 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
             icon: login == .on ? "power.circle.fill" : "power.circle", action: #selector(toggleLogin))
         loginRow.isEnabled = login != .unavailable
         menu.addItem(loginRow)
-        menu.addItem(accessibilityRow(granted: accessibilityTrusted))
+        if updates.configured {
+            let updateTitle: String
+            if updates.installing { updateTitle = "Installing Update…" }
+            else if updates.interactive { updateTitle = "Checking for Updates…" }
+            else { updateTitle = updates.available ? "Update Available" : "Check for Updates…" }
+            let row = add(updateTitle, #selector(checkForUpdates), enabled: !working && !updates.interactive && updates.canCheck)
+            row.image = NSImage(systemSymbolName: updates.available ? "arrow.down.circle.fill" : "arrow.down.circle",
+                                accessibilityDescription: nil)
+        }
+        if subscription.required {
+            menu.addItem(accessRow(status: subscription.status))
+            if subscription.signedIn {
+                let shortcut = NSMenuItem(title: "Refresh Access", action: #selector(refreshSubscription), keyEquivalent: "r")
+                shortcut.target = self
+                shortcut.isHidden = true
+                shortcut.allowsKeyEquivalentWhenHidden = true
+                menu.addItem(shortcut)
+            }
+        }
 
         if let status = menuStatus() {
             let icon = NSImageView()
@@ -205,23 +278,22 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
 
     private func refresh() {
         menu.removeAllItems()
+        if let button = item?.button {
+            let label = updates.available ? "Office Resume, update available" : "Office Resume"
+            if button.accessibilityLabel() != label {
+                button.image = Self.statusIcon(updateAvailable: updates.available)
+                button.setAccessibilityLabel(label)
+            }
+        }
         let login = OpenAtLogin.state
         addStatusRows(login: login)
-        if subscription.required {
-            add(subscription.status, subscription.signedIn ? #selector(openBilling) : #selector(signIn))
-            if subscription.signedIn {
-                add("Refresh Access", #selector(refreshSubscription))
-                add("Sign Out", #selector(signOut), enabled: !working)
-            }
-            menu.addItem(.separator())
-        }
         let trusted = accessibilityTrusted
         let available = Office.allCases.contains { $0.running != nil }
         add("Quit Office", #selector(quitOffice),
-            enabled: available && trusted && !working && subscription.enabled)
+            enabled: available && trusted && !working && !updates.interactive && subscription.enabled)
         let hasSession = hasPlannedSession() || FileManager.default.fileExists(atPath: wordSessionRoot.appendingPathComponent("state.json").path)
         add("Resume Office", #selector(resumeOffice),
-            enabled: hasSession && trusted && !working && subscription.enabled)
+            enabled: hasSession && trusted && !working && !updates.interactive && subscription.enabled)
         if currentIssue != nil { add("Show Issue Details…", #selector(showIssue)) }
 
         if login == .needsApproval {
@@ -229,7 +301,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
             add("Approve Login Item…", #selector(openLoginSettings))
         }
         menu.addItem(.separator())
-        let quit = add("Quit", #selector(closeApp), enabled: !working)
+        let quit = add("Quit", #selector(closeApp), enabled: !working && !updates.installing)
         quit.setAccessibilityLabel("Quit")
         quit.attributedTitle = NSAttributedString(string: quit.title, attributes: [
             .font: NSFont.boldSystemFont(ofSize: NSFont.menuFont(ofSize: 0).pointSize)
@@ -241,6 +313,12 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    @objc private func checkForUpdates() {
+        guard !working else { return }
+        menu.cancelTracking()
+        updates.check()
     }
 
     private func showDetails(_ title: String, _ details: String) {
@@ -274,7 +352,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
     @objc private func resumeOffice() { runCommand(quit: false) }
 
     private func runCommand(quit: Bool) {
-        guard subscription.enabled, !working else { return }
+        guard subscription.enabled, !working, !updates.interactive else { return }
         operation = quit ? .quit : .resume
         let observing = monitor
         observing?.cancel()
@@ -308,19 +386,63 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
     }
 
     private func updateSubscription(force: Bool = false) {
-        guard subscription.required else { return }
+        guard subscription.required, !force || (subscription.signedIn && !refreshingAccess) else { return }
+        if force {
+            refreshingAccess = true
+            accessRefreshButton?.isEnabled = false
+        }
         reconcileSubscription()
         Task {
+            defer {
+                if force {
+                    refreshingAccess = false
+                    accessRefreshButton?.isEnabled = subscription.signedIn
+                }
+            }
             do { try await subscription.refresh(force: force) }
-            catch { if force { showDetails("Couldn’t refresh access", error.localizedDescription) } }
+            catch {
+                if force, subscription.signedIn {
+                    menu.cancelTracking()
+                    showDetails("Couldn’t refresh access", error.localizedDescription)
+                }
+            }
             reconcileSubscription()
         }
     }
 
     @objc private func refreshSubscription() { updateSubscription(force: true) }
 
-    @objc private func signIn() {
+    @objc private func showAccount() {
         menu.cancelTracking()
+        // Present after AppKit finishes tracking the menu's embedded controls.
+        RunLoop.main.perform(inModes: [.default]) { [weak self] in
+            MainActor.assumeIsolated { self?.presentAccount() }
+        }
+    }
+
+    private func presentAccount() {
+        guard subscription.signedIn else {
+            signIn()
+            return
+        }
+
+        let alert = NSAlert()
+        alert.messageText = "Office Resume Account"
+        alert.informativeText = subscription.status.title
+        alert.addButton(withTitle: "Done")
+        let signOutButton = alert.addButton(withTitle: "Sign Out")
+        signOutButton.isEnabled = !working
+        let hasBilling = !subscription.hasComplimentaryAccess
+        if hasBilling {
+            alert.addButton(withTitle: subscription.status == .active ? "Manage Subscription…" : "Subscription Options…")
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        if response == .alertSecondButtonReturn, !working { signOut() }
+        if response == .alertThirdButtonReturn, hasBilling { openBilling() }
+    }
+
+    private func signIn() {
         let alert = NSAlert()
         alert.messageText = "Sign in to Office Resume"
         alert.informativeText = "Verify your email to start your 30-day trial. No card is required."
@@ -359,14 +481,14 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         }
     }
 
-    @objc private func openBilling() {
+    private func openBilling() {
         Task {
             do { _ = NSWorkspace.shared.open(try await subscription.billingPage()) }
             catch { showDetails("Couldn’t open billing", error.localizedDescription) }
         }
     }
 
-    @objc private func signOut() {
+    private func signOut() {
         do { try subscription.signOut() }
         catch { showDetails("Couldn’t sign out", error.localizedDescription) }
         reconcileSubscription()

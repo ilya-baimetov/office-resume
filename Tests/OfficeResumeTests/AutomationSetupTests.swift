@@ -27,7 +27,7 @@ final class AutomationSetupTests: XCTestCase {
                 XCTAssertEqual(state, .allowed)
             } catch {
                 XCTAssertNotEqual(state, .allowed)
-                XCTAssertTrue(error.localizedDescription.contains("Review Office Automation permissions after installation"))
+                XCTAssertTrue(error.localizedDescription.contains("Review permissions after installation"))
                 XCTAssertTrue(error.localizedDescription.contains("Excel"))
             }
             XCTAssertEqual(probes, [false])

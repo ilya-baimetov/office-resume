@@ -1,5 +1,6 @@
 import { createDeviceRoutes, DeviceLoginStore, digest } from "./device-login.js";
-import { isDownloadID, markDownloadInstalled } from "./downloads.js";
+import { isDownloadID, markDownloadInstalled, recordInstallations } from "./downloads.js";
+import { createAdminRoutes, hasComplimentaryAccess, isAdminPath } from "./admin.js";
 
 const JSON_HEADERS = { "content-type": "application/json", "cache-control": "no-store" };
 const HTML_HEADERS = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" };
@@ -1013,6 +1014,7 @@ export function createApp(store = null, options = {}) {
   let resolvedStore = store;
   let deviceRoutes;
   let deviceStore;
+  let adminRoutes;
 
   async function ensureSession(request) {
     const sessionToken = parseBearerToken(request);
@@ -1035,6 +1037,15 @@ export function createApp(store = null, options = {}) {
 
     const url = new URL(request.url);
     const path = url.pathname;
+    if (isAdminPath(path)) {
+      const settings = options.env ?? env;
+      adminRoutes ??= createAdminRoutes({
+        db: resolvedStore.d1, legacyEmails: freePassEmails, origin: options.adminOrigin ?? "https://officeresume.com",
+        clientID: settings.ADMIN_GOOGLE_CLIENT_ID, clientSecret: settings.ADMIN_GOOGLE_CLIENT_SECRET,
+        helpers: { nowMillis, fetchImpl, escapeHTML, normalize, parseRequestBody, randomToken, timingSafeEqual, digest },
+      });
+      return adminRoutes(request);
+    }
     if (request.method === "POST" && path === "/downloads/installed") {
       const { downloadID } = await parseRequestBody(request);
       if (!isDownloadID(downloadID)) return jsonResponse({ error: "Invalid download ID." }, 400);
@@ -1044,6 +1055,25 @@ export function createApp(store = null, options = {}) {
         return jsonResponse({ error: "Installation status temporarily unavailable." }, 503);
       }
       return new Response(null, { status: 204 });
+    }
+    if (request.method === "POST" && path === "/installations/record") {
+      const auth = await ensureSession(request);
+      if (auth.error) return auth.error;
+      const { installationID, builds, downloadID, downloadIDs = [] } = (await parseRequestBody(request)) ?? {};
+      if (!isDownloadID(installationID) || !Array.isArray(builds) || builds.length > 20 ||
+          builds.some(build => !Number.isSafeInteger(build) || build < 1 || build > 2_147_483_647) ||
+          !Array.isArray(downloadIDs) || downloadIDs.length > 20 || downloadIDs.some(id => !isDownloadID(id)) ||
+          (downloadID !== undefined && !isDownloadID(downloadID)) || (!builds.length && !downloadID && !downloadIDs.length)) {
+        return jsonResponse({ error: "Invalid installation report." }, 400);
+      }
+      try {
+        const ids = new Set(downloadIDs);
+        if (downloadID) ids.add(downloadID);
+        await recordInstallations(resolvedStore.d1, installationID, [...new Set(builds)], ids, auth.session.email, nowMillis());
+      } catch {
+        return jsonResponse({ error: "Installation status temporarily unavailable." }, 503);
+      }
+      return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
     }
     if (path.startsWith("/auth/device/")) {
       // The production handler shares the existing D1 identity and trial tables.
@@ -1113,7 +1143,7 @@ export function createApp(store = null, options = {}) {
       }
 
       const email = normalize(authResult.session.email);
-      if (freePassEmails.has(email)) {
+      if (await hasComplimentaryAccess(resolvedStore.d1, email, freePassEmails)) {
         return jsonResponse(activeFreePassEntitlement(nowMillis()), 200);
       }
 
@@ -1132,10 +1162,6 @@ export function createApp(store = null, options = {}) {
       }
 
       const email = normalize(authResult.session.email);
-      if (freePassEmails.has(email)) {
-        return new Response(null, { status: 204 });
-      }
-
       const subscription = await resolvedStore.subscriptionByEmail(email);
       if (isPaidSubscription(subscription)) {
         if (subscription?.customerID) {
@@ -1151,6 +1177,10 @@ export function createApp(store = null, options = {}) {
             return jsonResponse({ error: error.message || "billing portal unavailable" }, 500);
           }
         }
+        return new Response(null, { status: 204 });
+      }
+
+      if (await hasComplimentaryAccess(resolvedStore.d1, email, freePassEmails)) {
         return new Response(null, { status: 204 });
       }
 
@@ -1216,7 +1246,7 @@ export function createApp(store = null, options = {}) {
       }
 
       const email = normalize(entryRecord.email);
-      if (freePassEmails.has(email)) {
+      if (await hasComplimentaryAccess(resolvedStore.d1, email, freePassEmails)) {
         return renderFailurePage({
           title: "Subscription not required",
           message: "This account already has free-pass access.",

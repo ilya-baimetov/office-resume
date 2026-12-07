@@ -1,0 +1,148 @@
+const CSS = `
+  :root { color-scheme: light; font: 15px/1.5 system-ui, sans-serif; color: #1b2230; background: #f1f4f8; }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  main { max-width: 1120px; margin: auto; padding: 36px 20px; }
+  header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
+  header p { margin: 2px 0 0; }
+  h1, h2, p { margin: 0 0 12px; }
+  h1 { font-size: clamp(25px, 5vw, 34px); line-height: 1.2; letter-spacing: -.025em; }
+  h2 { font-size: 20px; }
+  .muted, caption { color: #4e5d72; }
+  .card { background: white; border: 1px solid #dbe1eb; border-radius: 12px; padding: 20px; margin-bottom: 16px; }
+  .narrow { max-width: 430px; margin: 12vh auto 0; }
+  .counts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 0 0 16px; }
+  .counts .card { margin: 0; }
+  .counts dt { color: #4e5d72; }
+  .counts dd { margin: 0; font-size: 29px; font-weight: 700; line-height: 1.2; }
+  .actions { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin: 0 0 12px; }
+  label { display: grid; gap: 4px; }
+  input, button, select, .button { font: inherit; border: 1px solid #b6c1d0; border-radius: 6px; padding: 8px 12px; }
+  button, .button { background: #fff; color: #1b2230; text-decoration: none; cursor: pointer; display: inline-block; }
+  .primary { background: #204fb5; border-color: #204fb5; color: white; }
+  .remove { color: #8a253b; }
+  :focus-visible { outline: 2px solid #204fb5; outline-offset: 2px; }
+  .table-wrap { overflow: auto; }
+  table { border-collapse: collapse; width: 100%; text-align: left; }
+  th, td { border-bottom: 1px solid #e6eaf0; padding: 10px; vertical-align: top; }
+  th { background: #f6f8fa; white-space: nowrap; }
+  code, time { white-space: nowrap; }
+  caption { text-align: left; padding: 0 0 8px; }
+  .notice { background: #edf4ff; padding: 9px 12px; border-radius: 6px; }
+  .navigation { display: flex; gap: 12px; align-items: center; margin: 12px 0 0; }
+  @media (max-width: 560px) {
+    main { padding: 22px 12px; }
+    .card { padding: 12px; }
+    .counts { gap: 6px; }
+    .counts dd { font-size: 23px; }
+  }
+`;
+
+const FILTER_LABELS = {
+  all: "All milestones", downloaded: "Download only", installed: "Installed", activated: "Activated",
+};
+
+const NOTICE_TEXT = {
+  grant: "Complimentary access saved.",
+  remove: "Complimentary access removed.",
+  invalid: "Enter a valid email address and try again.",
+};
+
+export function adminPage(title, contents, narrow = true) {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title>
+  <style>${CSS}</style></head><body><main>${narrow ? '<section class="card narrow"><h1>' + title + '</h1>' + contents + '</section>' : contents}</main></body></html>`;
+}
+
+export function loginPage(message = "") {
+  return adminPage("Office Resume dashboard", `
+    ${message ? `<p class="notice" role="status">${message}</p>` : ""}
+    <p class="muted">Sign in to see downloads and manage complimentary access.</p>
+    <a class="button primary" href="/admin/google">Sign in with Google</a>`);
+}
+
+function utcTime(value) {
+  if (!Number.isFinite(value)) return "—";
+  const stamp = new Date(value).toISOString();
+  return `<time datetime="${stamp}">${stamp.slice(0, 16).replace("T", " ")}</time>`;
+}
+
+export function dashboard(data, escape) {
+  const { totals, rows, emails, email, state, query, page, hasNext, notice } = data;
+  const filterOptions = Object.entries(FILTER_LABELS).map(([value, label]) =>
+    `<option value="${value}"${value === state ? " selected" : ""}>${label}</option>`).join("");
+  const downloadRows = rows.map(row => `<tr><td><code>${escape(row.id)}</code></td><td>${row.source === "in_app" ? "In-app update" : "Website"}</td>
+    <td>${utcTime(row.downloaded_at)}</td><td>${utcTime(row.installed_at)}</td>
+    <td>${utcTime(row.activated_at)}</td><td>${escape(row.email ?? "—")}</td></tr>`).join("");
+  const grantRows = emails.map(address => `<tr><td>${escape(address)}</td><td>
+    <form method="post" action="/admin/complimentary"><input type="hidden" name="email" value="${escape(address)}">
+    <button class="remove" name="action" value="remove" aria-label="Remove access for ${escape(address)}">Remove</button></form>
+    </td></tr>`).join("");
+  const pageButton = (number, label) => `<form method="post" action="/admin/downloads">
+    <input type="hidden" name="q" value="${escape(query)}"><input type="hidden" name="state" value="${state}">
+    <button name="page" value="${number}">${label}</button></form>`;
+  const message = Object.hasOwn(NOTICE_TEXT, notice) ? NOTICE_TEXT[notice] : "";
+  return adminPage("Office Resume dashboard", `
+    <header><div><h1>Office Resume dashboard</h1><p class="muted">${escape(email)}</p></div>
+    <div class="actions"><a class="button" href="/admin/installations">Version installs</a>
+    <form method="post" action="/admin/sign-out"><button>Sign out</button></form></div></header>
+    <dl class="counts" aria-label="All-time totals">
+      <div class="card"><dt>Downloaded</dt><dd>${totals.downloaded}</dd>
+        <small class="muted">${totals.website} website · ${totals.in_app} in-app</small></div>
+      <div class="card"><dt>Installed</dt><dd>${totals.installed}</dd></div>
+      <div class="card"><dt>Activated</dt><dd>${totals.activated}</dd></div>
+    </dl>
+    <section class="card" id="downloads">
+      <h2>Downloads</h2>
+      <form class="actions" method="post" action="/admin/downloads">
+        <label>Email or download ID <input type="search" name="q" value="${escape(query)}" maxlength="254"></label>
+        <label>Milestone <select name="state">${filterOptions}</select></label>
+        <button class="primary">Filter</button><a class="button" href="/admin#downloads">Reset</a>
+      </form>
+      <div class="table-wrap"><table>
+        <caption>Timestamps in UTC. Downloaded counts website installers and in-app update archives served.</caption>
+        <thead><tr><th scope="col">Download ID</th><th scope="col">Source</th><th scope="col">Downloaded</th><th scope="col">Installed</th>
+        <th scope="col">Activated</th><th scope="col">Verified email</th></tr></thead>
+        <tbody>${downloadRows || '<tr><td colspan="6">No matching downloads.</td></tr>'}</tbody>
+      </table></div>
+      ${page > 1 || hasNext ? `<div class="navigation">
+        ${page > 1 ? pageButton(page - 1, "Previous") : ""}<span>Page ${page}</span>
+        ${hasNext ? pageButton(page + 1, "Next") : ""}</div>` : ""}
+    </section>
+    <section class="card" id="complimentary">
+      <h2>Complimentary access</h2>
+      <p class="muted">The recipient must verify this email in the app. Existing paid subscriptions continue until canceled.</p>
+      ${message ? `<p class="notice" role="status">${message}</p>` : ""}
+      <form class="actions" method="post" action="/admin/complimentary">
+        <label>Email address <input type="email" name="email" autocomplete="off" maxlength="254" required></label>
+        <button class="primary" name="action" value="grant">Grant access</button>
+      </form>
+      <div class="table-wrap"><table><caption>Emails with complimentary access</caption>
+        <thead><tr><th scope="col">Email</th><th scope="col">Access</th></tr></thead>
+        <tbody>${grantRows || '<tr><td colspan="2">No complimentary accounts.</td></tr>'}</tbody>
+      </table></div>
+    </section>`, false);
+}
+
+export function installationsPage({ total, rows, query, page, hasNext }, escape) {
+  const items = rows.map(row => `<tr><td>${escape(row.email)}</td><td>${escape(row.build)}</td>
+    <td>${utcTime(row.recorded_at)}</td><td><code>${escape(row.installation_id)}</code></td></tr>`).join("");
+  return adminPage("Version installs", `
+    <header><h1>Version installs</h1><a class="button" href="/admin">Dashboard</a></header>
+    <section class="card">
+      <form class="actions" method="post">
+        <label>Email or installation ID <input type="search" name="q" value="${escape(query)}" maxlength="254"></label>
+        <button class="primary">Filter</button><a class="button" href="/admin/installations">Reset</a>
+      </form>
+      <div class="table-wrap"><table>
+        <caption>${escape(total)} matching installs. Each build counts once per app installation.</caption>
+        <thead><tr><th scope="col">Verified email</th><th scope="col">Build</th>
+        <th scope="col">Recorded (UTC)</th><th scope="col">Installation ID</th></tr></thead>
+        <tbody>${items || '<tr><td colspan="4">No matching installs.</td></tr>'}</tbody>
+      </table></div>
+      ${page > 1 || hasNext ? `<form class="navigation" method="post">
+        <input type="hidden" name="q" value="${escape(query)}">
+        ${page > 1 ? `<button name="page" value="${page - 1}">Previous</button>` : ""}<span>Page ${page}</span>
+        ${hasNext ? `<button name="page" value="${page + 1}">Next</button>` : ""}</form>` : ""}
+    </section>`, false);
+}

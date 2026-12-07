@@ -2,6 +2,20 @@ import AppKit
 import CryptoKit
 import Security
 
+enum AccessStatus: Equatable {
+    case signedOut, trial(Date?), complimentary, active, inactive
+
+    var title: String {
+        switch self {
+        case .signedOut: "Signed out"
+        case .trial(let end): end.map { "Trial until " + $0.formatted(.dateTime.month().day()) } ?? "Trial"
+        case .complimentary: "Complimentary"
+        case .active: "Active"
+        case .inactive: "Inactive"
+        }
+    }
+}
+
 struct SubscriptionAccess: Codable {
     let isActive: Bool
     let plan: String
@@ -14,6 +28,12 @@ struct SubscriptionAccess: Codable {
         guard isActive, ["trial", "monthly", "yearly"].contains(plan), let validUntil else { return false }
         return now < validUntil && now >= lastValidatedAt.addingTimeInterval(-300)
             && now < lastValidatedAt.addingTimeInterval(24 * 60 * 60)
+    }
+
+    func status(at now: Date) -> AccessStatus {
+        guard permitsUse(at: now) else { return .inactive }
+        if freePass == true { return .complimentary }
+        return plan == "trial" ? .trial(trialEndsAt) : .active
     }
 }
 
@@ -30,20 +50,25 @@ final class Subscription {
     private var token: String?
     private var verifier: String?
     private var access: SubscriptionAccess?
+    private var recordingInstallation = false
+    private let installationReceipt = officeSupportDirectory.appendingPathComponent("installation-receipt.json")
+    private let installedBuild = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String).flatMap(Int.init)
+
+    private var installedUpdate: DownloadAttribution.Update? {
+        guard let installedBuild else { return nil }
+        return DownloadAttribution.update(forBuild: installedBuild, in: officeSupportDirectory)
+    }
     private var lastCheck = Date.distantPast
-    private var checking = false
+    private var pendingRefresh: (token: String, task: Task<Void, Error>)?
 
     var enabled: Bool { !required || (token != nil && access?.permitsUse(at: Date()) == true) }
     var signedIn: Bool { token != nil }
     var waitingForEmail: Bool { verifier != nil }
-    var status: String {
-        guard signedIn else { return "Sign In or Start Trial…" }
-        if enabled, access?.plan == "trial", let end = access?.trialEndsAt {
-            return "Trial Ends " + end.formatted(.dateTime.month().day())
-        }
-        if enabled, access?.freePass == true { return "Access Active" }
-        return enabled ? "Subscription Active" : "Access Inactive"
+    var status: AccessStatus {
+        guard signedIn else { return .signedOut }
+        return access?.status(at: Date()) ?? .inactive
     }
+    var hasComplimentaryAccess: Bool { access?.freePass == true }
 
     private nonisolated static var keychainQuery: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
@@ -59,6 +84,16 @@ final class Subscription {
 
     func load() {
         guard required else { return }
+        if OfficeUpdates.isInstalled, let build = installedBuild,
+           var receipt = try? InstallationReceipt.read(from: installationReceipt) {
+            receipt.observe(build)
+            if let download = DownloadAttribution.installedID(in: officeSupportDirectory) { receipt.observeDownload(download) }
+            if let installedUpdate {
+                receipt.observeDownload(installedUpdate.id)
+                Task { await DownloadAttribution.reportInstallation(installedUpdate.id) }
+            }
+            try? receipt.write(to: installationReceipt)
+        }
         var query = Self.keychainQuery
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
@@ -94,7 +129,7 @@ final class Subscription {
         return decoder
     }
 
-    private func request(_ path: String, body: [String: String]? = nil,
+    private func request(_ path: String, body: (any Encodable)? = nil,
                          authorization: String? = nil) async throws -> (Data, Int) {
         var request = URLRequest(url: origin.appendingPathComponent("api").appendingPathComponent(path),
                                  cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
@@ -132,7 +167,7 @@ final class Subscription {
     func complete(code: String) async throws {
         guard let nonce = verifier else { throw Failure("Request a new sign-in link from this Mac.") }
         var signIn = ["code": code, "verifier": nonce]
-        let downloadID = DownloadAttribution.installedID(in: officeSupportDirectory)
+        let downloadID = DownloadAttribution.installedID(in: officeSupportDirectory) ?? installedUpdate?.id
         if let downloadID {
             signIn["downloadID"] = downloadID.uuidString.lowercased()
         }
@@ -155,11 +190,20 @@ final class Subscription {
     }
 
     func refresh(force: Bool = false) async throws {
-        guard required, let token, !checking,
-              force || Date().timeIntervalSince(lastCheck) >= 15 * 60 else { return }
-        checking = true
+        guard required, let token else { return }
+        if let pending = pendingRefresh, pending.token == token {
+            if force { try await pending.task.value }
+            return
+        }
+        guard force || Date().timeIntervalSince(lastCheck) >= 15 * 60 else { return }
         lastCheck = Date()
-        defer { checking = false }
+        let task = Task { try await validateAccess(for: token) }
+        pendingRefresh = (token, task)
+        defer { if pendingRefresh?.token == token { pendingRefresh = nil } }
+        try await task.value
+    }
+
+    private func validateAccess(for token: String) async throws {
         let (data, status) = try await request("entitlements/current", authorization: token)
         guard self.token == token else { return }
         if status == 401 {
@@ -170,6 +214,38 @@ final class Subscription {
         guard status == 200 else { throw Failure("Subscription status is temporarily unavailable.") }
         access = try decoder().decode(SubscriptionAccess.self, from: data)
         try store(token: token, access: access)
+        if OfficeUpdates.isInstalled { Task { await reportInstallation(authorizedBy: token) } }
+    }
+
+    private func reportInstallation(authorizedBy token: String) async {
+        guard self.token == token, !recordingInstallation,
+              var receipt = try? InstallationReceipt.read(from: installationReceipt) else { return }
+        let builds = Array(receipt.pending.prefix(20))
+        if let download = DownloadAttribution.installedID(in: officeSupportDirectory) { receipt.observeDownload(download) }
+        if let installedUpdate { receipt.observeDownload(installedUpdate.id) }
+        let downloads = Array(receipt.pendingDownloads.prefix(20))
+        guard !builds.isEmpty || !downloads.isEmpty else { return }
+
+        struct Report: Encodable {
+            let installationID: String
+            let builds: [Int]
+            let downloadIDs: [String]
+        }
+        let report = Report(installationID: receipt.id.uuidString.lowercased(), builds: builds,
+                            downloadIDs: downloads.map { $0.uuidString.lowercased() })
+        recordingInstallation = true
+        defer { recordingInstallation = false }
+        guard let (_, status) = try? await request("installations/record", body: report, authorization: token),
+              status == 204 else { return }
+        receipt.acknowledge(builds)
+        receipt.acknowledgeDownloads(downloads)
+        try? receipt.write(to: installationReceipt)
+        if let download = DownloadAttribution.installedID(in: officeSupportDirectory), downloads.contains(download) {
+            DownloadAttribution.clear(download, in: officeSupportDirectory)
+        }
+        if let installedUpdate, downloads.contains(installedUpdate.id) {
+            DownloadAttribution.clear(installedUpdate, in: officeSupportDirectory)
+        }
     }
 
     func billingPage() async throws -> URL {
