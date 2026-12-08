@@ -176,11 +176,16 @@ def verify_live(assets, work, attempts=1):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", type=Path, default=ROOT / ".build/distribution/release")
+    parser.add_argument("--build", action="store_true", help="build, sign and notarize before publishing")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--deploy", action="store_true")
     modes.add_argument("--verify-live", action="store_true")
     args = parser.parse_args()
+    if args.build and (args.verify_live or args.artifacts.resolve() != ROOT / ".build/distribution/release"):
+        parser.error("--build uses the default output directory and cannot verify an already published release")
     expected = verify_binding()
+    if args.build:
+        run(ROOT / "scripts/build-package.sh")
     with TemporaryDirectory(prefix="office-resume-publish.") as folder:
         work = Path(folder)
         assets = verify_assets(args.artifacts.resolve(), work)
