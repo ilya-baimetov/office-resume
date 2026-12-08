@@ -1,3 +1,5 @@
+import { isoDate } from "./accounts.js";
+
 const LIMIT = 100;
 export const plans = {
   monthly: { label: "Monthly", cents: 299, discount: 200, regular: "$2.99/month", introductory: "$0.99/month for 12 months, then $2.99/month", terms: "Renews monthly until canceled." },
@@ -39,8 +41,14 @@ function updateAnniversary(paidAt) {
   const month = date.getUTCMonth();
   date.setUTCFullYear(date.getUTCFullYear() + 1);
   if (date.getUTCMonth() !== month) date.setUTCDate(0); // February 29 anniversary.
-  return date.toISOString();
+  return date.getTime();
 }
+
+const ACTIVE_SUBSCRIPTIONS = "'active','trialing','past_due','unpaid','paused','incomplete'";
+const OPEN_CHECKOUTS = "'reserved','payment_pending'";
+const INTRO_CHECKOUTS = "'reserved','payment_pending','paid'";
+const RETRY_MILLIS = 5 * 60_000;
+const objectID = value => typeof value === "string" ? value : value?.id ?? null;
 
 export class LaunchCheckouts {
   constructor(db, options) {
@@ -50,107 +58,141 @@ export class LaunchCheckouts {
 
   async lifetime(email) {
     if (!this.db) return null;
-    return this.db.prepare("SELECT updates_until FROM launch_checkouts WHERE email=? AND plan='lifetime' AND state='paid' ORDER BY updates_until DESC LIMIT 1")
-      .bind(email).first();
-  }
-
-  async remaining(plan) {
-    const stripeCount = await couponRemaining(plan, this.options);
-    if (!stripeCount) return 0;
-    const counts = await this.db.prepare("SELECT COUNT(*) AS used FROM launch_checkouts WHERE plan=? AND intro=1 AND state!='expired'")
-      .bind(plan).first();
-    return Math.max(0, Math.min(stripeCount, LIMIT - counts.used));
+    const row = await this.db.prepare(`SELECT c.updates_until FROM checkouts c JOIN accounts a ON a.id = c.account_id
+      WHERE a.email = ? AND c.plan = 'lifetime' AND c.state = 'paid' AND c.license_revoked_at IS NULL
+      ORDER BY c.updates_until DESC LIMIT 1`).bind(email).first();
+    return row && { updates_until: isoDate(row.updates_until) };
   }
 
   async offers(email) {
-    const used = email && this.db && await this.db.prepare("SELECT 1 AS used FROM launch_checkouts WHERE email=? AND intro=1 AND state!='expired'")
-      .bind(email).first();
-    return Object.fromEntries(await Promise.all(Object.keys(plans).map(async plan =>
-      [plan, { remaining: used ? 0 : await this.remaining(plan) }])));
+    const used = email && this.db && await this.db.prepare(`SELECT 1 FROM checkouts c JOIN accounts a ON a.id = c.account_id
+      WHERE a.email = ? AND c.intro_applied = 1 AND c.state IN (${INTRO_CHECKOUTS})
+        AND (c.state != 'reserved' OR c.stripe_session_id IS NOT NULL OR c.reconcile_after > ?)`)
+      .bind(email, this.options.nowMillis()).first();
+    const counts = this.db && !used ? (await this.db.prepare(`SELECT plan, count(*) AS used FROM checkouts
+      WHERE intro_applied = 1 AND state IN (${INTRO_CHECKOUTS})
+        AND (state != 'reserved' OR stripe_session_id IS NOT NULL OR reconcile_after > ?)
+      GROUP BY plan`).bind(this.options.nowMillis()).all()).results : [];
+    return Object.fromEntries(Object.keys(plans).map(plan => [plan, { remaining:
+      this.db && !used && this.options.stripeSecretKey && this.options.catalog[plan].price && this.options.catalog[plan].coupon
+        ? Math.max(0, LIMIT - (counts.find(row => row.plan === plan)?.used ?? 0)) : 0 }]));
   }
 
-  byEntry(token) {
-    return this.db.prepare("SELECT * FROM launch_checkouts WHERE entry_token=?").bind(token).first();
+  byID(id) {
+    return this.db.prepare("SELECT * FROM checkouts WHERE id = ?").bind(id).first();
   }
 
-  async reserve(entry, email, plan, intro) {
-    const { price } = this.options.catalog[plan];
-    if (!price || !this.db) throw new Error("Launch checkout is unavailable.");
-    if (intro && !await this.remaining(plan)) return null;
-    const amount = plans[plan].cents - (intro ? plans[plan].discount : 0);
-    const expiresAt = (Math.ceil(this.options.nowMillis() / 1000) + 35 * 60) * 1000;
-    // A session ID is persisted before its URL is returned. Entries without an ID cannot be paid by a buyer.
-    await this.db.prepare("UPDATE launch_checkouts SET state='expired' WHERE state='reserved' AND stripe_session_id IS NULL AND expires_at<=?")
-      .bind(this.options.nowMillis()).run();
-    // One SQLite write transaction serializes the cap check. Partial unique indexes cover simultaneous plans and tabs.
-    return this.db.prepare(`
-      INSERT OR IGNORE INTO launch_checkouts(entry_token,email,plan,intro,state,price_id,amount_due,expires_at)
-      SELECT ?1,?2,?3,?4,'reserved',?5,?6,?7
-      WHERE (?4=0 OR (SELECT COUNT(*) FROM launch_checkouts WHERE plan=?3 AND intro=1 AND state!='expired') < ?8)
-        AND NOT EXISTS (SELECT 1 FROM launch_checkouts WHERE email=?2 AND plan='lifetime' AND state='paid')
-        AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE email=?2 AND status IN ('active','trialing','past_due','unpaid','paused','incomplete'))
-      RETURNING *`).bind(entry, email, plan, Number(intro), price, amount, expiresAt, LIMIT).first();
+  async reserve(entry, plan, intro) {
+    const now = this.options.nowMillis();
+    if (entry.state === "reserved") {
+      return entry.plan === plan && entry.intro_applied === Number(intro) &&
+        (entry.stripe_session_id ? entry.reservation_expires_at > now : entry.reconcile_after > now) ? entry : null;
+    }
+    if (entry.state !== "draft") return null;
+
+    const { price, coupon } = this.options.catalog[plan];
+    if (!price || !this.options.stripeSecretKey) throw new Error("Checkout unavailable.");
+    if (intro && !await couponRemaining(plan, this.options)) return null;
+
+    const subtotal = plans[plan].cents;
+    const total = subtotal - (intro ? plans[plan].discount : 0);
+    const expiresAt = (Math.ceil(now / 1000) + 35 * 60) * 1000;
+    const [, reservation] = await this.db.batch([
+      this.db.prepare(`UPDATE checkouts SET state = 'expired', reconcile_after = NULL
+        WHERE state = 'reserved' AND stripe_session_id IS NULL AND reconcile_after <= ?`).bind(now),
+      this.db.prepare(`UPDATE OR IGNORE checkouts SET state = 'reserved', plan = ?2, intro_applied = ?3,
+        stripe_price_id = ?4, stripe_coupon_id = ?5, currency = 'usd', subtotal_cents = ?6, total_cents = ?7,
+        reservation_expires_at = ?8, reconcile_after = ?9 + ?10
+        WHERE id = ?1 AND state = 'draft' AND handoff_expires_at > ?9
+          AND (?3 = 0 OR (SELECT count(*) FROM checkouts WHERE plan = ?2 AND intro_applied = 1 AND state IN (${INTRO_CHECKOUTS})) < ?11)
+          AND NOT EXISTS (SELECT 1 FROM accounts WHERE id = checkouts.account_id AND complimentary_enabled = 1)
+          AND NOT EXISTS (SELECT 1 FROM checkouts owned WHERE owned.account_id = checkouts.account_id AND owned.plan = 'lifetime'
+            AND owned.state = 'paid' AND owned.license_revoked_at IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE account_id = checkouts.account_id AND status IN (${ACTIVE_SUBSCRIPTIONS}))
+        RETURNING *`).bind(entry.id, plan, Number(intro), price, intro ? coupon : null, subtotal, total, expiresAt, now, RETRY_MILLIS, LIMIT),
+    ]);
+    const row = reservation.results[0];
+    return row ? { ...row, email: entry.email } : null;
   }
 
-  async release(entry) {
-    await this.db.prepare("UPDATE launch_checkouts SET state='expired' WHERE entry_token=? AND state='reserved'").bind(entry).run();
+  async release(id, state = "expired") {
+    await this.db.prepare(`UPDATE checkouts SET state = ?, reconcile_after = NULL
+      WHERE id = ? AND state IN (${OPEN_CHECKOUTS})`).bind(state, id).run();
   }
 
   async createSession(row, successURL, cancelURL) {
-    const { options } = this;
-    const { plan, email, entry_token: entry } = row;
-    const mode = plan === "lifetime" ? "payment" : "subscription";
+    const mode = row.plan === "lifetime" ? "payment" : "subscription";
     const form = new URLSearchParams({
-      mode, success_url: successURL, cancel_url: cancelURL, customer_email: email, client_reference_id: email,
-      "payment_method_types[0]": "card", "line_items[0][price]": row.price_id, "line_items[0][quantity]": "1",
-      "metadata[office_resume_checkout]": entry, expires_at: String(row.expires_at / 1000),
+      mode, success_url: successURL, cancel_url: cancelURL, customer_email: row.email, client_reference_id: row.account_id,
+      "payment_method_types[0]": "card", "line_items[0][price]": row.stripe_price_id, "line_items[0][quantity]": "1",
+      "metadata[office_resume_checkout]": row.id, expires_at: String(row.reservation_expires_at / 1000),
       "adaptive_pricing[enabled]": "false",
     });
-    if (mode === "subscription") {
-      form.set("subscription_data[metadata][email]", email);
-      form.set("subscription_data[metadata][office_resume_checkout]", entry);
+    const metadata = mode === "subscription" ? "subscription_data" : "payment_intent_data";
+    form.set(`${metadata}[metadata][office_resume_checkout]`, row.id);
+    if (row.stripe_coupon_id) form.set("discounts[0][coupon]", row.stripe_coupon_id);
+
+    const session = row.stripe_session_id
+      ? await this.retrieveSession(row.stripe_session_id)
+      : await stripe(this.options, "checkout/sessions", {
+        method: "POST", body: form, headers: { "idempotency-key": "office-resume-checkout-" + row.id },
+      });
+    if (session.status !== "open" || !session.id || !session.url || session.amount_subtotal !== row.subtotal_cents ||
+        session.amount_total !== row.total_cents || session.currency !== row.currency) {
+      if (session.id && session.status === "open") {
+        const closed = await stripe(this.options, "checkout/sessions/" + encodeURIComponent(session.id) + "/expire", { method: "POST" });
+        if (closed.status === "expired") await this.release(row.id);
+      }
+      throw new Error("Stripe Checkout returned an unexpected price or state.");
     }
-    if (row.intro) form.set("discounts[0][coupon]", options.catalog[plan].coupon);
-    const session = await stripe(options, "checkout/sessions", {
-      method: "POST", body: form, headers: { "idempotency-key": "office-resume-checkout-" + entry },
-    });
-    if (!session.id || !session.url || session.amount_subtotal !== plans[plan].cents ||
-        session.amount_total !== row.amount_due || session.currency !== "usd") {
-      throw new Error("Stripe Checkout returned an unexpected price.");
-    }
-    const bound = await this.db.prepare("UPDATE launch_checkouts SET stripe_session_id=? WHERE entry_token=? AND state='reserved' RETURNING entry_token")
-      .bind(session.id, entry).first();
+    const bound = await this.db.prepare(`UPDATE checkouts SET stripe_session_id = ?,
+      reconcile_after = reservation_expires_at + 60000
+      WHERE id = ? AND state = 'reserved' AND reservation_expires_at > ?
+        AND (stripe_session_id = ? OR (stripe_session_id IS NULL AND reconcile_after > ?)) RETURNING id`)
+      .bind(session.id, row.id, this.options.nowMillis(), session.id, this.options.nowMillis()).first();
     if (!bound) throw new Error("Checkout reservation expired.");
     return session.url;
   }
 
   async cancel(row) {
-    if (!row?.stripe_session_id || row.state !== "reserved") return false;
+    if (!row?.stripe_session_id || !["reserved", "canceled", "expired"].includes(row.state)) return false;
+    if (row.state === "canceled") return true;
     const path = "checkout/sessions/" + encodeURIComponent(row.stripe_session_id);
     const session = await stripe(this.options, path);
     if (session.status === "complete") return false;
     const closed = session.status === "expired" ? session : await stripe(this.options, path + "/expire", { method: "POST" });
     if (closed.status !== "expired" || closed.id !== row.stripe_session_id) return false;
-    await this.release(row.entry_token);
-    return true;
+    const result = await this.db.prepare(`UPDATE checkouts SET state = 'canceled', reconcile_after = NULL
+      WHERE id = ? AND state IN ('reserved','expired','canceled') RETURNING id`).bind(row.id).first();
+    return Boolean(result);
   }
 
   async reconcileExpired() {
-    const cutoff = this.options.nowMillis() - 60_000;
-    const pending = await this.db.prepare("SELECT * FROM launch_checkouts WHERE state='reserved' AND expires_at < ? ORDER BY expires_at LIMIT 8")
-      .bind(cutoff).all();
+    const now = this.options.nowMillis();
+    const pending = await this.db.prepare(`SELECT * FROM checkouts WHERE state IN (${OPEN_CHECKOUTS})
+      AND reconcile_after <= ? ORDER BY reconcile_after LIMIT 8`).bind(now).all();
     for (const row of pending.results) {
-      if (!row.stripe_session_id) {
-        await this.release(row.entry_token);
-        continue;
-      }
-      // A local deadline cannot release a paid slot while its Stripe webhook is delayed.
-      const session = await this.retrieveSession(row.stripe_session_id);
-      if (session.status === "expired") await this.release(row.entry_token);
-      if (session.status === "complete" && session.payment_status === "paid") {
-        // Session creation is the earliest possible purchase time. The signed completion
-        // event later resolves the exact anniversary without granting unearned releases.
-        await this.recordPayment(row, session, session.created);
+      // Move a failing or still-pending payment behind the other work.
+      const claimed = await this.db.prepare(`UPDATE checkouts SET reconcile_after = ? WHERE id = ?
+        AND state IN (${OPEN_CHECKOUTS}) AND reconcile_after = ? RETURNING id`)
+        .bind(now + RETRY_MILLIS, row.id, row.reconcile_after).first();
+      if (!claimed) continue;
+      try {
+        if (!row.stripe_session_id) {
+          await this.db.prepare(`UPDATE checkouts SET state = 'expired', reconcile_after = NULL
+            WHERE id = ? AND state = 'reserved' AND stripe_session_id IS NULL AND reconcile_after = ?`)
+            .bind(row.id, now + RETRY_MILLIS).run();
+          continue;
+        }
+        const session = await this.retrieveSession(row.stripe_session_id);
+        if (session.status === "expired") await this.release(row.id);
+        else if (session.status === "complete" && session.payment_status === "paid") {
+          await this.recordPayment(row, session, session.created);
+        } else if (session.status === "complete") {
+          await this.paymentPending(row.id);
+        }
+      } catch {
+        console.error("Office Resume could not reconcile a checkout.");
       }
     }
   }
@@ -160,63 +202,158 @@ export class LaunchCheckouts {
     return stripe(this.options, path + "?expand[]=line_items&expand[]=subscription");
   }
 
+  paymentPending(id) {
+    return this.db.prepare(`UPDATE checkouts SET state = 'payment_pending', reconcile_after = ?
+      WHERE id = ? AND state IN (${OPEN_CHECKOUTS})`).bind(this.options.nowMillis() + RETRY_MILLIS, id).run();
+  }
+
   async webhook(event) {
     const object = event.data?.object;
-    const entry = object?.metadata?.office_resume_checkout;
-    if (!entry || !this.db) return;
-    const row = await this.byEntry(entry);
-    if (!row || row.state === "expired" || row.stripe_session_id !== object.id) return;
-    if (event.type === "checkout.session.expired" && object.status === "expired") {
-      await this.release(entry);
+    const id = object?.metadata?.office_resume_checkout;
+    if (!id || !this.db) return;
+    const row = await this.byID(id);
+    if (!row || row.stripe_session_id !== object.id) {
+      throw new Error("Stripe checkout is not bound to its reservation.");
+    }
+    if (event.type === "checkout.session.expired" || event.type === "checkout.session.async_payment_failed") {
+      await this.release(id);
       return;
     }
-    if (event.type !== "checkout.session.completed" || object.payment_status !== "paid") return;
-    if (row.state === "reserved") {
+    if (object.payment_status !== "paid") {
+      await this.paymentPending(id);
+      return;
+    }
+    if (row.state !== "paid") {
+      if (!["reserved", "payment_pending"].includes(row.state)) throw new Error("Paid checkout is not reserved.");
       await this.recordPayment(row, await this.retrieveSession(object.id), event.created);
     }
     const confirmedAt = event.created * 1000;
     if (Number.isSafeInteger(confirmedAt) && confirmedAt > 0) {
-      await this.db.prepare("UPDATE launch_checkouts SET paid_at=?, updates_until=? WHERE entry_token=? AND state='paid' AND paid_at<?")
-        .bind(confirmedAt, row.plan === "lifetime" ? updateAnniversary(confirmedAt) : null, entry, confirmedAt).run();
+      await this.db.prepare("UPDATE checkouts SET paid_at = ?, updates_until = ? WHERE id = ? AND state = 'paid' AND paid_at < ?")
+        .bind(confirmedAt, row.plan === "lifetime" ? updateAnniversary(confirmedAt) : null, id, confirmedAt).run();
     }
   }
 
   async recordPayment(row, session, confirmedAt) {
-    const entry = row.entry_token;
     const line = session.line_items?.data?.[0];
     const lifetime = row.plan === "lifetime";
     if (session.status !== "complete" || session.payment_status !== "paid" || session.id !== row.stripe_session_id ||
-        session.metadata?.office_resume_checkout !== entry || session.client_reference_id !== row.email ||
-        session.mode !== (lifetime ? "payment" : "subscription") || session.currency !== "usd" ||
+        session.metadata?.office_resume_checkout !== row.id || session.client_reference_id !== row.account_id ||
+        session.mode !== (lifetime ? "payment" : "subscription") || session.currency !== row.currency ||
         session.line_items?.has_more || session.line_items?.data?.length !== 1 || line?.quantity !== 1 ||
-        line.price?.id !== row.price_id || line.price.id !== this.options.catalog[row.plan].price ||
-        session.amount_subtotal !== plans[row.plan].cents || session.amount_total !== row.amount_due) {
+        line.price?.id !== row.stripe_price_id || session.amount_subtotal !== row.subtotal_cents || session.amount_total !== row.total_cents) {
       throw new Error("Checkout does not match the reserved Office Resume price.");
     }
     const paidAt = confirmedAt * 1000;
     if (!Number.isSafeInteger(paidAt) || paidAt <= 0) throw new Error("Missing payment timestamp.");
-    let updatesUntil = null;
-    let subID = null;
     const writes = [];
-    if (lifetime) {
-      updatesUntil = updateAnniversary(paidAt);
-    } else {
-      const subscription = session.subscription;
-      if (!subscription?.id || subscription.metadata?.office_resume_checkout !== entry ||
-          !subscription.items?.data?.some(item => item.price?.id === row.price_id)) throw new Error("Subscription does not match Checkout.");
-      subID = subscription.id;
-      const fields = subscriptionFields(row.plan, row.price_id, subscription);
-      // Save both the paid receipt and its initial recurring state in the same D1 transaction.
-      writes.push(this.db.prepare(`
-        INSERT INTO subscriptions(email, status, plan, valid_until, trial_ends_at, customer_id)
-        SELECT email, ?2, plan, ?3, ?4, ?5 FROM launch_checkouts WHERE entry_token=?1 AND state='reserved'
-        ON CONFLICT(email) DO UPDATE SET status=excluded.status, plan=excluded.plan, valid_until=excluded.valid_until,
-          trial_ends_at=excluded.trial_ends_at, customer_id=excluded.customer_id
-      `).bind(entry, fields.status, fields.validUntil, fields.trialEndsAt, fields.customerID));
+    if (!lifetime) {
+      const sub = session.subscription;
+      if (!sub?.id || sub.metadata?.office_resume_checkout !== row.id) throw new Error("Subscription does not match Checkout.");
+      const fields = this.subscriptionSnapshot(sub, row.stripe_price_id, row.plan);
+      // Schedule a fresh read even if a subscription webhook arrived before this receipt.
+      writes.push(this.db.prepare(`INSERT INTO subscriptions
+        (stripe_subscription_id, account_id, checkout_id, stripe_customer_id, stripe_price_id, plan, status,
+         period_ends_at, stripe_trial_ends_at, updated_at, reconcile_after)
+        SELECT ?2, account_id, id, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9 FROM checkouts
+        WHERE id = ?1 AND state IN (${OPEN_CHECKOUTS})`)
+        .bind(row.id, sub.id, fields.customerID, fields.price, fields.plan, fields.status,
+          fields.periodEnd, fields.trialEnd, this.options.nowMillis()));
     }
-    writes.push(this.db.prepare("UPDATE launch_checkouts SET state='paid', paid_at=?, updates_until=?, stripe_subscription_id=? WHERE entry_token=? AND state='reserved'")
-      .bind(paidAt, updatesUntil, subID, entry));
+    writes.push(this.db.prepare(`UPDATE checkouts SET state = 'paid', paid_at = ?, updates_until = ?,
+      stripe_payment_intent_id = ?, reconcile_after = NULL WHERE id = ? AND state IN (${OPEN_CHECKOUTS})`)
+      .bind(paidAt, lifetime ? updateAnniversary(paidAt) : null, objectID(session.payment_intent), row.id));
     await this.db.batch(writes);
+  }
+
+  subscriptionSnapshot(sub, previousPrice, previousPlan) {
+    const prices = new Map([
+      [this.options.catalog.monthly.price, "monthly"], [this.options.catalog.yearly.price, "yearly"],
+      [this.options.stripePriceMonthly, "monthly"], [this.options.stripePriceYearly, "yearly"],
+    ].filter(([price]) => price));
+    const item = sub.items?.data?.find(candidate => {
+      const price = candidate.price?.id;
+      return price && (prices.has(price) || previousPrice === price);
+    });
+    const price = item?.price.id ?? previousPrice;
+    const plan = prices.get(price) ?? previousPlan;
+    const end = item?.current_period_end ?? sub.current_period_end;
+    return { price, plan, status: item ? sub.status ?? "inactive" : "inactive",
+      periodEnd: Number.isFinite(end) ? end * 1000 : null,
+      trialEnd: Number.isFinite(sub.trial_end) ? sub.trial_end * 1000 : null,
+      customerID: objectID(sub.customer) };
+  }
+
+  async refreshSubscription(id, dueAt = null) {
+    if (!/^sub_[A-Za-z0-9_]+$/.test(id ?? "")) return false;
+    const now = this.options.nowMillis();
+    const claim = await this.db.prepare(`UPDATE subscriptions SET refresh_generation = refresh_generation + 1, reconcile_after = ?
+      WHERE stripe_subscription_id = ? AND (? IS NULL OR reconcile_after = ?) RETURNING *`)
+      .bind(now + RETRY_MILLIS, id, dueAt, dueAt).first();
+    if (!claim) return false;
+
+    const sub = await stripe(this.options, "subscriptions/" + encodeURIComponent(id));
+    if (sub.id !== id) throw new Error("Stripe returned a different subscription.");
+    const fields = this.subscriptionSnapshot(sub, claim.stripe_price_id, claim.plan);
+    await this.db.prepare(`UPDATE subscriptions SET status = ?, plan = ?, stripe_customer_id = ?, stripe_price_id = ?,
+      period_ends_at = ?, stripe_trial_ends_at = ?, updated_at = ?, reconcile_after = NULL
+      WHERE stripe_subscription_id = ? AND refresh_generation = ?`)
+      .bind(fields.status, fields.plan, fields.customerID, fields.price, fields.periodEnd, fields.trialEnd,
+        this.options.nowMillis(), id, claim.refresh_generation).run();
+    return true;
+  }
+
+  async subscriptionWebhook(object) {
+    if (await this.refreshSubscription(object.id)) return;
+    const checkoutID = object.metadata?.office_resume_checkout;
+    if (checkoutID && await this.byID(checkoutID)) throw new Error("Subscription checkout is awaiting its payment receipt.");
+  }
+
+  async reconcileSubscriptions() {
+    const { results } = await this.db.prepare(`SELECT stripe_subscription_id, reconcile_after FROM subscriptions
+      WHERE reconcile_after <= ? ORDER BY reconcile_after LIMIT 8`).bind(this.options.nowMillis()).all();
+    for (const row of results) {
+      try {
+        await this.refreshSubscription(row.stripe_subscription_id, row.reconcile_after);
+      } catch {
+        console.error("Office Resume could not reconcile a subscription.");
+      }
+    }
+  }
+
+  async paymentAdjustment(event) {
+    const object = event.data?.object;
+    const paymentIntent = objectID(object?.payment_intent);
+    if (!paymentIntent) return;
+    const checkout = await this.db.prepare(`SELECT id, total_cents FROM checkouts
+      WHERE stripe_payment_intent_id = ? AND plan = 'lifetime' AND state = 'paid'`).bind(paymentIntent).first();
+    if (!checkout) {
+      // Charge metadata is copied from the PaymentIntent. Disputes expose the PaymentIntent ID.
+      const source = event.type === "charge.refunded" ? object
+        : await stripe(this.options, "payment_intents/" + encodeURIComponent(paymentIntent));
+      const pendingID = source.metadata?.office_resume_checkout;
+      if (pendingID && await this.byID(pendingID)) {
+        throw new Error("Lifetime payment adjustment is awaiting its checkout receipt.");
+      }
+      return;
+    }
+
+    if (event.type === "charge.refunded") {
+      const cents = object.amount_refunded;
+      if (!Number.isSafeInteger(cents) || cents < 0) throw new Error("Invalid refunded amount.");
+      await this.db.prepare(`UPDATE checkouts SET refunded_cents = MAX(refunded_cents, ?),
+        license_revoked_at = CASE WHEN ? >= total_cents THEN COALESCE(license_revoked_at, ?) ELSE license_revoked_at END
+        WHERE id = ?`).bind(cents, cents, this.options.nowMillis(), checkout.id).run();
+      return;
+    }
+
+    const dispute = await stripe(this.options, "disputes/" + encodeURIComponent(object.id));
+    if (objectID(dispute.payment_intent) !== paymentIntent || typeof dispute.status !== "string") {
+      throw new Error("Stripe dispute does not match the payment.");
+    }
+    await this.db.prepare(`UPDATE checkouts SET dispute_status = ?, license_revoked_at =
+      CASE WHEN ? = 'lost' THEN COALESCE(license_revoked_at, ?) ELSE license_revoked_at END WHERE id = ?`)
+      .bind(dispute.status, dispute.status, this.options.nowMillis(), checkout.id).run();
   }
 }
 
@@ -225,8 +362,8 @@ export function subscriptionFields(plan, price, sub) {
   const end = item?.current_period_end ?? sub.current_period_end;
   return {
     status: sub.status ?? "inactive", plan,
-    validUntil: Number.isFinite(end) ? new Date(end * 1000).toISOString() : null,
-    trialEndsAt: sub.trial_end ? new Date(sub.trial_end * 1000).toISOString() : null,
-    customerID: typeof sub.customer === "string" ? sub.customer : sub.customer?.id ?? null,
+    validUntil: Number.isFinite(end) ? isoDate(end * 1000) : null,
+    trialEndsAt: sub.trial_end ? isoDate(sub.trial_end * 1000) : null,
+    customerID: objectID(sub.customer),
   };
 }

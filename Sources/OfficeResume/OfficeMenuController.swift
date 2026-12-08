@@ -551,7 +551,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
     private func signIn() {
         let alert = NSAlert()
         alert.messageText = "Sign in to Office Resume"
-        alert.informativeText = "Verify your email to start your 30-day trial. No card is required."
+        alert.informativeText = "Verify your email to start your 15-day trial. No card is required."
         alert.addButton(withTitle: "Send Sign-In Link")
         alert.addButton(withTitle: "Cancel")
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 290, height: 24))

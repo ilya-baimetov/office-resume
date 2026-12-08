@@ -1,10 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
+import { database, verifiedSession } from "../test-support/d1.js";
 import { launchCatalog, LaunchCheckouts } from "../src/launch-checkouts.js";
-import { createApp, D1KVEntitlementStore } from "../src/billing.js";
+import { createApp, D1EntitlementStore } from "../src/billing.js";
 
 const origin = "https://example.test";
 const amounts = { monthly: [299, 99], yearly: [1999, 999], lifetime: [2999, 1999] };
@@ -16,29 +15,15 @@ for (const plan of Object.keys(amounts)) {
 
 async function fixture(t) {
   let now = Date.UTC(2028, 1, 29, 13);
-  const sql = new DatabaseSync(":memory:");
-  t.after(() => sql.close());
-  const prepare = (query, args = []) => ({
-    bind: (...values) => prepare(query, values),
-    first: async () => sql.prepare(query).get(...args) ?? null,
-    all: async () => ({ results: sql.prepare(query).all(...args) }),
-    run: async () => sql.prepare(query).run(...args),
-  });
-  const db = { prepare, exec: query => sql.exec(query), batch: async statements => {
-    sql.exec("BEGIN");
-    try {
-      for (const statement of statements) await statement.run();
-      sql.exec("COMMIT");
-    } catch (error) { sql.exec("ROLLBACK"); throw error; }
-  } };
-  for (const name of ["0002_admin_and_complimentary_access", "0008_complimentary_expiry", "0009_launch_checkouts"]) {
-    if (name.startsWith("0002")) sql.exec("CREATE TABLE downloads(id TEXT, downloaded_at INTEGER)");
-    sql.exec(readFileSync(new URL("../migrations/" + name + ".sql", import.meta.url), "utf8"));
-  }
-  const store = new D1KVEntitlementStore({ d1: db, now: () => now });
-  await store.ensureSchema();
+  const { db, sql } = database(t);
+  const store = new D1EntitlementStore({ d1: db, now: () => now });
+  const createEntry = async email => {
+    await verifiedSession(store, email);
+    return store.createBillingEntry(email);
+  };
   const sessions = new Map();
-  const opts = { wrongTotal: false, disabled: false };
+  const opts = { wrongTotal: false, disabled: false, checkoutFailure: false };
+  const idempotency = new Map();
   async function fetchImpl(url, init) {
     const path = new URL(url).pathname.replace("/v1/", "");
     if (path.startsWith("coupons/")) {
@@ -48,6 +33,9 @@ async function fixture(t) {
         currency: "usd", amount_off: amounts[plan][0] - amounts[plan][1], valid: !opts.disabled, max_redemptions: 100, times_redeemed: 0 });
     }
     if (path === "checkout/sessions") {
+      const key = init.headers["idempotency-key"];
+      if (idempotency.has(key)) return Response.json(idempotency.get(key));
+      if (opts.checkoutFailure) return new Response(null, { status: 503 });
       const f = new URLSearchParams(init.body);
       const price = f.get("line_items[0][price]");
       const plan = price.slice(6);
@@ -64,21 +52,26 @@ async function fixture(t) {
         id, created: now / 1000, url: "https://checkout.stripe.com/" + id, amount_total: opts.wrongTotal ? 5000 : cents,
         amount_subtotal: amounts[plan][0], currency: "usd", metadata, status: "open",
         payment_status: "unpaid", mode: f.get("mode"), client_reference_id: f.get("client_reference_id"),
+        customer_email: f.get("customer_email"), cancel_url: f.get("cancel_url"),
+        payment_intent: plan === "lifetime" ? "pi_" + id : null,
         line_items: { data: [{ price: { id: price }, quantity: 1 }] },
         subscription: plan === "lifetime" ? null : { id: "sub_" + id, status: "active", metadata,
           customer: "cus_fixture", items: { data: [{ price: { id: price }, current_period_end: now / 1000 + 31 * 86400 }] } },
       };
       sessions.set(id, session);
+      idempotency.set(key, session);
       return Response.json(session);
     }
     const [, , id, action] = path.split("/");
     if (path.startsWith("checkout/sessions/")) {
+      if (opts.unavailableSession === id) return new Response(null, { status: 404 });
       const session = sessions.get(id);
       if (action === "expire") session.status = "expired";
       return Response.json(session);
     }
     if (path.startsWith("subscriptions/")) {
       const sub = [...sessions.values()].find(session => session.subscription?.id === path.split("/")[1]).subscription;
+      if (opts.readSubscription) return opts.readSubscription(sub);
       return Response.json(sub);
     }
     throw new Error("Unexpected Stripe route " + path);
@@ -86,7 +79,7 @@ async function fixture(t) {
   const app = createApp(store, { now: () => now, env, fetchImpl });
   const call = (path, init) => app(new Request(origin + path, init));
   const open = async (email, plan, intro = true) => call("/billing/checkout", { method: "POST",
-    body: new URLSearchParams({ entry: await store.createBillingEntry(email), plan, ...(intro ? { offer: "intro" } : {}), email: "unverified@example.test" }) });
+    body: new URLSearchParams({ entry: await createEntry(email), plan, ...(intro ? { offer: "intro" } : {}), email: "unverified@example.test" }) });
   const event = (type, object, created = now / 1000) => {
     const body = JSON.stringify({ type, created, data: { object } });
     const ts = Math.floor(now / 1000);
@@ -94,14 +87,14 @@ async function fixture(t) {
     return call("/webhooks/stripe", { method: "POST", headers: { "stripe-signature": `t=${ts},v1=${sig}` }, body });
   };
   const access = async (email, agent = "") => (await call("/entitlements/current", { headers: {
-    Authorization: "Bearer " + await store.createSession(email), "User-Agent": agent,
+    Authorization: "Bearer " + await verifiedSession(store, email), "User-Agent": agent,
   } })).json();
   const complete = async s => {
     s.status = "complete"; s.payment_status = "paid";
     return event("checkout.session.completed", s);
   };
   const recovery = new LaunchCheckouts(db, { catalog: launchCatalog(env), fetchImpl, stripeSecretKey: env.STRIPE_SECRET_KEY, nowMillis: () => now });
-  return { sql, sessions, store, open, call, event, complete, access, opts, recovery, advance: days => { now += days * 86400_000; } };
+  return { sql, db, sessions, store, createEntry, open, call, event, complete, access, opts, recovery, advance: days => { now += days * 86400_000; } };
 }
 
 test("submitting each displayed launch offer creates a Stripe session at its advertised price", async t => {
@@ -113,7 +106,7 @@ test("submitting each displayed launch offer creates a Stripe session at its adv
   ];
   for (const { label, price, cents } of advertised) {
     const email = label.toLowerCase() + "@example.test";
-    const entry = await f.store.createBillingEntry(email);
+    const entry = await f.createEntry(email);
     const page = await f.call("/billing/pricing?entry=" + entry);
     assert.equal(page.status, 200);
     const html = await page.text();
@@ -136,7 +129,7 @@ test("submitting each displayed launch offer creates a Stripe session at its adv
     assert.equal(result.status, 303);
     const session = [...f.sessions.values()].at(-1);
     assert.equal(result.headers.get("location"), session.url);
-    assert.equal(session.client_reference_id, email);
+    assert.equal(session.customer_email, email);
     assert.equal(session.line_items.data[0].price.id, "price_" + label.toLowerCase());
     assert.equal(session.amount_total, cents);
   }
@@ -151,9 +144,9 @@ test("checkout uses verified identity, genuine price and exact total for every s
       assert.equal(result.status, 303);
       const s = [...f.sessions.values()].at(-1);
       assert.equal(s.amount_total, amounts[plan][Number(intro)]);
-      assert.equal(s.client_reference_id, email);
+      assert.equal(s.customer_email, email);
       if (s.subscription) {
-        await f.event("customer.subscription.created", s.subscription);
+        assert.equal((await f.event("customer.subscription.created", s.subscription)).status, 503);
         assert.equal((await f.access(email)).plan, "trial");
       }
       assert.equal((await f.complete(s)).status, 200);
@@ -161,12 +154,12 @@ test("checkout uses verified identity, genuine price and exact total for every s
       assert.equal((await f.access(email)).plan, plan);
     }
   }
-  assert.equal(f.sql.prepare("SELECT COUNT(*) n FROM launch_checkouts WHERE state='paid'").get().n, 6);
+  assert.equal(f.sql.prepare("SELECT COUNT(*) n FROM checkouts WHERE state='paid'").get().n, 6);
   const email = "lifetime1@example.test";
-  f.sql.prepare("INSERT INTO complimentary_access (email,enabled,changed_at) VALUES (?,1,0)").run(email);
+  f.sql.prepare("UPDATE accounts SET complimentary_enabled = 1 WHERE email = ?").run(email);
   assert.equal((await f.access(email)).freePass, true);
   assert.equal((await f.access(email)).updatesUntil, "2029-02-28T13:00:00.000Z");
-  f.sql.prepare("UPDATE complimentary_access SET enabled=0 WHERE email=?").run(email);
+  f.sql.prepare("UPDATE accounts SET complimentary_enabled = 0 WHERE email = ?").run(email);
   f.advance(400);
   const access = await f.access(email);
   assert.equal(access.plan, "lifetime");
@@ -186,9 +179,10 @@ test("valid signatures alone cannot grant a license for an unrelated price, amou
   s.line_items.data[0].price.id = "price_other";
   assert.equal((await f.complete(s)).status, 503);
   s.line_items.data[0].price.id = "price_lifetime";
-  s.client_reference_id = "other@example.test";
+  const matchingAccount = s.client_reference_id;
+  s.client_reference_id = "other-account";
   assert.equal((await f.complete(s)).status, 503);
-  s.client_reference_id = email;
+  s.client_reference_id = matchingAccount;
   s.amount_total = 1;
   assert.equal((await f.complete(s)).status, 503);
   assert.equal((await f.access(email)).plan, "trial");
@@ -200,8 +194,10 @@ test("valid signatures alone cannot grant a license for an unrelated price, amou
 test("competing checkouts reserve only the final slot, cancellation releases it, and paid discounts cannot stack", async t => {
   const f = await fixture(t);
   for (let i = 0; i < 99; i++) {
-    f.sql.prepare("INSERT INTO launch_checkouts(entry_token,email,plan,intro,state,price_id,amount_due,expires_at) VALUES(?,?,'monthly',1,'paid','price_monthly',99,0)")
-      .run("used" + i, "previous" + i);
+    const account = f.sql.prepare("INSERT INTO accounts (email, created_at) VALUES (?,0) RETURNING id").get(`previous${i}@example.test`);
+    f.sql.prepare(`INSERT INTO checkouts (account_id,created_at,plan,intro_applied,state,stripe_price_id,stripe_coupon_id,
+      currency,subtotal_cents,total_cents,handoff_expires_at,reservation_expires_at,stripe_session_id,paid_at)
+      VALUES (?,0,'monthly',1,'paid','price_monthly','coupon_monthly','usd',299,99,1,2,?,1)`).run(account.id, `cs_previous${i}`);
   }
   const offers = async () => (await (await f.call("/billing/offers")).json()).offers;
   assert.equal((await offers()).monthly.remaining, 1);
@@ -209,9 +205,9 @@ test("competing checkouts reserve only the final slot, cancellation releases it,
   assert.deepEqual([a.status,b.status].sort(), [303,409]);
   assert.equal((await offers()).monthly.remaining, 0);
   const s = [...f.sessions.values()][0];
-  const winner = s.client_reference_id;
+  const winner = s.customer_email;
   assert.equal((await f.open(winner, "yearly")).status, 409);
-  assert.equal((await f.call("/billing/checkout/cancel?entry=" + s.metadata.office_resume_checkout)).status, 302);
+  assert.equal((await f.call(new URL(s.cancel_url).pathname + new URL(s.cancel_url).search)).status, 302);
   assert.equal(s.status, "expired");
   assert.equal((await offers()).monthly.remaining, 1);
   assert.equal((await f.open(winner, "monthly")).status, 303);
@@ -265,12 +261,7 @@ test("a delayed cancellation of the previous subscription preserves the newer pa
   await f.event("customer.subscription.deleted", old.subscription);
   await f.open(email, "yearly", false);
   const current = [...f.sessions.values()].at(-1);
-  const save = f.store.upsertSubscription.bind(f.store);
-  f.store.upsertSubscription = async (...args) => {
-    // A new payment lands after the old webhook reads Stripe, before it writes D1.
-    await f.complete(current);
-    return save(...args);
-  };
+  await f.complete(current);
   await f.event("customer.subscription.deleted", old.subscription);
   assert.equal((await f.access(email)).plan, "yearly");
 });
@@ -281,7 +272,7 @@ test("concurrent choices across all plans create one payable session per verifie
   assert.deepEqual(settled.map(r => r.status).sort(), [303, 409, 409]);
   assert.equal(f.sessions.size, 1);
   const session = [...f.sessions.values()][0];
-  assert.equal(session.client_reference_id, "same@example.test");
+  assert.equal(session.customer_email, "same@example.test");
   session.status = "expired";
   await f.event("checkout.session.expired", session);
   assert.equal((await f.open("same@example.test", "lifetime")).status, 303);
@@ -293,7 +284,7 @@ test("a buyer can cancel the still-open Stripe session after the Mac handoff exp
   assert.equal((await f.open(email, "yearly")).status, 303);
   const s = [...f.sessions.values()][0];
   f.advance(20 / (24 * 60));
-  const entry = s.metadata.office_resume_checkout;
+  const entry = new URL(s.cancel_url).searchParams.get("entry");
   assert.equal(await f.store.billingEntryByToken(entry, { allowUsed: true }), null);
   const cancel = await f.call("/billing/checkout/cancel?entry=" + entry);
   assert.equal(cancel.status, 302);
@@ -319,27 +310,148 @@ test("pre-47 native builds can use earned lifetime releases without extending th
   assert.equal(legacy.freePass, false);
   assert.equal(Date.parse(legacy.validUntil) - Date.parse(legacy.lastValidatedAt), 86400_000);
   assert.equal(legacy.trialEndsAt, null);
-  assert.equal((await f.store.trialStartByEmail(email)) + 30 * 86400_000, Date.parse(trial.trialEndsAt));
+  assert.equal(f.sql.prepare("SELECT trial_started_at FROM accounts WHERE email = ?").get(email).trial_started_at + 15 * 86400_000, Date.parse(trial.trialEndsAt));
   assert.equal((await f.access(email, "Office%20Resume/47 CFNetwork/3896.200.61 Darwin/27.2.0")).plan, "lifetime");
 });
 
 test("recoverable subscriptions cannot start another checkout while terminal subscriptions can", async t => {
   const f = await fixture(t);
   const email = "billing-problem@example.test";
-  const token = await f.store.createSession(email);
+  const token = await verifiedSession(f.store, email);
   const portalApp = createApp(f.store, { env, billingPortalFactory: async customer => "https://billing.stripe.com/" + customer });
   for (const status of ["past_due", "unpaid", "paused", "incomplete"]) {
-    await f.store.upsertSubscription(email, { status, plan: "monthly", customerID: "cus_existing" });
+    f.sql.prepare(`INSERT INTO subscriptions (stripe_subscription_id, account_id, stripe_customer_id, plan, status, updated_at)
+      SELECT 'sub_existing', id, 'cus_existing', 'monthly', ?, 0 FROM accounts WHERE email = ?
+      ON CONFLICT(stripe_subscription_id) DO UPDATE SET status = excluded.status`).run(status, email);
     assert.equal((await f.open(email, "yearly")).status, 409);
     const entry = await portalApp(new Request(origin + "/billing/entry", { headers: { Authorization: "Bearer " + token } }));
     assert.equal((await entry.json()).kind, "manageSubscription");
     assert.equal((await f.access(email)).plan, "trial");
   }
   for (const status of ["canceled", "incomplete_expired"]) {
-    await f.store.upsertSubscription(email, { status, plan: "monthly", customerID: "cus_existing" });
+    f.sql.prepare(`INSERT INTO subscriptions (stripe_subscription_id, account_id, stripe_customer_id, plan, status, updated_at)
+      SELECT 'sub_existing', id, 'cus_existing', 'monthly', ?, 0 FROM accounts WHERE email = ?
+      ON CONFLICT(stripe_subscription_id) DO UPDATE SET status = excluded.status`).run(status, email);
     assert.equal((await f.open(email, "yearly")).status, 303);
     const s = [...f.sessions.values()].at(-1);
     s.status = "expired";
     await f.event("checkout.session.expired", s);
   }
+});
+
+test("a transient Stripe failure can resume one handoff without minting a second checkout", async t => {
+  const f = await fixture(t);
+  const entry = await f.createEntry("retry@example.test");
+  const submit = () => f.call("/billing/checkout", { method: "POST", body: new URLSearchParams({ entry, plan: "yearly" }) });
+  f.opts.checkoutFailure = true;
+  assert.equal((await submit()).status, 503);
+  assert.equal(f.sql.prepare("SELECT state FROM checkouts").get().state, "reserved");
+  f.opts.checkoutFailure = false;
+  const first = await submit();
+  const retried = await submit();
+  assert.equal(first.status, 303);
+  assert.equal(retried.status, 303);
+  assert.equal(first.headers.get("location"), retried.headers.get("location"));
+  assert.equal(f.sessions.size, 1);
+  assert.equal(f.sql.prepare("SELECT count(*) AS count FROM checkouts").get().count, 1);
+});
+
+test("Stripe recovery accepts the original price after rotation and continues past a failed row", async t => {
+  const f = await fixture(t);
+  await f.open("failed@example.test", "lifetime");
+  await f.open("success@example.test", "lifetime");
+  const [failed, success] = f.sessions.values();
+  f.opts.unavailableSession = failed.id;
+  success.status = "complete";
+  success.payment_status = "paid";
+  f.recovery.options.catalog.lifetime.price = "new_price";
+  f.advance(1);
+  await f.recovery.reconcileExpired();
+  assert.equal((await f.access("success@example.test")).plan, "lifetime");
+  const pending = f.sql.prepare("SELECT state, reconcile_after FROM checkouts WHERE stripe_session_id = ?").get(failed.id);
+  assert.equal(pending.state, "reserved");
+  assert.ok(pending.reconcile_after > f.recovery.options.nowMillis());
+});
+
+test("the recurring state follows a Stripe price change while the checkout keeps its original terms", async t => {
+  const f = await fixture(t);
+  const email = "switch@example.test";
+  await f.open(email, "monthly");
+  const session = [...f.sessions.values()][0];
+  await f.complete(session);
+  session.subscription.items.data[0].price.id = "price_yearly";
+  assert.equal((await f.event("customer.subscription.updated", session.subscription)).status, 200);
+  assert.equal((await f.access(email)).plan, "yearly");
+  assert.equal(f.sql.prepare("SELECT plan FROM checkouts").get().plan, "monthly");
+});
+
+test("a paid receipt and its subscription roll back together and can be retried", async t => {
+  const f = await fixture(t);
+  await f.open("atomic@example.test", "yearly");
+  const session = [...f.sessions.values()][0];
+  f.sql.exec(`CREATE TRIGGER fail_receipt BEFORE UPDATE OF state ON checkouts WHEN NEW.state = 'paid'
+    BEGIN SELECT RAISE(ABORT, 'fixture'); END`);
+  assert.equal((await f.complete(session)).status, 503);
+  assert.equal(f.sql.prepare("SELECT count(*) AS count FROM subscriptions").get().count, 0);
+  assert.equal(f.sql.prepare("SELECT state FROM checkouts").get().state, "reserved");
+  f.sql.exec("DROP TRIGGER fail_receipt");
+  assert.equal((await f.complete(session)).status, 200);
+  assert.equal((await f.access("atomic@example.test")).plan, "yearly");
+});
+
+test("a full lifetime refund revokes online access and preserves the paid receipt", async t => {
+  const f = await fixture(t);
+  const email = "refund@example.test";
+  await f.open(email, "lifetime");
+  const session = [...f.sessions.values()][0];
+  await f.complete(session);
+  for (const amount of [1, session.amount_total, 1]) {
+    assert.equal((await f.event("charge.refunded", { payment_intent: session.payment_intent, amount_refunded: amount })).status, 200);
+  }
+  const receipt = f.sql.prepare("SELECT state, refunded_cents, license_revoked_at FROM checkouts").get();
+  assert.equal(receipt.state, "paid");
+  assert.equal(receipt.refunded_cents, session.amount_total);
+  assert.ok(receipt.license_revoked_at);
+  assert.equal((await f.access(email)).plan, "trial");
+});
+
+test("an older response for the same Stripe subscription cannot overwrite a newer refresh", async t => {
+  const f = await fixture(t);
+  const email = "ordering@example.test";
+  await f.open(email, "monthly");
+  const session = [...f.sessions.values()][0];
+  await f.complete(session);
+  let unblock;
+  const pending = new Promise(resolve => { unblock = resolve; });
+  let entered;
+  const firstEntered = new Promise(resolve => { entered = resolve; });
+  f.opts.readSubscription = sub => {
+    const snapshot = structuredClone(sub);
+    f.opts.readSubscription = undefined;
+    entered();
+    return pending.then(() => Response.json(snapshot));
+  };
+
+  const older = f.event("customer.subscription.updated", session.subscription);
+  await firstEntered;
+  session.subscription.status = "canceled";
+  try {
+    assert.equal((await f.event("customer.subscription.deleted", session.subscription)).status, 200);
+  } finally {
+    unblock();
+  }
+  assert.equal((await older).status, 200);
+  assert.equal(f.sql.prepare("SELECT status FROM subscriptions").get().status, "canceled");
+  assert.equal((await f.access(email)).plan, "trial");
+});
+
+test("a refund for an owned payment retries when Stripe sends it before checkout completion", async t => {
+  const f = await fixture(t);
+  await f.open("early-refund@example.test", "lifetime");
+  const session = [...f.sessions.values()][0];
+  const refund = { payment_intent: session.payment_intent, amount_refunded: session.amount_total, metadata: session.metadata };
+  assert.equal((await f.event("charge.refunded", refund)).status, 503);
+  assert.equal((await f.complete(session)).status, 200);
+  assert.equal((await f.event("charge.refunded", refund)).status, 200);
+  assert.equal((await f.access("early-refund@example.test")).plan, "trial");
 });

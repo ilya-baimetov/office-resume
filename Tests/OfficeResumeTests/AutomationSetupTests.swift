@@ -45,6 +45,7 @@ final class AutomationSetupTests: XCTestCase {
         setup.pid = { _ in launched ? 42 : nil }
         setup.open = { _ in launched = true; return 42 }
         setup.ready = { _, _ in readyChecks += 1; return readyChecks >= 2 }
+        setup.awaitLaunch = { pid in XCTAssertEqual(pid, 42) }
         setup.probe = { pid, ask in
             XCTAssertEqual(readyChecks, 2)
             XCTAssertEqual(pid, 42)

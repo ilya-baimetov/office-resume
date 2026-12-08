@@ -1,172 +1,340 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Office Resume | C4 architecture</title><style>
-:root{color-scheme:light;--ink:#172e31;--sub:#445e61;--line:#ccd8d6;--teal:#125b58;--paper:#f7f9f6}*{box-sizing:border-box}html{scroll-padding-top:78px}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.55 "Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}a{color:#105b5b;text-underline-offset:3px}a:focus-visible,.pan:focus-visible,summary:focus-visible{outline:3px solid #ad6200;outline-offset:3px}main,header>div,nav>div,footer{max-width:1112px;margin:auto;padding-inline:clamp(16px,4vw,54px)}header{background:#103d3e;color:white;border-top:5px solid #7bb9a8}header>div{padding-block:45px 34px}.eyebrow,.meta,.level{font:600 12px/1.5 "IBM Plex Mono",ui-monospace,monospace;letter-spacing:.09em;text-transform:uppercase}.eyebrow{color:#b5ded3}h1,h2,h3,p{margin:0}h1{font-size:clamp(36px,6vw,64px);line-height:1.04;letter-spacing:-.055em;margin:13px 0 15px}header p{max-width:700px;color:#e0edeb;font-size:18px}nav{background:#fff;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:2}nav>div{display:flex;gap:clamp(10px,3vw,38px);overflow:auto}nav a{white-space:nowrap;text-decoration:none;font-weight:650;padding:13px 0;font-size:14px}nav a:hover,nav a[aria-current]{box-shadow:inset 0 -3px #14716a}section{margin-top:44px}.level{color:#256762}.level span{color:var(--sub);letter-spacing:0;text-transform:none}h2{font-size:clamp(27px,4vw,40px);line-height:1.18;letter-spacing:-.045em;margin:4px 0 8px}section>p{color:var(--sub);max-width:790px}.frame{margin:19px 0 0;border:1px solid #becfcb;border-radius:12px;overflow:hidden;background:white}.pan{overflow-x:auto;padding:8px 6px}.pan svg{display:block;width:100%;min-width:740px;height:auto}.scope{fill:#f6f9f7;stroke:#728987;stroke-width:1.5;stroke-dasharray:6 4}.boundary,.type{font-size:11px;font-weight:680;letter-spacing:.8px}.boundary{fill:#4a6666}.node rect{stroke-width:1.3}.node.ext rect{fill:#f1f4f3;stroke:#9cadaa}.node.owned rect{fill:#e0f0e8;stroke:#73a394}.node.focus rect{fill:#125a56;stroke:#125a56}.node text{fill:#183a3a}.node.focus text{fill:#fff}.node .type{fill:#455d5b}.node.focus .type{fill:#d1ebe1}.name{font-weight:650;font-size:18px;letter-spacing:-.45px}.body{font-size:14px}.wire{stroke:#506568;fill:none;stroke-width:1.7;stroke-linejoin:round}.edge{fill:#304d50;font-size:13px;font-weight:530;paint-order:stroke;stroke:white;stroke-width:4px;stroke-linejoin:round}figcaption{border-top:1px solid var(--line);padding:12px 18px;color:var(--sub);font-size:14px}.key{display:flex;flex-wrap:wrap;gap:10px 20px;margin-top:18px;color:var(--sub);font-size:13px}.key span{display:inline-flex;align-items:center;gap:6px}.key b{width:14px;height:12px;border:1px solid #84aba0;background:#e0f0e8;border-radius:3px}.key .f{background:#125a56}.key .x{background:#f1f4f3;border-color:#9cadaa}.key .d{border:1px dashed #728987;background:none}details{font-size:14px;padding:10px 1px;color:var(--sub)}summary{cursor:pointer;font-weight:600;color:#295b5c}details p{margin-top:6px}.tablewrap{overflow:auto;margin-top:16px}table{border-collapse:collapse;width:100%;text-align:left;background:white;font-size:14px}td,th{vertical-align:top;padding:12px 14px;border-bottom:1px solid var(--line)}thead{background:#e8eeea}tbody th{min-width:100px}h3{font-size:19px;margin-top:20px}.finding{border-left:4px solid #ab712a;padding:10px 16px;background:#f6efdf;color:#453b2b;margin:16px 0}footer{font-size:13px;color:var(--sub);padding-block:30px 42px}footer a{display:inline-block;margin-right:14px}code{overflow-wrap:anywhere} @media(max-width:600px){header>div{padding-block:27px}.pan{padding:3px}section{margin-top:31px}nav a{font-size:13px}td,th{padding:9px}} @media print{@page{size:A4 landscape;margin:10mm}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}header>div{padding:0}header{background:white;color:#103d3e;border:0}header p,.eyebrow{color:#294a48}h1{font-size:28px}nav,details{display:none}main,header>div,footer{max-width:none;padding-inline:0}section{margin-top:8px;break-inside:avoid}section+section{break-before:page}h2{font-size:24px}.pan svg{min-width:0;width:auto;max-width:100%;max-height:128mm;margin:auto}.frame{margin-top:6px}.key{margin-top:6px}.level,.meta{font-size:10px}footer{padding-block:12px}}
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Office Resume · Product architecture</title><style>
+:root {
+  color-scheme: light;
+  --ink: #282328; --muted: #5f5961; --paper: #f8f7f4; --rule: #d9d5d3;
+  --accent: #9c2d44; --owned: #f7e9e8; --external: #edf0f2;
+}
+* { box-sizing: border-box }
+html { scroll-padding-top: 74px }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif }
+a { color: var(--accent); text-underline-offset: 3px }
+a:focus-visible, summary:focus-visible, .pan:focus-visible { outline: 3px solid #275da2; outline-offset: 2px }
+.wrap { width: min(100% - 48px, 1240px); margin-inline: auto }
+header { padding: 42px 0 34px; background: #30262c; color: white; border-top: 5px solid #cf566d }
+header p { color: #eddfe2; max-width: 760px }
+.kicker, .level, .type, .boundary { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 12px; font-weight: 650; letter-spacing: .065em }
+.kicker { color: #edb5c1 }
+h1, h2, h3, p { margin: 0 }
+h1 { font-size: clamp(36px, 5.5vw, 65px); line-height: 1.08; letter-spacing: -.055em; margin: 7px 0 13px }
+h2 { font-size: clamp(27px, 3.5vw, 39px); line-height: 1.14; letter-spacing: -.04em; margin: 4px 0 8px }
+h3 { font-size: 19px; line-height: 1.35 }
+nav { position: sticky; top: 0; z-index: 2; background: #fff; border-bottom: 1px solid var(--rule) }
+nav .wrap { display: flex; gap: 26px; overflow-x: auto }
+nav a { padding: 12px 0; white-space: nowrap; font-size: 14px; font-weight: 650; text-decoration: none; color: var(--ink) }
+nav a:hover, nav a:focus-visible { color: var(--accent); text-decoration: underline }
+section { margin: 39px 0 48px }
+.level { color: var(--accent); text-transform: uppercase }
+.intro { color: var(--muted); max-width: 880px }
+.key { display: flex; flex-wrap: wrap; gap: 8px 24px; margin-top: 22px; color: var(--muted); font-size: 13px }
+.key span { display: inline-flex; gap: 6px; align-items: center }
+.key i { width: 15px; height: 11px; border-radius: 2px; display: inline-block; background: var(--owned); border: 1px solid #bd848b }
+.key .focus { background: #803346 } .key .external { background: var(--external); border-color: #8a959d }
+figure { margin: 18px 0 0; background: white; border: 1px solid var(--rule); border-radius: 13px; overflow: hidden }
+.pan { overflow-x: auto; padding: 4px }
+.pan svg { width: 100%; height: auto; min-width: 980px; display: block }
+.scope { fill: #faf9f6; stroke: #8a8184; stroke-dasharray: 6 4 }
+.boundary { fill: #62595f; font-size: 11px }
+.node rect { stroke-width: 1.2; fill: var(--owned); stroke: #ba898f }
+.node .type { fill: #74404c; font-size: 10px }
+.node .name { fill: #2c272b; font-size: 17px; font-weight: 680; letter-spacing: -.35px }
+.node .sub { fill: #463e41; font-size: 13px }
+.node.external rect { fill: var(--external); stroke: #9aa6af }
+.node.external .type { fill: #40535e }
+.node.focus rect { fill: #803346; stroke: #6c2437 }
+.node.focus .name, .node.focus .sub, .node.focus .type { fill: white }
+.wire { fill: none; stroke: #5c646c; stroke-width: 1.6; stroke-linejoin: round }
+.label { font-size: 12px; font-weight: 600; fill: #424951; paint-order: stroke; stroke: white; stroke-width: 4px; stroke-linejoin: round }
+figcaption { padding: 13px 19px; border-top: 1px solid var(--rule); font-size: 14px; color: var(--muted) }
+details { margin-top: 10px; font-size: 14px; color: var(--muted) }
+summary { cursor: pointer; font-weight: 620; color: var(--accent) }
+details p { max-width: 920px; margin: 6px 0 }
+.refs { font-size: 13px; margin-top: 9px }
+.refs a { display: inline-block; margin-right: 16px }
+.tablewrap { overflow-x: auto; margin: 16px 0 }
+table { width: 100%; border-collapse: collapse; background: white; text-align: left; font-size: 15px }
+td, th { padding: 12px 15px; border-bottom: 1px solid var(--rule); vertical-align: top }
+thead { background: #ece9e5 } tbody th { min-width: 136px }
+footer { padding: 22px 0 34px; border-top: 1px solid var(--rule); color: var(--muted); font-size: 13px }
+@media(max-width: 640px) { .wrap { width: calc(100% - 28px) } header { padding: 24px 0 } .key { gap: 6px 15px } nav .wrap { gap: 18px } section { margin: 26px 0 34px } td, th { padding: 10px } }
+@media print {
+  @page { size: A4 landscape; margin: 10mm }
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact }
+  .wrap { width: 100% } header { padding: 8px 0; color: var(--ink); background: white; border: 0 }
+  header p, .kicker { color: var(--muted) } h1 { font-size: 26px } h2 { font-size: 23px }
+  nav, .refs, footer { display: none } section { margin: 9px 0; break-before: page } #context { break-before: auto }
+  .key { margin-top: 6px } figure { margin-top: 6px; break-inside: avoid }
+  .pan svg { min-width: 0; max-height: 133mm } figcaption, .intro { font-size: 12px }
+}
 </style></head><body>
-<header><div><div class="eyebrow">Office Resume for Mac · Technical design</div><h1>Office Resume architecture</h1><p>Planned Office restarts from one native menu bar app. Quit saves the session. Resume reopens the captured work.</p></div></header>
-
-<nav aria-label="Architecture views"><div><a href="#context">C1 · Context</a><a href="#containers">C2 · Containers</a><a href="#components">C3 · Components</a><a href="#evidence">Native evidence</a></div></nav><main>
-<div class="key" aria-label="Diagram key"><span><b class="f"></b>In focus</span><span><b></b>Inside scope</span><span><b class="x"></b>Outside this view’s scope</span><span><b class="d"></b>System or container boundary</span><span>→ Direction of interaction</span></div>
-<section id="context" aria-labelledby="h1"><div class="level">C1 <span> / System context</span></div>
-<h2 id="h1">One user, four Office apps</h2><p>The target covers saved, edited and untitled documents, Office windows and unfinished Outlook drafts in the current macOS login.</p>
-<figure class="frame"><div class="pan" tabindex="0" aria-label="Scrollable diagram">
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 381" role="img" aria-labelledby="title1 desc1">
-<title id="title1">System context</title><desc id="desc1">The Mac user asks Office Resume to quit or resume. Office Resume captures and restores work through Word, Excel, PowerPoint and Outlook. macOS supplies login and app lifecycle events.</desc>
-
-<defs><marker id="arrow1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#506568"/></marker></defs>
-
-<path class="wire" d="M 241 129 H 365" marker-end="url(#arrow1)"/>
-<text x="303" y="116" text-anchor="middle" class="edge">Runs actions</text>
-<path class="wire" d="M 609 129 H 733" marker-end="url(#arrow1)"/>
-<text x="671" y="116" text-anchor="middle" class="edge">Restores work</text>
-<path class="wire" d="M 487 253 V 183" marker-end="url(#arrow1)"/>
-<text x="499" y="223" text-anchor="start" class="edge">Delivers login and app events</text>
-<g class="node ext"><rect x="17" y="77" width="224" height="86" rx="8"/>
-<text x="33" y="100" text-anchor="start" class="type">PERSON</text>
-<text x="33" y="127" text-anchor="start" class="name">Mac user</text>
-<text x="33" y="150" text-anchor="start" class="body">Works in one login.</text></g>
-<g class="node focus"><rect x="365" y="77" width="244" height="105" rx="8"/>
-<text x="381" y="100" text-anchor="start" class="type">SOFTWARE SYSTEM</text>
-<text x="381" y="127" text-anchor="start" class="name">Office Resume</text>
-<text x="381" y="150" text-anchor="start" class="body">Captures and restores the</text>
-<text x="381" y="169" text-anchor="start" class="body">user’s Office session.</text></g>
-<g class="node ext"><rect x="733" y="77" width="228" height="105" rx="8"/>
-<text x="749" y="100" text-anchor="start" class="type">EXTERNAL SYSTEMS</text>
-<text x="749" y="127" text-anchor="start" class="name">Office for Mac</text>
-<text x="749" y="150" text-anchor="start" class="body">Word, Excel, PowerPoint</text>
-<text x="749" y="169" text-anchor="start" class="body">and Outlook.</text></g>
-<g class="node ext"><rect x="365" y="253" width="244" height="86" rx="8"/>
-<text x="381" y="276" text-anchor="start" class="type">EXTERNAL SYSTEM</text>
-<text x="381" y="303" text-anchor="start" class="name">macOS</text>
-<text x="381" y="326" text-anchor="start" class="body">Runs the user session.</text></g></svg></div>
-<figcaption>After an intentional quit, the session stays closed across login until the user chooses <strong>Resume Office</strong>. Crash recovery uses the last usable checkpoint on a best-effort basis.</figcaption></figure>
-<details>
-<summary>Text description</summary><p>The user chooses Quit Office or Resume Office. Office Resume asks the Office apps to capture or reopen work. macOS supplies login and application events. Office updates run independently.</p></details></section>
-<section id="containers" aria-labelledby="h2"><div class="level">C2 <span> / Office Resume</span></div>
-<h2 id="h2">What runs on the Mac</h2><p>The proposed runtime runs entirely in the user’s macOS login, outside the Office processes. It keeps the live inventory small and requests content when a checkpoint is needed.</p>
-<figure class="frame"><div class="pan" tabindex="0" aria-label="Scrollable diagram">
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 519" role="img" aria-labelledby="title2 desc2">
-<title id="title2">Containers</title><desc id="desc2">The Mac user and macOS enter the Swift runtime. It stores private checkpoints and uses cross-process APIs to interact with all four Office apps.</desc>
-<defs><marker id="arrow2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#506568"/></marker></defs>
-<rect class="scope" x="25" y="168" width="930" height="166" rx="12"/><text x="551" y="190" class="boundary" text-anchor="start">OFFICE RESUME  /  TARGET SYSTEM</text>
-<path class="wire" d="M 214 121 V 203" marker-end="url(#arrow2)"/><text x="201" y="155" class="edge" text-anchor="end">Runs Quit / Resume</text>
-<path class="wire" d="M 750 121 V 148 H 320 V 203" marker-end="url(#arrow2)"/><text x="531" y="140" class="edge" text-anchor="middle">Delivers app and window signals</text>
-<path class="wire" d="M 362 262 H 610" marker-end="url(#arrow2)"/><text x="486" y="250" class="edge" text-anchor="middle">Reads / writes checkpoints</text>
-<path class="wire" d="M 213 303 V 389" marker-end="url(#arrow2)"/><text x="229" y="366" class="edge" text-anchor="start">Inventories, captures and restores via host APIs</text>
-<g class="node ext"><rect x="60" y="21" width="300" height="100" rx="8"/>
-<text x="75" y="42" class="type" text-anchor="start">PERSON</text>
-<text x="75" y="69" class="name" text-anchor="start">Mac user</text>
-<text x="75" y="91" class="body" text-anchor="start">Works in the current login.</text>
-</g>
-<g class="node ext"><rect x="610" y="21" width="300" height="100" rx="8"/>
-<text x="625" y="42" class="type" text-anchor="start">EXTERNAL SYSTEM</text>
-<text x="625" y="69" class="name" text-anchor="start">macOS</text>
-<text x="625" y="91" class="body" text-anchor="start">NSWorkspace events and</text>
-<text x="625" y="108" class="body" text-anchor="start">Accessibility notifications.</text>
-</g>
-<g class="node focus"><rect x="60" y="203" width="302" height="100" rx="8"/>
-<text x="75" y="224" class="type" text-anchor="start">APPLICATION · SWIFT</text>
-<text x="75" y="251" class="name" text-anchor="start">Session runtime</text>
-<text x="75" y="273" class="body" text-anchor="start">Resident observers and on-demand</text>
-<text x="75" y="290" class="body" text-anchor="start">Quit Office / Resume Office actions.</text>
-</g>
-<g class="node owned"><rect x="610" y="203" width="300" height="100" rx="8"/>
-<text x="625" y="224" class="type" text-anchor="start">DATA STORE · LOCAL FILES</text>
-<text x="625" y="251" class="name" text-anchor="start">Private session store</text>
-<text x="625" y="273" class="body" text-anchor="start">~/.OfficeResume/</text>
-<text x="625" y="290" class="body" text-anchor="start">Word/, Monitor/ and Temp/.</text>
-</g>
-<g class="node ext"><rect x="60" y="389" width="302" height="100" rx="8"/>
-<text x="75" y="410" class="type" text-anchor="start">EXTERNAL SYSTEMS</text>
-<text x="75" y="437" class="name" text-anchor="start">Office for Mac</text>
-<text x="75" y="459" class="body" text-anchor="start">Word, Excel, PowerPoint and Outlook</text>
-<text x="75" y="476" class="body" text-anchor="start">own the live content.</text>
-</g>
-</svg></div>
-<figcaption>Resume uses external AppleScript for both supported named and untitled Word documents. The profile-only runtime has retired the VBA capture bridge. Optional Open at Login registers the same Swift app with macOS.</figcaption></figure>
-<details>
-<summary>Text description</summary><p>macOS delivers app lifecycle and supported Accessibility notifications. The Swift runtime queries each Office host, stages recovery data on disk and uses the local store to coordinate explicit Quit and Resume.</p></details></section>
-<section id="components" aria-labelledby="h3"><div class="level">C3 <span> / Session runtime</span></div>
-<h2 id="h3">How the runtime observes and reacts</h2><p>Swift observes all four Office apps through Workspace and Accessibility. Relevant callbacks refresh the affected host's checkpoint. An explicit Quit rechecks each host before closing it.</p>
-<figure class="frame"><div class="pan" tabindex="0" aria-label="Scrollable diagram">
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 672" role="img" aria-labelledby="title3 desc3">
-<title id="title3">Components of the Swift runtime</title><desc id="desc3">Workspace and Accessibility observers feed an inventory reconciler. The reconciler detects item and view changes and informs the coordinator. The coordinator handles commands, asks host clients to prepare and close, publishes a generation, and uses a restore reconciler to reopen work.</desc>
-<defs><marker id="arrow3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#506568"/></marker></defs>
-<rect class="scope" x="10" y="10" width="960" height="643" rx="12"/><text x="30" y="32" class="boundary" text-anchor="start">SWIFT SESSION RUNTIME  /  TARGET COMPONENTS</text>
-<path class="wire" d="M 271 126 H 359" marker-end="url(#arrow3)"/><text x="315" y="116" class="edge" text-anchor="middle">App signals</text>
-<path class="wire" d="M 707 126 H 622" marker-end="url(#arrow3)"/><text x="665" y="116" class="edge" text-anchor="middle">UI signals</text>
-<path class="wire" d="M 490 171 V 283" marker-end="url(#arrow3)"/><text x="503" y="230" class="edge" text-anchor="start">Opened / closed items, view changes or gaps</text>
-<path class="wire" d="M 271 337 H 359" marker-end="url(#arrow3)"/><text x="315" y="326" class="edge" text-anchor="middle">Requests</text>
-<path class="wire" d="M 622 337 H 707" marker-end="url(#arrow3)"/><text x="664" y="326" class="edge" text-anchor="middle">Prepares</text>
-<path class="wire" d="M 434 383 V 442 H 147 V 515" marker-end="url(#arrow3)"/><text x="290" y="433" class="edge" text-anchor="middle">Stages and commits</text>
-<path class="wire" d="M 544 383 V 442 H 550 V 515" marker-end="url(#arrow3)"/><text x="538" y="486" class="edge" text-anchor="end">Resumes</text>
-<path class="wire" d="M 663 571 H 827 V 383" marker-end="url(#arrow3)"/><text x="813" y="468" class="edge" text-anchor="end">Reopens / verifies</text>
-<g class="node owned"><rect x="28" y="71" width="243" height="100" rx="8"/>
-<text x="43" y="92" class="type" text-anchor="start">OBSERVER · NSWORKSPACE</text>
-<text x="43" y="119" class="name" text-anchor="start">Workspace observer</text>
-<text x="43" y="141" class="body" text-anchor="start">Attaches on launch and wake.</text>
-<text x="43" y="158" class="body" text-anchor="start">Detaches on process exit.</text>
-</g>
-<g class="node owned"><rect x="359" y="71" width="263" height="100" rx="8"/>
-<text x="374" y="92" class="type" text-anchor="start">COMPONENT</text>
-<text x="374" y="119" class="name" text-anchor="start">Inventory reconciler</text>
-<text x="374" y="141" class="body" text-anchor="start">Diffs host items and their views.</text>
-<text x="374" y="158" class="body" text-anchor="start">Repairs gaps with a rescan.</text>
-</g>
-<g class="node owned"><rect x="707" y="71" width="244" height="100" rx="8"/>
-<text x="722" y="92" class="type" text-anchor="start">OBSERVER · ACCESSIBILITY</text>
-<text x="722" y="119" class="name" text-anchor="start">Per-host AX observer</text>
-<text x="722" y="141" class="body" text-anchor="start">Watches window creation,</text>
-<text x="722" y="158" class="body" text-anchor="start">destruction, focus and bounds.</text>
-</g>
-<g class="node owned"><rect x="28" y="283" width="243" height="100" rx="8"/>
-<text x="43" y="304" class="type" text-anchor="start">COMPONENT</text>
-<text x="43" y="331" class="name" text-anchor="start">Command handler</text>
-<text x="43" y="353" class="body" text-anchor="start">Receives Quit Office</text>
-<text x="43" y="370" class="body" text-anchor="start">and Resume Office.</text>
-</g>
-<g class="node focus"><rect x="359" y="283" width="263" height="100" rx="8"/>
-<text x="374" y="304" class="type" text-anchor="start">COMPONENT</text>
-<text x="374" y="331" class="name" text-anchor="start">Session coordinator</text>
-<text x="374" y="353" class="body" text-anchor="start">Checks intent and readiness.</text>
-<text x="374" y="370" class="body" text-anchor="start">Authorizes publication and close.</text>
-</g>
-<g class="node owned"><rect x="707" y="283" width="244" height="100" rx="8"/>
-<text x="722" y="304" class="type" text-anchor="start">COMPONENT</text>
-<text x="722" y="331" class="name" text-anchor="start">Office adapter clients</text>
-<text x="722" y="353" class="body" text-anchor="start">Read host items and content.</text>
-<text x="722" y="370" class="body" text-anchor="start">Execute authorized actions.</text>
-</g>
-<g class="node owned"><rect x="28" y="515" width="243" height="100" rx="8"/>
-<text x="43" y="536" class="type" text-anchor="start">COMPONENT</text>
-<text x="43" y="563" class="name" text-anchor="start">Generation repository</text>
-<text x="43" y="585" class="body" text-anchor="start">Publishes checkpoints under</text>
-<text x="43" y="602" class="body" text-anchor="start">~/.OfficeResume/</text>
-</g>
-<g class="node owned"><rect x="418" y="515" width="245" height="100" rx="8"/>
-<text x="433" y="536" class="type" text-anchor="start">COMPONENT</text>
-<text x="433" y="563" class="name" text-anchor="start">Restore reconciler</text>
-<text x="433" y="585" class="body" text-anchor="start">Matches items and views.</text>
-<text x="433" y="602" class="body" text-anchor="start">Preserves later edits on retry.</text>
-</g>
-</svg></div>
-<figcaption>A window notification can represent a dialog, another view of the same file, or a document window. The inventory reconciler derives logical document events by comparing host identities. An inline Outlook reply may change inside an existing window.</figcaption></figure>
-<details>
-<summary>Text description</summary><p>The workspace observer attaches to running Office processes and observes launch, exit and wake. Per-process Accessibility observers submit supported UI signals. On a signal or the one-minute fallback, the inventory reconciler queries the host through its adapter. A change during preparation invalidates readiness. Closing a window can occur before the observer runs, so final content must be captured while the document is still open.</p></details></section>
-<section id="evidence"><div class="level">Implementation evidence</div><h2>What runs today</h2><p>The diagrams describe the four-app target. Native tests establish different levels of support for each host.</p>
-<div class="tablewrap"><table><thead>
-<tr><th scope="col">Host</th><th scope="col">Observed in the prototype</th><th scope="col">Still to establish</th></tr></thead><tbody>
-
-<tr><th scope="row">Word</th><td>Resume reads compatible checkpoints. An external AppleScript fixture restored a pathless document with bold text and a primary header. Its first ⌘S opened Save.</td><td>External capture of final edits, prompt-free quit and coordination with another host.</td></tr>
-
-<tr><th scope="row">Excel</th><td>Inventory distinguished clean, edited and untitled workbooks. Formulas recalculated in native Excel.</td><td>On-demand capture and editable restore of an entire workbook session.</td></tr>
-
-<tr><th scope="row">PowerPoint</th><td>Saved-file windows reopened.</td><td>Dirty and untitled decks restored with editable slide objects.</td></tr>
-
-<tr><th scope="row">Outlook</th><td>A disposable compose window yielded its subject and plain-text body.</td><td>Verify each saved draft in its account before quitting Outlook. Retry any compose window that could not reopen. Check reply identity, formatting and attachments.</td></tr></tbody></table></div>
-<h3>What reopened after a normal quit</h3><p>Word, Excel and PowerPoint each reopened a local file and two OneDrive files, with AutoSave on for one and off for the other. Outlook reopened Mail, Calendar and an editable saved draft. Background restore requires a usable document or mailbox identity. <a href="../../../Sources/OfficeResume/Monitor.swift">Monitor implementation</a></p>
-<h3>Runtime lifetime</h3><p>Only the Swift monitor needs to stay resident. The Swift observers receive workspace and Accessibility callbacks. On-demand AppleScript runs in a separate osascript process that exits after the operation. The runtime uses no VBA or Word Startup template.</p>
-<h3>Memory and capture fidelity</h3><p>The retired Word macro retained up to 128 MiB of document XML during capture and serialized again for verification. Peak memory across Word and the runtime is unmeasured. The external design keeps metadata resident, processes one content artifact at a time where supported, and must re-prove rich and untitled Word recovery and original-path save. <a href="../../../AddIn/Reference/OfficeResumeCapture.bas">Word capture implementation</a></p>
-<h3 id="guard-result">What the earlier cross-app protection experiment found</h3><p class="finding">With Word and Excel 16.119 on macOS 27.2.1, Word rejected a scripted edit to a read-only document. Excel accepted an edit to an unlocked cell under sheet protection. Its value changed from 10 to 90 and a formula recalculated from 17 to 97. Both apps opened another file while the initial items were protected.</p>
-<p>The protections survived termination of the test coordinator. In a separate run, a live coordinator explicitly removed them when its deadline expired and both fixtures accepted edits again. The test used disposable files and native automation. It exercised neither physical keystrokes nor app shutdown. <a href="../../../scripts/verify-word-excel-guards.py">Native test script</a></p></section>
-</main>
-<footer><strong>Project references</strong><br><a href="architecture-office-resume.md">Architecture decisions</a><a href="../technical-design.md">Implementation record</a><a href="../prd-office-resume/prd-office-resume.md">Product requirements</a><a href="../../../README.md#native-verification">Native acceptance record</a><br>C4 notation · <a href="https://c4model.com/diagrams/system-context">System context</a><a href="https://c4model.com/diagrams/container">Container</a><a href="https://c4model.com/diagrams/component">Component</a></footer>
-</body></html>
+<header><div class="wrap"><div class="kicker">OFFICE RESUME FOR MAC · 0.5.0 (49)</div>
+<h1>Product architecture</h1><p>Office sessions are captured and restored on the Mac. Cloudflare delivers the app and runs customer accounts, billing, support and the private Notion dashboard sync.</p></div></header>
+<nav aria-label="Architecture views"><div class="wrap">
+<a href="#context">C1 · Context</a><a href="#containers">C2 · Containers</a><a href="#components">C3 · Mac app</a><a href="#backend">C3 · Worker</a><a href="#flows">Product flows</a></div></nav>
+<main class="wrap"><div class="key" aria-label="Diagram legend"><span><i class="focus"></i>In focus</span><span><i></i>Product component or store</span><span><i class="external"></i>Person or external system</span><span>→ Interaction</span><span>⇄ Exchange in both directions</span></div>
+<section id="context" aria-labelledby="h-context">
+<div class="level">C1 / System context</div><h2 id="h-context">Who interacts with Office Resume?</h2><p class="intro">Follow the customer from download to recovery, or the operator from a private Notion row to a change in access.</p>
+<figure><div class="pan" tabindex="0" aria-label="Scrollable diagram: Office Resume in context">
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title-ctx desc-ctx" viewBox="0 0 1160 560"><title id="title-ctx">Office Resume in context</title><desc id="desc-ctx">Customers and operators use Office Resume. The product observes macOS and Office, uses Stripe for billing, Resend for customer links and Google for administrator authentication, and exchanges data with the private Notion workspace.</desc>
+<defs><marker id="arrow-ctx" viewBox="0 0 9 9" refX="8" refY="4.5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 9 4.5 0 9z" fill="#5c646c"/></marker></defs><path class="wire" d="M245 180 H286 V244 H355" marker-end="url(#arrow-ctx)"/>
+<path class="wire" d="M245 348 H286 V279 H355" marker-end="url(#arrow-ctx)"/>
+<text x="301" y="165" class="label" text-anchor="middle">Uses</text>
+<text x="299" y="370" class="label" text-anchor="middle">Operates</text>
+<path class="wire" d="M635 261 H684 M684 65 V497"/>
+<path class="wire" d="M684 65 H869" marker-end="url(#arrow-ctx)"/>
+<text x="778" y="56" class="label" text-anchor="middle">Observes / restores</text>
+<g class="node external"><rect x="869" y="22" width="270" height="86" rx="9"/>
+<text x="882" y="44" class="type">EXTERNAL SYSTEM</text><text x="882" y="70" class="name">macOS &amp; Office for Mac</text>
+<text x="882" y="91" class="sub">Window events and Office automation.</text></g>
+<path class="wire" d="M684 173 H869" marker-start="url(#arrow-ctx)" marker-end="url(#arrow-ctx)"/>
+<text x="778" y="164" class="label" text-anchor="middle">Checkout / webhooks</text>
+<g class="node external"><rect x="869" y="130" width="270" height="86" rx="9"/>
+<text x="882" y="152" class="type">EXTERNAL SYSTEM</text><text x="882" y="178" class="name">Stripe</text>
+<text x="882" y="199" class="sub">Checkout, subscriptions and payments.</text></g>
+<path class="wire" d="M684 281 H869" marker-end="url(#arrow-ctx)"/>
+<text x="778" y="272" class="label" text-anchor="middle">Sends sign-in links</text>
+<g class="node external"><rect x="869" y="238" width="270" height="86" rx="9"/>
+<text x="882" y="260" class="type">EXTERNAL SYSTEM</text><text x="882" y="286" class="name">Resend</text>
+<text x="882" y="307" class="sub">Delivers customer sign-in email.</text></g>
+<path class="wire" d="M684 389 H869" marker-start="url(#arrow-ctx)" marker-end="url(#arrow-ctx)"/>
+<text x="778" y="380" class="label" text-anchor="middle">Syncs rows / reads grants</text>
+<g class="node external"><rect x="869" y="346" width="270" height="86" rx="9"/>
+<text x="882" y="368" class="type">EXTERNAL SYSTEM</text><text x="882" y="394" class="name">Notion</text>
+<text x="882" y="415" class="sub">Private reporting and Free Users edits.</text></g>
+<path class="wire" d="M684 497 H869" marker-end="url(#arrow-ctx)"/>
+<text x="778" y="488" class="label" text-anchor="middle">Verifies admin identity</text>
+<g class="node external"><rect x="869" y="454" width="270" height="86" rx="9"/>
+<text x="882" y="476" class="type">EXTERNAL SYSTEM</text><text x="882" y="502" class="name">Google Identity</text>
+<text x="882" y="523" class="sub">Authenticates the web administrator.</text></g>
+<g class="node external"><rect x="25" y="137" width="220" height="104" rx="9"/>
+<text x="38" y="159" class="type">PERSON</text><text x="38" y="185" class="name">Mac customer</text>
+<text x="38" y="206" class="sub">Downloads, signs in,</text>
+<text x="38" y="224" class="sub">and reopens Office.</text></g>
+<g class="node external"><rect x="25" y="305" width="220" height="104" rx="9"/>
+<text x="38" y="327" class="type">PERSON</text><text x="38" y="353" class="name">Product operator</text>
+<text x="38" y="374" class="sub">Manages access and</text>
+<text x="38" y="392" class="sub">investigates incidents.</text></g>
+<g class="node focus"><rect x="355" y="205" width="280" height="104" rx="9"/>
+<text x="368" y="227" class="type">SOFTWARE SYSTEM</text><text x="368" y="253" class="name">Office Resume</text>
+<text x="368" y="274" class="sub">Restores the Office workspace.</text>
+<text x="368" y="292" class="sub">Runs licensing and support.</text></g></svg></div>
+<figcaption>The Mac customer can download before signing in. The operator works from private Notion views and the authenticated web admin. Apple notarization and GitHub Releases enter the picture at publication.</figcaption></figure>
+<details><summary>Read the relationships as text</summary><p>The customer uses the site, the Mac app and Stripe Checkout. The operator uses the private Notion workspace and the Google-authenticated web admin. Office Resume uses macOS to observe Office, Resend to deliver sign-in email, and Stripe to process payments. The Worker publishes records to Notion and reads grant changes back.</p></details>
+<div class="refs"><a href="../../../README.md">Mac product overview</a><a href="../../../Website/README.md">Website and billing</a></div></section>
+<section id="containers" aria-labelledby="h-containers">
+<div class="level">C2 / Containers and deployment</div><h2 id="h-containers">What runs where?</h2><p class="intro">One Swift process owns the menu and the Office observers. On officeresume.com, one Worker serves the API and uses Cloudflare-hosted assets and storage.</p>
+<figure><div class="pan" tabindex="0" aria-label="Scrollable diagram: Mac and Cloudflare deployment">
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title-co desc-co" viewBox="0 0 1160 578"><title id="title-co">Mac and Cloudflare deployment</title><desc id="desc-co">Setup installs the menu bar app. The app talks to Office, persists recovery material locally, and calls the Worker. Browsers load the public site and call the Worker for billing and admin pages. The Worker serves release assets, uses D1 as its business database and supports legacy KV records.</desc>
+<defs><marker id="arrow-co" viewBox="0 0 9 9" refX="8" refY="4.5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 9 4.5 0 9z" fill="#5c646c"/></marker></defs><rect class="scope" x="15" y="152" width="446" height="406" rx="13"/><text x="30" y="175" class="boundary">CUSTOMER’S MAC  /  CURRENT LOGIN</text>
+<rect class="scope" x="646" y="152" width="499" height="406" rx="13"/><text x="661" y="175" class="boundary">CLOUDFLARE  /  OFFICERESUME.COM</text>
+<text x="226" y="264" class="label" text-anchor="middle">Installs</text><path class="wire" d="M200 275 H252" marker-end="url(#arrow-co)"/>
+<path class="wire" d="M438 275 H667" marker-end="url(#arrow-co)"/>
+<text x="550" y="258" class="label" text-anchor="middle">HTTPS · access, updates,</text>
+<text x="550" y="293" class="label" text-anchor="middle">installs and opt-in reports</text>
+<path class="wire" d="M278 322 V386 H106 V432" marker-end="url(#arrow-co)"/>
+<text x="186" y="378" class="label" text-anchor="middle">Observes / reopens</text>
+<path class="wire" d="M372 322 V432" marker-end="url(#arrow-co)"/>
+<text x="371" y="376" class="label" text-anchor="middle">Saves / reads</text>
+<text x="888" y="264" class="label" text-anchor="middle">Reads</text><path class="wire" d="M868 275 H908" marker-end="url(#arrow-co)"/>
+<path class="wire" d="M762 322 V432" marker-end="url(#arrow-co)"/>
+<text x="764" y="380" class="label" text-anchor="middle">Reads / writes</text>
+<path class="wire" d="M835 322 V369 H1009 V432" marker-end="url(#arrow-co)"/>
+<text x="935" y="360" class="label" text-anchor="middle">Legacy records</text>
+<path class="wire" d="M941 109 V131 H766 V222" marker-end="url(#arrow-co)"/>
+<text x="820" y="124" class="label" text-anchor="middle">Offers, billing, /admin</text>
+<path class="wire" d="M1032 109 V222" marker-end="url(#arrow-co)"/>
+<text x="1040" y="196" class="label" text-anchor="middle">Loads site</text>
+<g class="node external"><rect x="900" y="22" width="220" height="86" rx="9"/>
+<text x="913" y="44" class="type">CLIENT</text><text x="913" y="70" class="name">Web browser</text>
+<text x="913" y="91" class="sub">Customer or administrator.</text></g>
+<g class="node owned"><rect x="36" y="222" width="164" height="104" rx="9"/>
+<text x="49" y="244" class="type">INSTALLER · APPKIT</text><text x="49" y="270" class="name">Setup</text>
+<text x="49" y="291" class="sub">Installs, updates,</text>
+<text x="49" y="309" class="sub">or removes the app.</text></g>
+<g class="node focus"><rect x="252" y="222" width="186" height="104" rx="9"/>
+<text x="265" y="244" class="type">APPLICATION · SWIFT</text><text x="265" y="270" class="name">Menu bar app</text>
+<text x="265" y="291" class="sub">Recovery, account,</text>
+<text x="265" y="309" class="sub">support and Sparkle.</text></g>
+<g class="node external"><rect x="36" y="432" width="145" height="86" rx="9"/>
+<text x="49" y="454" class="type">EXTERNAL APPS</text><text x="49" y="480" class="name">Office for Mac</text>
+<text x="49" y="501" class="sub">Four Office hosts.</text></g>
+<g class="node owned"><rect x="212" y="432" width="226" height="104" rx="9"/>
+<text x="225" y="454" class="type">LOCAL FILES</text><text x="225" y="480" class="name">~/.OfficeResume</text>
+<text x="225" y="501" class="sub">Checkpoints, recovery copies,</text>
+<text x="225" y="519" class="sub">and rolling diagnostics.</text></g>
+<g class="node focus"><rect x="667" y="222" width="201" height="104" rx="9"/>
+<text x="680" y="244" class="type">APPLICATION · JS</text><text x="680" y="270" class="name">Cloudflare Worker</text>
+<text x="680" y="291" class="sub">API, admin pages, downloads</text>
+<text x="680" y="309" class="sub">and scheduled jobs.</text></g>
+<g class="node owned"><rect x="908" y="222" width="217" height="104" rx="9"/>
+<text x="921" y="244" class="type">WORKERS STATIC ASSETS</text><text x="921" y="270" class="name">Website &amp; releases</text>
+<text x="921" y="291" class="sub">HTML, CSS, JS, DMG,</text>
+<text x="921" y="309" class="sub">signed feed and ZIPs.</text></g>
+<g class="node owned"><rect x="667" y="432" width="202" height="104" rx="9"/>
+<text x="680" y="454" class="type">DATABASE · SQLITE</text><text x="680" y="480" class="name">Cloudflare D1</text>
+<text x="680" y="501" class="sub">Accounts, access, attribution</text>
+<text x="680" y="519" class="sub">and incidents.</text></g>
+<g class="node owned"><rect x="908" y="432" width="217" height="104" rx="9"/>
+<text x="921" y="454" class="type">KEY–VALUE STORE</text><text x="921" y="480" class="name">Workers KV</text>
+<text x="921" y="501" class="sub">Compatibility with earlier</text>
+<text x="921" y="519" class="sub">account and billing records.</text></g></svg></div>
+<figcaption>Boundaries show where code and data live. The website, billing routes, admin pages and scheduled jobs share one Worker deployment. Setup and on-demand automation helpers exit after their work.</figcaption></figure>
+<details><summary>Read the relationships as text</summary><p>Setup installs the app in ~/Applications. The app reads and writes private recovery files under ~/.OfficeResume and talks directly to the Office hosts. The public site runs in the browser from static assets. API and admin requests reach the Worker. Download requests use the Worker for attribution and the asset store for the bytes. D1 holds authoritative business state; KV supports older records.</p></details>
+<div class="refs"><a href="../../../Setup/main.swift">Installer</a><a href="../../../Website/wrangler.jsonc">Cloudflare bindings</a><a href="../../../Website/D1-schema.md">D1 entities and relationships</a></div></section>
+<section id="components" aria-labelledby="h-components">
+<div class="level">C3 / Mac menu bar application</div><h2 id="h-components">How does an Office window come back?</h2><p class="intro">An ordinary relaunch and a planned restart start in different places. Both need a usable document or mailbox identity and a checkpoint from the same Mac.</p>
+<figure><div class="pan" tabindex="0" aria-label="Scrollable diagram: Recovery components inside the menu bar app">
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title-mac desc-mac" viewBox="0 0 1160 475"><title id="title-mac">Recovery components inside the menu bar app</title><desc id="desc-mac">Workspace and Accessibility notifications drive automatic recovery. Menu actions drive planned recovery. Both paths call Office adapters and use local checkpoints. Editors share capture and restoration logic, while Outlook works with mailbox identities and draft windows.</desc>
+<defs><marker id="arrow-mac" viewBox="0 0 9 9" refX="8" refY="4.5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 9 4.5 0 9z" fill="#5c646c"/></marker></defs><rect class="scope" x="14" y="22" width="1132" height="436" rx="13"/><text x="29" y="45" class="boundary">MENU BAR APPLICATION  /  ONE RESIDENT SWIFT PROCESS</text>
+<path class="wire" d="M272 130 H412" marker-end="url(#arrow-mac)"/>
+<text x="342" y="118" class="label" text-anchor="middle">Signals host</text>
+<path class="wire" d="M272 314 H412" marker-end="url(#arrow-mac)"/>
+<text x="342" y="302" class="label" text-anchor="middle">Quit / Resume</text>
+<path class="wire" d="M664 130 H855" marker-end="url(#arrow-mac)"/>
+<text x="760" y="118" class="label" text-anchor="middle">Capture / replay</text>
+<path class="wire" d="M664 314 H784 V183 H855" marker-end="url(#arrow-mac)"/>
+<text x="755" y="304" class="label" text-anchor="middle">Save / close</text>
+<path class="wire" d="M981 201 V288" marker-end="url(#arrow-mac)"/>
+<text x="986" y="246" class="label" text-anchor="middle">Reads / commits</text>
+<g class="node owned"><rect x="36" y="84" width="236" height="104" rx="9"/>
+<text x="49" y="106" class="type">INPUT</text><text x="49" y="132" class="name">Workspace &amp; AX observers</text>
+<text x="49" y="153" class="sub">Lifecycle and window events.</text>
+<text x="49" y="171" class="sub">60-second fallback scan.</text></g>
+<g class="node owned"><rect x="36" y="266" width="236" height="104" rx="9"/>
+<text x="49" y="288" class="type">INPUT</text><text x="49" y="314" class="name">Menu commands</text>
+<text x="49" y="335" class="sub">User requests a planned</text>
+<text x="49" y="353" class="sub">quit or resume.</text></g>
+<g class="node focus"><rect x="412" y="84" width="252" height="104" rx="9"/>
+<text x="425" y="106" class="type">COMPONENT</text><text x="425" y="132" class="name">Automatic recovery</text>
+<text x="425" y="153" class="sub">Refreshes host snapshots.</text>
+<text x="425" y="171" class="sub">Replays on ordinary relaunch.</text></g>
+<g class="node focus"><rect x="412" y="266" width="252" height="104" rx="9"/>
+<text x="425" y="288" class="type">COMPONENT</text><text x="425" y="314" class="name">Planned session</text>
+<text x="425" y="335" class="sub">Coordinates eligible hosts</text>
+<text x="425" y="353" class="sub">and records progress.</text></g>
+<g class="node owned"><rect x="855" y="80" width="266" height="122" rx="9"/>
+<text x="868" y="102" class="type">COMPONENTS</text><text x="868" y="128" class="name">Office adapters</text>
+<text x="868" y="149" class="sub">Word, Excel, PowerPoint share</text>
+<text x="868" y="167" class="sub">editor logic. Outlook verifies</text>
+<text x="868" y="185" class="sub">mailbox and window identities.</text></g>
+<g class="node owned"><rect x="855" y="288" width="266" height="104" rx="9"/>
+<text x="868" y="310" class="type">LOCAL PERSISTENCE</text><text x="868" y="336" class="name">Session checkpoints</text>
+<text x="868" y="357" class="sub">File identities, window layout,</text>
+<text x="868" y="375" class="sub">recovery artifacts and receipts.</text></g></svg></div>
+<figcaption>Closing and reopening one Office app triggers automatic recovery. An explicit <strong>Quit Office</strong> also saves named edits and attempts untitled recovery. A planned session waits for <strong>Resume Office</strong>. The Mac contacts the Worker separately for access, updates and support.</figcaption></figure>
+<details><summary>Read the relationships as text</summary><p>macOS delivers application and window events; a one-minute scan catches missed events. Automatic monitoring refreshes the affected host and attempts to reopen its windows on relaunch. Planned Quit and Resume coordinate the hosts explicitly. The adapters use Accessibility and short-lived automation; an Outlook draft must be identifiable in the correct mailbox to reopen as an editable draft. The account client refreshes access, Sparkle handles updates, and Report a Problem previews locally recorded diagnostics before submission.</p></details>
+<div class="refs"><a href="../../../Sources/OfficeResume/MonitorEvents.swift">Observers</a><a href="../../../Sources/OfficeResume/PlannedOfficeSession.swift">Planned sessions</a><a href="../../../Sources/OfficeResume/EditorSession.swift">Editor adapter</a><a href="../../../Sources/OfficeResume/OutlookSession.swift">Outlook adapter</a><a href="../../../Sources/OfficeResume/OfficeMenuController.swift">Menu, account and updates</a></div></section>
+<section id="backend" aria-labelledby="h-backend">
+<div class="level">C3 / Cloudflare Worker</div><h2 id="h-backend">How does the online service fit together?</h2><p class="intro">Customer requests, Stripe notifications, administrator actions and a scheduled job enter the same JavaScript Worker.</p>
+<figure><div class="pan" tabindex="0" aria-label="Scrollable diagram: Request and scheduled components inside the Cloudflare Worker">
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title-worker desc-worker" viewBox="0 0 1160 736"><title id="title-worker">Request and scheduled components inside the Cloudflare Worker</title><desc id="desc-worker">Request handlers and scheduled work connect downloads, customer sign-in, purchases, support, administrator authentication and Notion synchronization to their callers and collaborators. D1 persists the business state shared by these components. Stripe sends verified webhooks. The scheduled synchronization reads free access changes back from Notion.</desc>
+<defs><marker id="arrow-worker" viewBox="0 0 9 9" refX="8" refY="4.5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 9 4.5 0 9z" fill="#5c646c"/></marker></defs><rect class="scope" x="347" y="10" width="411" height="708" rx="13"/><text x="362" y="33" class="boundary">CLOUDFLARE WORKER  /  ROUTE HANDLERS AND JOBS</text>
+<path class="wire" d="M258 97 H364" marker-end="url(#arrow-worker)"/>
+<text x="311" y="88" class="label" text-anchor="middle">GET</text>
+<path class="wire" d="M741 97 H873" marker-end="url(#arrow-worker)"/>
+<text x="805" y="88" class="label" text-anchor="middle">Fetches</text>
+<g class="node external"><rect x="20" y="54" width="238" height="86" rx="9"/>
+<text x="33" y="76" class="type">CALLER</text><text x="33" y="102" class="name">Browser or Sparkle</text>
+<text x="33" y="123" class="sub">Requests the DMG or an update.</text></g>
+<g class="node owned"><rect x="364" y="54" width="377" height="86" rx="9"/>
+<text x="377" y="76" class="type">COMPONENT</text><text x="377" y="102" class="name">Download attribution</text>
+<text x="377" y="123" class="sub">Serves the archive and records a download ID.</text></g>
+<g class="node owned"><rect x="873" y="54" width="270" height="86" rx="9"/>
+<text x="886" y="76" class="type">PRODUCT DATA STORE</text><text x="886" y="102" class="name">Static assets</text>
+<text x="886" y="123" class="sub">Signed DMG, appcast and update ZIPs.</text></g>
+<path class="wire" d="M258 207 H364" marker-end="url(#arrow-worker)"/>
+<text x="311" y="198" class="label" text-anchor="middle">Verify</text>
+<path class="wire" d="M741 207 H873" marker-end="url(#arrow-worker)"/>
+<text x="805" y="198" class="label" text-anchor="middle">Sends via</text>
+<g class="node external"><rect x="20" y="164" width="238" height="86" rx="9"/>
+<text x="33" y="186" class="type">CALLER</text><text x="33" y="212" class="name">Mac app &amp; email link</text>
+<text x="33" y="233" class="sub">Requests and redeems sign-in.</text></g>
+<g class="node owned"><rect x="364" y="164" width="377" height="86" rx="9"/>
+<text x="377" y="186" class="type">COMPONENT</text><text x="377" y="212" class="name">Device sign-in &amp; access</text>
+<text x="377" y="233" class="sub">Binds verified email to a Mac session and trial.</text></g>
+<g class="node external"><rect x="873" y="164" width="270" height="86" rx="9"/>
+<text x="886" y="186" class="type">EXTERNAL SYSTEM</text><text x="886" y="212" class="name">Resend</text>
+<text x="886" y="233" class="sub">Delivers the verification email.</text></g>
+<path class="wire" d="M258 317 H364" marker-end="url(#arrow-worker)"/>
+<text x="311" y="308" class="label" text-anchor="middle">Checkout</text>
+<path class="wire" d="M741 317 H873" marker-end="url(#arrow-worker)" marker-start="url(#arrow-worker)"/>
+<text x="805" y="308" class="label" text-anchor="middle">API / events</text>
+<g class="node external"><rect x="20" y="274" width="238" height="86" rx="9"/>
+<text x="33" y="296" class="type">CALLER</text><text x="33" y="322" class="name">Customer browser</text>
+<text x="33" y="343" class="sub">Opens billing from a signed-in app.</text></g>
+<g class="node owned"><rect x="364" y="274" width="377" height="86" rx="9"/>
+<text x="377" y="296" class="type">COMPONENT</text><text x="377" y="322" class="name">Checkout &amp; entitlements</text>
+<text x="377" y="343" class="sub">Reserves offers and reconciles verified payments.</text></g>
+<g class="node external"><rect x="873" y="274" width="270" height="86" rx="9"/>
+<text x="886" y="296" class="type">EXTERNAL SYSTEM</text><text x="886" y="322" class="name">Stripe</text>
+<text x="886" y="343" class="sub">Checkout, portal, signed webhook events.</text></g>
+<path class="wire" d="M258 427 H364" marker-end="url(#arrow-worker)"/>
+<text x="311" y="418" class="label" text-anchor="middle">Report / read</text>
+<path class="wire" d="M741 427 H873" marker-end="url(#arrow-worker)"/>
+<text x="805" y="418" class="label" text-anchor="middle">Stores</text>
+<g class="node external"><rect x="20" y="384" width="238" height="86" rx="9"/>
+<text x="33" y="406" class="type">CALLER</text><text x="33" y="432" class="name">Mac app / web admin</text>
+<text x="33" y="453" class="sub">Submits or investigates a report.</text></g>
+<g class="node owned"><rect x="364" y="384" width="377" height="86" rx="9"/>
+<text x="377" y="406" class="type">COMPONENT</text><text x="377" y="432" class="name">Support incidents</text>
+<text x="377" y="453" class="sub">Issues IDs, exports logs and records resolution.</text></g>
+<g class="node owned"><rect x="873" y="384" width="270" height="86" rx="9"/>
+<text x="886" y="406" class="type">PRODUCT DATA STORE</text><text x="886" y="432" class="name">D1 incident row</text>
+<text x="886" y="453" class="sub">Stores the previewed log and its status.</text></g>
+<path class="wire" d="M258 537 H364" marker-end="url(#arrow-worker)"/>
+<text x="311" y="528" class="label" text-anchor="middle">Admin request</text>
+<path class="wire" d="M741 537 H873" marker-end="url(#arrow-worker)"/>
+<text x="805" y="528" class="label" text-anchor="middle">Verifies</text>
+<g class="node external"><rect x="20" y="494" width="238" height="86" rx="9"/>
+<text x="33" y="516" class="type">CALLER</text><text x="33" y="542" class="name">Operator browser</text>
+<text x="33" y="563" class="sub">Uses protected /admin routes.</text></g>
+<g class="node owned"><rect x="364" y="494" width="377" height="86" rx="9"/>
+<text x="377" y="516" class="type">COMPONENT</text><text x="377" y="542" class="name">Web administration</text>
+<text x="377" y="563" class="sub">Checks the admin session before serving records.</text></g>
+<g class="node external"><rect x="873" y="494" width="270" height="86" rx="9"/>
+<text x="886" y="516" class="type">EXTERNAL SYSTEM</text><text x="886" y="542" class="name">Google Identity</text>
+<text x="886" y="563" class="sub">Authenticates the administrator.</text></g>
+<path class="wire" d="M258 647 H364" marker-end="url(#arrow-worker)"/>
+<text x="311" y="638" class="label" text-anchor="middle">Invokes</text>
+<path class="wire" d="M741 647 H873" marker-end="url(#arrow-worker)" marker-start="url(#arrow-worker)"/>
+<text x="805" y="638" class="label" text-anchor="middle">Sync / edits</text>
+<g class="node external"><rect x="20" y="604" width="238" height="86" rx="9"/>
+<text x="33" y="626" class="type">CALLER</text><text x="33" y="652" class="name">Scheduled trigger</text>
+<text x="33" y="673" class="sub">Runs every two minutes.</text></g>
+<g class="node owned"><rect x="364" y="604" width="377" height="86" rx="9"/>
+<text x="377" y="626" class="type">COMPONENT</text><text x="377" y="652" class="name">Notion synchronization</text>
+<text x="377" y="673" class="sub">Mirrors D1 and applies Free Users changes.</text></g>
+<g class="node external"><rect x="873" y="604" width="270" height="86" rx="9"/>
+<text x="886" y="626" class="type">EXTERNAL SYSTEM</text><text x="886" y="652" class="name">Private Notion page</text>
+<text x="886" y="673" class="sub">Metrics, reporting views and Free Users.</text></g></svg></div>
+<figcaption>Each row shows a caller, the responsible Worker component, and its principal collaborator. D1 is shared across the rows. The scheduled handler also reconciles expired checkouts and removes incident log contents seven days after resolution.</figcaption></figure>
+<details><summary>Read the relationships as text</summary><p>The download handler records the source and serves identical binary bytes for each download ID. Device sign-in uses Resend and the original Mac’s verifier. Billing opens Stripe Checkout and applies verified payment events to D1. Support stores a submitted diagnostic log in its incident row. Google authenticates the web administrator. Scheduled Notion sync publishes Downloads, Installs, Users, Incidents and counters. Adding or trashing a Free Users row grants or revokes complimentary access in D1.</p></details>
+<div class="refs"><a href="../../../Website/worker.js">Worker entry points</a><a href="../../../Website/src/device-login.js">Device sign-in</a><a href="../../../Website/src/launch-checkouts.js">Checkout</a><a href="../../../Website/src/incidents.js">Support incidents</a><a href="../../../Website/src/notion.js">Notion sync</a></div></section>
+<section id="flows" aria-labelledby="h-flows"><div class="level">Across the system</div><h2 id="h-flows">From one part of the product to another</h2>
+<figure><div class="pan" tabindex="0" aria-label="Scrollable diagram: Notion data flow">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 198" role="img" aria-labelledby="sync-title sync-desc"><title id="sync-title">How Notion reflects and changes access</title><desc id="sync-desc">Reporting flows from D1 through the Worker into Notion. Adding or trashing a Free Users row flows in the other direction. The next app access refresh uses the decision stored in D1.</desc>
+<defs><marker id="arrow-sync" viewBox="0 0 9 9" refX="8" refY="4.5" markerWidth="6" markerHeight="6" orient="auto"><path fill="#5c646c" d="M0 0 9 4.5 0 9z"/></marker></defs>
+<path class="wire" d="M255 84 H426" marker-end="url(#arrow-sync)"/><path class="wire" d="M720 84 H886" marker-end="url(#arrow-sync)"/>
+<path class="wire" d="M426 127 H255" marker-end="url(#arrow-sync)"/><path class="wire" d="M886 127 H720" marker-end="url(#arrow-sync)"/>
+<text class="label" text-anchor="middle" x="340" y="73">Business records</text><text class="label" text-anchor="middle" x="803" y="73">Metrics and views</text>
+<text class="label" text-anchor="middle" x="340" y="148">Grant or revoke</text><text class="label" text-anchor="middle" x="803" y="148">Row added or trashed</text>
+<g class="node owned"><rect x="20" y="55" width="235" height="98" rx="9"/><text class="type" x="33" y="80">DATABASE · SOURCE OF TRUTH</text><text class="name" x="33" y="108">Cloudflare D1</text><text class="sub" x="33" y="135">Accounts, grants and activity.</text></g>
+<g class="node focus"><rect x="426" y="55" width="294" height="98" rx="9"/><text class="type" x="439" y="80">COMPONENT · SCHEDULED</text><text class="name" x="439" y="108">Worker sync</text><text class="sub" x="439" y="135">Reads D1, mirrors rows, applies grants.</text></g>
+<g class="node external"><rect x="886" y="55" width="254" height="98" rx="9"/><text class="type" x="899" y="80">EXTERNAL SYSTEM</text><text class="name" x="899" y="108">Private Notion workspace</text><text class="sub" x="899" y="135">Dashboard, Free Users and reports.</text></g></svg></div><figcaption>Downloads, Installs, Users and Incidents are reporting views. Free Users is the editing surface for complimentary access. The Mac reads the resulting entitlement through the Worker API.</figcaption></figure>
+<div class="tablewrap"><table><thead><tr><th scope="col">Action</th><th scope="col">Path and result</th></tr></thead><tbody>
+<tr><th scope="row">Publish a release</th><td>The release build signs the universal app and DMG with Developer ID, submits them to Apple for notarization, and signs the Sparkle feed and archive. GitHub Releases carries the DMG. Cloudflare serves the public DMG, feed and versioned ZIPs.</td></tr>
+<tr><th scope="row">Download and activate</th><td>The site serves an anonymous download. Setup can recover the download ID from macOS download metadata. The Mac reports the install, then verified email links available attribution to the account in D1. First verified sign-in starts the no-card trial. An install without that metadata can remain unattributed.</td></tr>
+<tr><th scope="row">Install an update</th><td>Sparkle checks the public feed against the customer’s update coverage. On <strong>Download Update</strong> it verifies the archive, replaces the app and relaunches it. The Mac reports the new build under the existing installation and account.</td></tr>
+<tr><th scope="row">Buy access</th><td>The app opens web billing for its verified account. The Worker checks offer availability and opens Stripe Checkout. Verified payment updates D1; the app refreshes its access. Monthly and annual subscriptions renew. A lifetime purchase covers releases published within its first year.</td></tr>
+<tr><th scope="row">Grant free access</th><td>The operator adds a Notion <strong>Free Users</strong> row for one year or until revoked. The next sync records the grant in D1. Trashing the row revokes that grant. The app applies the decision on its next access refresh; paid access and remaining trial time are evaluated separately.</td></tr>
+<tr><th scope="row">Investigate a problem</th><td><strong>Report a Problem</strong> previews up to 24 hours of local diagnostics. Sending the report returns an incident ID. Notion mirrors its metadata and links to the protected detail page and text export. Seven days after resolution the Worker expires the log contents.</td></tr>
+</tbody></table></div>
+<p class="intro"><strong>Data boundary.</strong> Office Resume keeps document recovery copies, draft recovery content and window history on the Mac. Cloudflare receives account, billing, download and install records, plus diagnostics the customer chooses to submit. Office and OneDrive perform their own synchronization with Microsoft.</p>
+<div class="refs"><a href="../../../scripts/build-package.sh">Release packaging</a><a href="../../../Sources/OfficeResume/OfficeUpdates.swift">Sparkle updater</a><a href="../../../Website/src/downloads.js">Download attribution</a><a href="../../../Website/README.md">Operations and retention</a></div>
+</section>
+<section id="evidence"><div class="level">Mac recovery</div><h2>Native verification</h2>
+<p class="intro">Ordinary quit and relaunch restored local and OneDrive documents in Word, Excel and PowerPoint. Outlook reopened an editable draft verified in its account’s Drafts folder. Recovery of an untitled editor document or an unidentified Outlook window remains best effort.</p>
+<details id="guard-result"><summary>Earlier Word and Excel protection experiment</summary><p>Word rejected a scripted edit to a read-only document. Excel accepted an edit to an unlocked cell on a protected sheet and recalculated a formula. The experiment used disposable files and scripted input. <a href="../../../scripts/verify-word-excel-guards.py">Native test script</a></p></details>
+<div class="refs"><a href="architecture-office-resume.md">Mac architecture decisions</a><a href="../technical-design.md">Implementation and test evidence</a></div></section>
+</main><footer><div class="wrap">Office Resume · Product architecture · Build 49</div></footer></body></html>

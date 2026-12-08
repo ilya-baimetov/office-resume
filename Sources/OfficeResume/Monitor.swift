@@ -38,13 +38,20 @@ async rethrows -> (data: Data?, cache: OutlookAutomaticCache?) {
     return try await capture()
 }
 
-private func bootID() throws -> String {
+func bootID() throws -> String {
     var bytes = [CChar](repeating: 0, count: 128)
     var size = bytes.count
     guard sysctlbyname("kern.bootsessionuuid", &bytes, &size, nil, 0) == 0 else {
         throw Failure("Cannot identify this macOS boot session")
     }
     return String(cString: bytes)
+}
+
+func currentMonitoredHistory(for app: Office, launch: Date, in directory: URL) -> History? {
+    let file = directory.appendingPathComponent(app.rawValue + ".json")
+    guard let data = try? Data(contentsOf: file), let history = try? JSONDecoder().decode(History.self, from: data),
+          history.running, history.setupOnly != true, history.launch == launch, history.boot == (try? bootID()) else { return nil }
+    return history
 }
 
 private func isPrivateRecoveryFile(_ url: URL?) -> Bool {
@@ -54,7 +61,7 @@ private func isPrivateRecoveryFile(_ url: URL?) -> Bool {
 
 func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Office: Date] = [:],
            supportLog: SupportLog? = nil,
-           replayOutlook: (URL) async throws -> Void = { try await restoreOutlookSession(from: $0, automatic: true) },
+           replayOutlook: (URL) async throws -> Void = { try await restoreOutlookSession(from: $0, authorizeOnLaunch: true) },
            restoreCheckpoint: (Snapshot) async throws -> Void = restore) async throws {
     guard AXIsProcessTrusted() else { throw Failure("Accessibility access is required for monitoring") }
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
@@ -67,6 +74,7 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
     let boot = try bootID()
     var emptySince: [Office: Date] = [:]
     var outlookCache: OutlookAutomaticCache?
+    var preparedAttempts: [Office: Date] = [:]
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     let events = await MainActor.run { MonitorEvents() }
@@ -93,7 +101,6 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                 if let staged, !staged.canMonitorOpenHost(process) { continue }
                 let session = try PlannedSession.read(sessionsRoot)
                 let host = session?.hosts[app.rawValue]
-                if let host, host.resumedLaunch == nil, !host.canMonitorOpenHost(process) { continue }
                 let planned = app == .word ? try wordMonitorState(wordRoot) : nil
                 if planned?.pending == true { continue }
                 let oldData = FileManager.default.fileExists(atPath: file.path) ? try Data(contentsOf: file) : nil
@@ -112,6 +119,27 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                 let openedForSetup = launch.map { date in
                     old?.openedForSetup(launch: date, observedSetupLaunch: setupLaunches[app]) ?? false
                 } ?? false
+                if let session, let host, let process, let launch, staged == nil,
+                   shouldRecoverPreparedHost(host, launch: launch, openedForSetup: openedForSetup),
+                   app != .outlook || session.outstandingOutlook?.isEmpty != false {
+                    guard preparedAttempts[app] != launch else { continue }
+                    preparedAttempts[app] = launch
+                    // Stamp the recipient before the shared replay so a partially
+                    // opened host cannot also run the older monitor checkpoint.
+                    let recipient = History(boot: boot, launch: launch, windows: host.windows,
+                                            running: true, outlook: old?.outlook)
+                    try encoder.encode(recipient).write(to: file, options: .atomic)
+                    let skipped = try await recoverPreparedHost(app, entry: host, process: process,
+                                                                 root: sessionsRoot, session: session)
+                    if skipped > 0 {
+                        await supportLog?.record(.monitoring, .restore, .failed, app: app,
+                                                 error: RecoveryItemsSkipped(count: skipped))
+                    }
+                    emptySince[app] = nil
+                    if app == .outlook { outlookCache = nil }
+                    continue
+                }
+                if let host, host.resumedLaunch == nil, !host.canMonitorOpenHost(process) { continue }
                 if let prior = old, prior.hasRecovery, !explicitResume, !holdReplay, !openedForSetup,
                    (newBoot && prior.running || process != nil && relaunched) {
                     let recoveryFile = directory.appendingPathComponent(app.rawValue + "-before-restore.json")

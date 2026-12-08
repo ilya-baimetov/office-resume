@@ -9,12 +9,6 @@
       "database_id": "3526511a-8503-4e98-ab68-313c40db0c22"
     }
   ],
-  "kv_namespaces": [
-    {
-      "binding": "ENTITLEMENTS_KV",
-      "id": "ad365ae1d40441d597526a3d94747372"
-    }
-  ],
   "assets": {
     "directory": "./site",
     "binding": "ASSETS",
@@ -41,7 +35,6 @@
     "NOTION_USERS": "42fb73b9-298a-815e-a2fd-000b78af0876",
     "NOTION_INCIDENTS": "42fb73b9-298a-81f9-8961-000b389ac343",
     "RESEND_FROM_EMAIL": "Office Resume <no-reply@notify.officeresume.com>",
-    "STRIPE_ANNUAL_INTRO_COUPON": "office-resume-launch-2026",
     "STRIPE_BILLING_RETURN_URL": "https://officeresume.com/",
     "STRIPE_LAUNCH_PRICE_MONTHLY": "price_1UkDljJJ8IKXbjFWk1S1GZrt",
     "STRIPE_LAUNCH_COUPON_MONTHLY": "or-launch-v2-monthly",

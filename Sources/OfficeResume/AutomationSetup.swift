@@ -55,6 +55,28 @@ struct AutomationSetup {
         guard let process = app.running, process.processIdentifier == pid else { return false }
         return process.isFinishedLaunching && process.launchDate != nil
     }
+    var awaitLaunch: (pid_t) async throws -> Void = { pid in
+        let (events, signal) = AsyncStream<Void>.makeStream()
+        let running = NSRunningApplication(processIdentifier: pid)
+        let finished = running?.observe(\.isFinishedLaunching, options: [.initial, .new]) { app, _ in
+            if app.isFinishedLaunching, app.launchDate != nil { signal.finish() }
+        }
+        let center = NSWorkspace.shared.notificationCenter
+        let listener = center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: nil) { note in
+            if (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier == pid {
+                signal.finish()
+            }
+        }
+        let deadline = DispatchWorkItem { signal.finish() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(10), execute: deadline)
+        defer {
+            finished?.invalidate()
+            center.removeObserver(listener)
+            deadline.cancel()
+        }
+        for await _ in events {}
+        try Task.checkCancellation()
+    }
     var open: (URL) async throws -> pid_t = { url in
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
@@ -87,17 +109,13 @@ struct AutomationSetup {
             guard let url = installed(app) else { throw Failure("\(app.displayName) is not installed.") }
             process = try await open(url)
         }
-        for attempt in 0..<100 {
-            if let current = pid(app), current != process { break }
-            if ready(app, process) {
-                let access = await probe(process, false)
-                if access != .closed, let current = pid(app) {
-                    guard current == process else { break }
-                    guard access != .allowed else { return }
-                    throw Failure("\(app.displayName) Automation: \(access.label). Open Office Resume Setup, select “Review permissions after installation”, choose Update Office Resume, and review \(app.displayName).")
-                }
+        if !ready(app, process) { try await awaitLaunch(process) }
+        if ready(app, process) {
+            let access = await probe(process, false)
+            if access != .closed, pid(app) == process {
+                guard access != .allowed else { return }
+                throw Failure("\(app.displayName) Automation: \(access.label). Open Office Resume Setup, select “Review permissions after installation”, choose Update Office Resume, and review \(app.displayName).")
             }
-            if attempt < 99 { try await Task.sleep(nanoseconds: 100_000_000) }
         }
         throw Failure("Could not confirm the running \(app.displayName) instance for Automation. Retry when it has finished launching.")
     }
@@ -111,9 +129,7 @@ struct AutomationSetup {
                 guard allowLaunch else { return .closed }
                 let launched = try await open(url)
                 guard pid(app) == launched else { return .closed }
-                for _ in 0..<20 where !ready(app, launched) {
-                    try? await Task.sleep(nanoseconds: 50_000_000)
-                }
+                if !ready(app, launched) { try await awaitLaunch(launched) }
                 guard pid(app) == launched else { return .closed }
                 didLaunch(app, launched)
                 process = launched

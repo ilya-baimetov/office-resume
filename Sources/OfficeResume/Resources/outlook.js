@@ -93,8 +93,10 @@ function resumeView(app, state, entry, mode, attempt) {
                 attempt.requested = true;
                 app.mainWindows.push(app.MainWindow({view: entry.view}));
             }
-            for (let i = 0; i < 20 && !matches.length; i++) {
-                delay(0.2); matches = matching();
+            matches = matching();
+            if (!matches.length) {
+                delay(4);
+                matches = matching();
             }
         }
     } else {
@@ -115,8 +117,10 @@ function resumeView(app, state, entry, mode, attempt) {
                 attempt.requested = true;
                 app.open(item);
             }
-            for (let i = 0; i < 20 && !matches.length; i++) {
-                delay(0.2); matches = matching();
+            matches = matching();
+            if (!matches.length) {
+                delay(4);
+                matches = matching();
             }
         }
         if (matches.length === 1 && entry.kind === "draft" && matches[0].class() !== "draftWindow") return false;
@@ -129,15 +133,15 @@ function resumeView(app, state, entry, mode, attempt) {
 // Query the typed main-window collection. A missing view invalidates the whole
 // result: it could be a second mail window. Compose and message bodies are never read.
 function mailFolderWindows(app) {
-    let mail;
-    for (const window of app.mainWindows()) {
-        const view = window.view();
-        if (typeof view !== "string" || !view) throw new Error("Unreadable Outlook main window");
-        if (view !== "mail view") continue;
-        if (mail) return [];
-        mail = window;
-    }
-    return mail ? [{kind: "mainWindow", view: "mail view", title: mail.name(), bounds: mail.bounds()}] : [];
+    const windows = app.mainWindows().map(window => ({window, view: window.view()}));
+    if (windows.some(({view}) => typeof view !== "string" || !view))
+        throw new Error("Unreadable Outlook main window");
+    if (windows.filter(({view}) => view === "mail view").length !== 1) return [];
+    return windows.map(({window, view}) => {
+        const describe = () => ({kind: "mainWindow", view, title: window.name(), bounds: window.bounds()});
+        // The non-mail keys are only used to reuse a complete snapshot.
+        return view === "mail view" ? describe() : (readProperty(describe) || {kind: "mainWindow", view});
+    });
 }
 
 function resume(app, state, mode) {

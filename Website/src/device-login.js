@@ -1,9 +1,10 @@
 import { isDownloadID, markDownloadActivated } from "./downloads.js";
+import { APP_SESSION_MILLIS, SIGN_IN_MILLIS, TRIAL_MILLIS, accountConfirmation } from "./accounts.js";
 import { escapeHTML, renderBrandPage, siteURL } from "./brand-page.js";
 
 const tokenPattern = /^[a-f0-9]{64}$/;
 const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const capacityWindow = 15 * 60_000;
+const capacityWindow = SIGN_IN_MILLIS;
 
 export async function digest(value) {
     const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
@@ -21,12 +22,16 @@ export class DeviceLoginStore {
         const now = this.now();
         const bucket = Math.floor(now / capacityWindow);
         if (this.db) {
-            const row = await this.db.prepare(
-                "INSERT INTO login_limits (key, bucket, requests) VALUES (?, ?, 1) " +
-                "ON CONFLICT(key) DO UPDATE SET bucket = excluded.bucket, requests = CASE " +
-                "WHEN excluded.bucket = login_limits.bucket THEN requests + 1 ELSE 1 END RETURNING requests"
-            ).bind(key, bucket).first();
-            return row.requests <= limit;
+            const start = bucket * capacityWindow;
+            const row = await this.db.prepare(`
+                INSERT INTO limits (key, window_started_at, request_count, expires_at) VALUES (?, ?, 1, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    request_count = CASE WHEN limits.window_started_at = excluded.window_started_at
+                        THEN limits.request_count + 1 ELSE 1 END,
+                    window_started_at = excluded.window_started_at, expires_at = excluded.expires_at
+                WHERE excluded.window_started_at >= limits.window_started_at RETURNING request_count`)
+                .bind(key, start, start + capacityWindow).first();
+            return Boolean(row && row.request_count <= limit);
         }
         const previous = this.memory.limits.get(key);
         const requests = previous?.bucket === bucket ? previous.requests + 1 : 1;
@@ -39,12 +44,9 @@ export class DeviceLoginStore {
         const now = this.now();
         const expiry = now + capacityWindow;
         if (this.db) {
-            await this.db.batch([
-                this.db.prepare("DELETE FROM device_logins WHERE expires_at <= ?").bind(now),
-                this.db.prepare("DELETE FROM login_limits WHERE bucket < ?").bind(Math.floor(now / capacityWindow) - 1),
-                this.db.prepare("INSERT INTO device_logins (token_hash, email, challenge, expires_at) VALUES (?, ?, ?, ?)")
-                    .bind(key, email, challenge, expiry),
-            ]);
+            await this.db.prepare(`
+                INSERT INTO challenges (code_hash, email, verifier_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)`)
+                .bind(key, email, challenge, now, expiry).run();
         } else {
             this.memory.links.set(key, { email, challenge, expiry, approved: false });
         }
@@ -54,10 +56,17 @@ export class DeviceLoginStore {
         const key = await digest(token);
         const now = this.now();
         if (this.db) {
-            const approved = await this.db.prepare(
-                "UPDATE device_logins SET approved = 1 WHERE token_hash = ? AND expires_at > ? RETURNING email"
-            ).bind(key, now).first();
-            return approved?.email;
+            const [, approved] = await this.db.batch([
+                this.db.prepare(`INSERT INTO accounts (email, created_at, email_verified_at, trial_started_at, trial_ends_at)
+                    SELECT email, ?2, ?2, ?2, ?3 FROM challenges
+                    WHERE code_hash = ?1 AND verifier_hash IS NOT NULL AND expires_at > ?2 ${accountConfirmation}`)
+                    .bind(key, now, now + TRIAL_MILLIS),
+                this.db.prepare(`UPDATE challenges SET approved_at = COALESCE(approved_at, ?2),
+                    account_id = COALESCE(account_id, (SELECT id FROM accounts WHERE accounts.email = challenges.email))
+                    WHERE code_hash = ?1 AND verifier_hash IS NOT NULL AND expires_at > ?2 RETURNING email`)
+                    .bind(key, now),
+            ]);
+            return approved.results[0]?.email;
         }
         const row = this.memory.links.get(key);
         if (!row || row.expiry <= now) return undefined;
@@ -70,30 +79,35 @@ export class DeviceLoginStore {
         const now = this.now();
         if (this.db) {
             const row = await this.db.prepare(
-                "SELECT approved FROM device_logins WHERE token_hash = ? AND expires_at > ?"
+                "SELECT approved_at FROM challenges WHERE code_hash = ? AND verifier_hash IS NOT NULL AND expires_at > ?"
             ).bind(key, now).first();
             if (!row) return "unavailable";
-            return row.approved === 1 ? "approved" : "pending";
+            return row.approved_at !== null ? "approved" : "pending";
         }
         const row = this.memory.links.get(key);
         if (!row || row.expiry <= now) return "unavailable";
         return row.approved ? "approved" : "pending";
     }
 
-    async redeem(token, verifier) {
+    async exchange(token, verifier, sessionToken) {
         const key = await digest(token);
         const challenge = await digest(verifier);
         const now = this.now();
         if (this.db) {
-            const row = await this.db.prepare(
-                "DELETE FROM device_logins WHERE token_hash = ? AND challenge = ? AND approved = 1 AND expires_at > ? RETURNING email"
-            ).bind(key, challenge, now).first();
-            return row?.email;
+            const match = "code_hash = ?1 AND verifier_hash = ?2 AND account_id IS NOT NULL AND approved_at IS NOT NULL AND expires_at > ?3";
+            const [, redemption] = await this.db.batch([
+                this.db.prepare(`INSERT INTO sessions (token_hash, account_id, kind, created_at, expires_at)
+                    SELECT ?4, account_id, 'app', ?3, ?5 FROM challenges WHERE ${match}`)
+                    .bind(key, challenge, now, await digest(sessionToken), now + APP_SESSION_MILLIS),
+                this.db.prepare(`DELETE FROM challenges WHERE ${match} RETURNING account_id AS id, email`)
+                    .bind(key, challenge, now),
+            ]);
+            return redemption.results[0];
         }
         const row = this.memory.links.get(key);
         if (!row?.approved || row.expiry <= now || row.challenge !== challenge) return undefined;
         this.memory.links.delete(key);
-        return row.email;
+        return { email: row.email };
     }
 }
 
@@ -170,7 +184,7 @@ export function createDeviceRoutes({ store, options, devices, helpers }) {
                     eyebrow: "Verify email",
                     heading: "Confirm your sign-in",
                     siteOrigin,
-                    bodyHTML: `<p>Confirm sign-in for the Mac where you requested this link. Your 30-day free trial starts on your first verified sign-in—no card required.</p>
+                    bodyHTML: `<p>Confirm sign-in for the Mac where you requested this link. Your 15-day free trial starts on your first verified sign-in—no card required.</p>
 <form class="actions" method="post" action="${action}"><input type="hidden" name="code" value="${code}">
 <button type="submit" class="btn btn-primary btn-block">Confirm email</button></form>`,
                     footerHTML: `<span>Links expire after 15 minutes</span><a href="${privacyHref}">Privacy notice</a>`,
@@ -178,7 +192,7 @@ export function createDeviceRoutes({ store, options, devices, helpers }) {
             }
             const email = await devices.approve(code);
             if (!email) return html(unavailablePage(siteOrigin, homeHref), 401);
-            await store().ensureTrialStart(email);
+            if (!devices.db) await store().ensureTrialStart(email);
             return html(renderConfirmedPage(code, siteOrigin));
         }
         if (request.method === "POST" && path === "/auth/device/exchange") {
@@ -186,12 +200,12 @@ export function createDeviceRoutes({ store, options, devices, helpers }) {
             if (!tokenPattern.test(code ?? "") || !tokenPattern.test(verifier ?? "")) {
                 return json({ error: "Start sign-in again from Office Resume." }, 400);
             }
-            const email = await devices.redeem(code, verifier);
-            if (!email) return json({ error: "This link has expired or belongs to another sign-in." }, 401);
-            const sessionToken = await store().createSession(email);
-            await store().ensureTrialStart(email);
+            const candidate = random();
+            const account = await devices.exchange(code, verifier, candidate);
+            if (!account) return json({ error: "This link has expired or belongs to another sign-in." }, 401);
+            const sessionToken = devices.db ? candidate : await store().createSession(account.email);
             const downloadLinked = devices.db && isDownloadID(downloadID)
-                && await markDownloadActivated(devices.db, downloadID, email);
+                && await markDownloadActivated(devices.db, downloadID, account.id);
             return json(downloadLinked ? { sessionToken, downloadLinked: true } : { sessionToken });
         }
         return undefined;

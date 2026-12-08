@@ -70,7 +70,7 @@ async function readReportBody(request) {
   }
 }
 
-export async function receiveIncident(request, { db, email, now, json }) {
+export async function receiveIncident(request, { db, accountID, now, json }) {
   const payload = await readReportBody(request);
   if (!hasOnlyFields(payload, ["incidentID", "report"]) || !isDownloadID(payload.incidentID)) {
     return json({ error: "Invalid incident report." }, 400);
@@ -78,11 +78,11 @@ export async function receiveIncident(request, { db, email, now, json }) {
   const report = validateReport(payload.report);
   if (!report) return json({ error: "Invalid diagnostic log." }, 400);
   const build = report.appBuild === "unknown" ? null : Number(report.appBuild);
-  const row = await db.prepare(`INSERT INTO incidents (id, received_at, account_email, app_version, build, log_json)
+  const row = await db.prepare(`INSERT INTO incidents (id, received_at, account_id, app_version, build, log_json)
     VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET id = excluded.id
-    WHERE incidents.account_email IS excluded.account_email AND incidents.log_json = excluded.log_json
-    RETURNING id`).bind(payload.incidentID, now, email, report.appVersion, build, JSON.stringify(report)).first();
+    WHERE incidents.account_id IS excluded.account_id AND incidents.log_json = excluded.log_json
+    RETURNING id`).bind(payload.incidentID, now, accountID, report.appVersion, build, JSON.stringify(report)).first();
   return row ? json({ incidentID: row.id }, 201) : json({ error: "This incident ID already exists." }, 409);
 }
 

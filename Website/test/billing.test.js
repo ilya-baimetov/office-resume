@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { database } from "../test-support/d1.js";
 
-import { createApp, D1KVEntitlementStore, InMemoryEntitlementStore } from "../src/billing.js";
+import { createApp, D1EntitlementStore, InMemoryEntitlementStore } from "../src/billing.js";
 
 function hex(buffer) {
   const bytes = new Uint8Array(buffer);
@@ -67,7 +68,12 @@ async function signInWithMagicLink(app, sent, email, options = {}) {
   assert.ok(sent.length > 0);
 
   const verifyURL = sent[sent.length - 1].verifyURL;
-  const verifyResponse = await app(new Request(backendRequestURL(verifyURL, options)));
+  const verifyEndpoint = backendRequestURL(verifyURL, options);
+  const preview = await app(new Request(verifyEndpoint));
+  assert.equal(preview.status, 200);
+  const verifyResponse = await app(new Request(verifyEndpoint, {
+    method: "POST", body: new URLSearchParams({ token: new URL(verifyURL).searchParams.get("token") }),
+  }));
   assert.equal(verifyResponse.status, 302);
   const location = verifyResponse.headers.get("location");
   const callbackURL = new URL(location);
@@ -185,7 +191,7 @@ test("prefixed billing forms stay on the API host and public links use the confi
   assert.match(cancelResponse.headers.get("location"), /^https:\/\/example\.com\/api\/billing\/pricing\?entry=/);
 });
 
-test("auth flow returns a persistent 30-day trial window", async () => {
+test("auth flow returns a persistent 15-day trial window", async () => {
   let now = Date.UTC(2026, 0, 1);
   const store = new InMemoryEntitlementStore(() => now);
   const { app, sent } = createMagicLinkApp(store, { now: () => now });
@@ -209,7 +215,7 @@ test("auth flow returns a persistent 30-day trial window", async () => {
   entitlement = await entitlementResponse.json();
   assert.equal(entitlement.trialEndsAt, originalTrialEndsAt);
 
-  now += 25 * 24 * 60 * 60 * 1000;
+  now += 10 * 24 * 60 * 60 * 1000;
   entitlementResponse = await app(new Request("https://example.com/entitlements/current", {
     method: "GET",
     headers: { authorization: `Bearer ${verifyBody.sessionToken}` },
@@ -532,34 +538,15 @@ test("magic link verify endpoint redirects to app callback URL", async () => {
   assert.match(location, /email=callback%40example.com/);
 });
 
-test("d1 schema bootstrap executes individual create table statements", async () => {
-  const executed = [];
-  const d1 = {
-    async exec(statement) {
-      executed.push(String(statement).trim());
-    },
-    prepare() {
-      return {
-        bind() {
-          return {
-            async run() {
-              return { success: true };
-            },
-          };
-        },
-      };
-    },
-  };
-
-  const store = new D1KVEntitlementStore({ d1 });
-  await store.createMagicLink("d1@example.com");
-
-  assert.equal(executed.length, 7);
-  assert.match(executed[0], /^CREATE TABLE IF NOT EXISTS magic_links/);
-  assert.match(executed[4], /^CREATE TABLE IF NOT EXISTS billing_entries/);
+test("the D1 baseline contains exactly the nine app tables and no rows", t => {
+  const { sql } = database(t);
+  const tables = ["accounts", "challenges", "checkouts", "downloads", "incidents", "installations", "limits", "sessions", "subscriptions"];
+  assert.deepEqual(sql.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all().map(row => row.name), tables);
+  for (const table of tables) assert.equal(sql.prepare(`SELECT count(*) AS count FROM ${table}`).get().count, 0);
+  assert.deepEqual(sql.prepare("PRAGMA foreign_key_check").all(), []);
 });
 
-test("device sign-in requires both email approval and the original device verifier; trial lasts exactly 30 days", async () => {
+test("device sign-in requires both email approval and the original device verifier; trial lasts exactly 15 days", async () => {
   const { digest } = await import("../src/device-login.js");
   let now = Date.UTC(2026, 8, 1);
   const start = now;
@@ -593,7 +580,7 @@ test("device sign-in requires both email approval and the original device verifi
     return (await approved.json()).sessionToken;
   };
   const first = await signIn();
-  const expires = start + 30 * 24 * 60 * 60_000;
+  const expires = start + 15 * 24 * 60 * 60_000;
   assert.equal((await trial(first)).trialEndsAt, new Date(expires).toISOString());
   now = expires - 1;
   assert.equal((await trial(first)).isActive, true);
@@ -640,39 +627,46 @@ test("webhook fails closed when its Stripe signing secret has not been configure
   assert.equal(response.status, 401);
 });
 
-test("D1 SQL consumes approved sign-in codes once and preserves the original trial clock", async () => {
-  const { DatabaseSync } = await import("node:sqlite");
+test("D1 SQL atomically exchanges approved challenges and preserves the original trial across Macs", async t => {
   const { DeviceLoginStore, digest } = await import("../src/device-login.js");
-  const sql = new DatabaseSync(":memory:");
-  const db = {
-    exec: async statement => sql.exec(statement),
-    prepare: statement => ({
-      bind: (...args) => ({
-        first: async () => sql.prepare(statement).get(...args) ?? null,
-        run: async () => sql.prepare(statement).run(...args),
-      }),
-    }),
-    batch: async statements => Promise.all(statements.map(statement => statement.run())),
-  };
+  const { db, sql } = database(t);
   const start = Date.UTC(2026, 8, 1);
   let now = start;
-  const store = new D1KVEntitlementStore({ d1: db, now: () => now });
+  const store = new D1EntitlementStore({ d1: db, now: () => now });
   const login = new DeviceLoginStore(db, () => now);
-  await Promise.all([store.ensureSchema(), store.ensureSchema()]);
   assert.equal(await login.limit("test-key", 1), true);
   assert.equal(await login.limit("test-key", 1), false);
-  const token = "e".repeat(64);
+  const code = "e".repeat(64);
   const verifier = "f".repeat(64);
+  const firstSession = "a".repeat(64);
   const email = "trial@example.test";
-  await login.put(token, email, await digest(verifier));
-  assert.equal(await login.approve(token), email);
-  const results = await Promise.all([login.redeem(token, verifier), login.redeem(token, verifier)]);
-  assert.deepEqual(results.filter(Boolean), [email]);
-  assert.equal(await store.ensureTrialStart(email), start);
-  now += 31 * 86400_000;
-  assert.equal(await store.ensureTrialStart(email), start);
-  assert.equal(await login.redeem(token, verifier), undefined);
-  sql.close();
+  await login.put(code, email, await digest(verifier));
+  assert.equal(await login.approve(code), email);
+
+  // A failed session write rolls back the exchange and leaves the challenge redeemable.
+  sql.exec(`CREATE TRIGGER fail_session BEFORE INSERT ON sessions BEGIN SELECT RAISE(ABORT, 'fixture'); END`);
+  await assert.rejects(login.exchange(code, verifier, firstSession), /fixture/);
+  assert.equal(await login.status(code), "approved");
+  sql.exec("DROP TRIGGER fail_session");
+  const results = await Promise.all([login.exchange(code, verifier, firstSession), login.exchange(code, verifier, "b".repeat(64))]);
+  assert.deepEqual(results.filter(Boolean).map(result => result.email), [email]);
+  const winningToken = results[0] ? firstSession : "b".repeat(64);
+  assert.equal(await login.status(code), "unavailable");
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM sessions").get().count, 1);
+  assert.equal(sql.prepare("SELECT trial_started_at FROM accounts WHERE email = ?").get(email).trial_started_at, start);
+
+  now += 5 * 86_400_000;
+  const secondCode = "d".repeat(64);
+  const secondSession = "c".repeat(64);
+  await login.put(secondCode, email, await digest(verifier));
+  assert.equal(await login.approve(secondCode), email);
+  await login.exchange(secondCode, verifier, secondSession);
+  const [first, second] = await Promise.all([store.accessByToken(winningToken), store.accessByToken(secondSession)]);
+  assert.equal(first.trialEndsAt, start + 15 * 86_400_000);
+  assert.equal(first.trialEndsAt, second.trialEndsAt);
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM accounts").get().count, 1);
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM sessions").get().count, 2);
+  assert.notEqual(sql.prepare("SELECT token_hash FROM sessions LIMIT 1").get().token_hash, winningToken);
 });
 
 test("device verification and billing pages render branded CSP-safe HTML documents", async () => {

@@ -70,6 +70,25 @@ final class EditorReconciliationTests: XCTestCase {
         XCTAssertNil(editorDocumentURL("file:Budget.xlsx"))
     }
 
+    func testBothWindowReadersRejectContradictoryCloudDirectories() throws {
+        let rows = [
+            ["Budget.xlsx", "https://example.test/client-a", "https://example.test/client-b/Budget.xlsx"],
+            ["Budget.xlsx", "https://example.test:444/client-b", "https://example.test/client-b/Budget.xlsx"],
+            ["Budget.xlsx", "https://other.test/client-b", "https://example.test/client-b/Budget.xlsx"],
+            ["Budget.xlsx", "https://example.test/client%2Fa", "https://example.test/client/a/Budget.xlsx"],
+            ["Budget.xlsx", "https://EXAMPLE.test:443/Team%20Documents/", "https://example.test/Team%20Documents/Budget.xlsx"],
+            ["Budget.xlsx", "/Users/fixture/CloudStorage/Team Documents", "https://example.test/Team%20Documents/Budget.xlsx"],
+        ]
+        let names = rows.map { $0[0] }
+        let direct = try editorWindowDocuments(.excel, names: names, parentPaths: rows.map { $0[1] },
+                                              fullNames: rows.map { $0[2] }, confirmedNames: names)
+        let fallback = try decodeEditorWindowRows(JSONEncoder().encode(rows), app: .excel)
+        let cloud = try XCTUnwrap(URL(string: rows[4][2]))
+        let expected: [EditorDocumentLocation] = [.unresolved, .unresolved, .unresolved, .unresolved, .named(cloud), .named(cloud)]
+        XCTAssertEqual(direct.map(\.location), expected)
+        XCTAssertEqual(fallback.map(\.location), expected)
+    }
+
     func testOnlyAConfirmedUntitledWindowCanBeDroppedFromACompleteCapture() {
         let local = Window(file: URL(fileURLWithPath: "/fixtures/open.docx"))
         let prior = Window(file: URL(fileURLWithPath: "/fixtures/previous.docx"))
@@ -106,34 +125,17 @@ final class EditorReconciliationTests: XCTestCase {
         XCTAssertEqual(coincident.map(\.minimized), [true, false])
     }
 
-    func testSlowEditorOpensUseABoundedMonotonicBackoff() async throws {
-        let start = ContinuousClock.now
-        var time = start
-        var sleeps: [Duration] = []
-        let document = EditorDocument(name: "Cloud.docx", path: "https://example.test/Cloud.docx", saved: true)
-        let result = try await waitForEditorDocument(now: { time }, sleep: { delay in
-            sleeps.append(delay)
-            time += delay
-        }) {
-            time += .milliseconds(20) // Time spent obtaining the inventory counts toward the deadline.
-            return time >= start + .milliseconds(4800) ? document : nil
-        }
-        XCTAssertEqual(result, document)
-        XCTAssertEqual(sleeps.first, .milliseconds(80))
-        XCTAssertLessThan(sleeps.count, 24)
-
-        time = start
-        var probes = 0
-        do {
-            _ = try await waitForEditorDocument(now: { time }, sleep: { time += $0 }) {
-                probes += 1
-                return nil
-            }
-            XCTFail("An absent document must time out")
-        } catch {
-            XCTAssertEqual(time - start, .seconds(5))
-            XCTAssertLessThan(probes, 24)
-        }
+    func testEditorWaitReadsOncePerEventAndOnceAtTheDeadline() async throws {
+        let (events, signal) = AsyncStream<Void>.makeStream()
+        signal.yield()
+        signal.finish()
+        var reads = 0
+        let result = try await readOnOfficeEvents(events, read: {
+            reads += 1
+            return reads == 3
+        }, until: { $0 })
+        XCTAssertTrue(result)
+        XCTAssertEqual(reads, 3)
     }
 
     func testRestoreJournalFlushesOnceOnSuccessAndPartialFailureAndReportsFlushErrors() async throws {

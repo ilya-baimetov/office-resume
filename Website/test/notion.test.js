@@ -1,30 +1,14 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
+import { database } from "../test-support/d1.js";
+import { expireIncidentLogs, LOG_RETENTION_AFTER_RESOLUTION } from "../src/incidents.js";
 import test from "node:test";
 import { syncNotion } from "../src/notion.js";
 
-test("Notion mirrors Cloudflare reporting and grants or revokes access as rows are added or trashed", async t => {
-  const sql = new DatabaseSync(":memory:");
-  t.after(() => sql.close());
-  const directory = new URL("../migrations/", import.meta.url);
-  for (const name of readdirSync(directory).sort()) sql.exec(readFileSync(new URL(name, directory), "utf8"));
-  sql.exec("CREATE TABLE trials (email TEXT PRIMARY KEY, started_at INTEGER NOT NULL)");
-  sql.exec("CREATE TABLE subscriptions (email TEXT PRIMARY KEY, plan TEXT, status TEXT, valid_until TEXT)");
-  const prepare = (query, args = []) => ({
-    bind: (...values) => prepare(query, values),
-    first: async () => sql.prepare(query).get(...args) ?? null,
-    all: async () => ({ results: sql.prepare(query).all(...args) }),
-    run: async () => sql.prepare(query).run(...args),
-  });
-  const kv = new Map();
+test("Notion mirrors the D1 owner, grants and events without KV or granting access", async t => {
+  const { db, sql } = database(t);
   const env = {
-    FREE_PASS_EMAILS: "verified-only@example.test", NOTION_SYNC_TOKEN: "fixture-token", NOTION_HOME_PAGE: "home", NOTION_DOWNLOADS: "downloads",
-    NOTION_INSTALLS: "installs", NOTION_FREE_USERS: "free", NOTION_USERS: "users", NOTION_INCIDENTS: "incidents", ENTITLEMENTS_DB: { prepare },
-    ENTITLEMENTS_KV: {
-      get: async (key, type) => kv.has(key) ? (type === "json" ? JSON.parse(kv.get(key)) : kv.get(key)) : null,
-      put: async (key, value) => kv.set(key, value),
-    },
+    NOTION_SYNC_TOKEN: "fixture-token", NOTION_HOME_PAGE: "home", NOTION_DOWNLOADS: "downloads",
+    NOTION_INSTALLS: "installs", NOTION_FREE_USERS: "free", NOTION_USERS: "users", NOTION_INCIDENTS: "incidents", ENTITLEMENTS_DB: db,
   };
 
   const labels = ["Downloads", "Version installs", "Free users", "Last synced", "Launch discounts"];
@@ -71,26 +55,27 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
   };
   const sync = () => syncNotion(env, { fetchImpl, now: () => time });
 
-  sql.prepare("INSERT INTO downloads (id, downloaded_at, installed_at, activated_at, email) VALUES (?, ?, ?, ?, ?)")
-    .run("web-download", time, time, time, "user@example.test");
-  sql.prepare("INSERT INTO trials VALUES (?, ?)").run("verified-only@example.test", time);
-  sql.prepare("INSERT INTO app_installations (installation_id, build, email, recorded_at) VALUES (?, ?, ?, ?)")
-    .run("installation", 34, "user@example.test", time);
+  const user = sql.prepare(`INSERT INTO accounts (email,created_at,email_verified_at,trial_started_at,trial_ends_at,
+    complimentary_enabled,complimentary_version) VALUES ('user@example.test',?,?,?,?,1,1) RETURNING id`)
+    .get(time, time, time, time + 15 * 86_400_000);
+  sql.prepare(`INSERT INTO accounts (email,created_at,email_verified_at,trial_started_at,trial_ends_at)
+    VALUES ('verified-only@example.test',?,?,?,?)`).run(time, time, time, time + 15 * 86_400_000);
+  sql.prepare("INSERT INTO downloads (id, downloaded_at, installed_at, activated_at, account_id) VALUES (?, ?, ?, ?, ?)")
+    .run("web-download", time, time, time, user.id);
+  sql.prepare("INSERT INTO installations (installation_id, build, account_id, recorded_at) VALUES (?, ?, ?, ?)")
+    .run("installation", 34, user.id, time);
   const incidentID = crypto.randomUUID();
-  sql.prepare("INSERT INTO incidents (id, received_at, account_email, app_version, build, log_json) VALUES (?, ?, ?, ?, ?, ?)")
-    .run(incidentID, time, "user@example.test", "0.5.0", 42, '{"test":"D1-private-log"}');
-  const updatesUntil = new Date(time + 365 * 86_400_000).toISOString();
-  sql.prepare("INSERT INTO launch_checkouts(entry_token,email,plan,intro,state,price_id,amount_due,expires_at,paid_at,updates_until) VALUES (?,?,'lifetime',1,'paid','fixture',1999,?,?,?)")
-    .run("purchased", "user@example.test", time, time, updatesUntil);
-  const request = newPage({ data_source_id: "free" }, {
-    Email: { title: [{ text: { content: " USER@example.test " } }] }, "Grant term": { select: { name: "One year" } },
-  });
+  sql.prepare("INSERT INTO incidents (id, received_at, account_id, app_version, build, log_json) VALUES (?, ?, ?, ?, ?, ?)")
+    .run(incidentID, time, user.id, "0.5.0", 42, '{"test":"D1-private-log"}');
+  const updatesUntil = time + 365 * 86_400_000;
+  sql.prepare(`INSERT INTO checkouts (account_id,created_at,plan,intro_applied,state,stripe_price_id,stripe_coupon_id,
+    currency,subtotal_cents,total_cents,handoff_expires_at,reservation_expires_at,stripe_session_id,stripe_payment_intent_id,
+    paid_at,updates_until) VALUES (?,?,'lifetime',1,'paid','fixture','coupon','usd',2999,1999,?,?,'cs_fixture','pi_fixture',?,?)`)
+    .run(user.id, time, time, time, time, updatesUntil);
   await sync();
-  const grant = sql.prepare("SELECT enabled, expires_at FROM complimentary_access WHERE email = ?").get("user@example.test");
-  assert.equal(grant.enabled, 1);
-  assert.equal(grant.expires_at, time + 365 * 86_400_000);
-  assert.equal(request.properties["Sync status"].rich_text[0].text.content, "Free until 2027-12-06 UTC");
-  assert.equal(request.is_locked, true);
+  const mirror = [...pages.values()].find(page => page.parent.data_source_id === "free");
+  assert.equal(mirror.properties["Sync status"].rich_text[0].text.content, "Perpetual · active until revoked");
+  assert.equal(mirror.is_locked, true);
   assert.match(blocks[0].callout.rich_text[1].text.content, /1 total · 1 website/);
   assert.match(blocks[2].callout.rich_text[1].text.content, /1 active/);
   const download = [...pages.values()].find(page => page.parent.data_source_id === "downloads");
@@ -111,56 +96,41 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
   assert.equal(summary.properties.Activations.number, 1);
   assert.equal(summary.properties.Downloads.number, 1);
   assert.equal(summary.is_locked, true);
-  assert.equal(summary.properties.Access.rich_text[0].text.content, "Complimentary · invitation");
+  assert.equal(summary.properties.Access.rich_text[0].text.content, "Complimentary · perpetual");
   assert.equal(summary.properties["Paid plan"].rich_text[0].text.content, "Lifetime");
   assert.equal(summary.properties["Launch discount"].rich_text[0].text.content, "Lifetime");
-  assert.equal(summary.properties["Lifetime updates through"].date.start, updatesUntil);
+  assert.equal(summary.properties["Lifetime updates through"].date.start, new Date(updatesUntil).toISOString());
   assert.match(blocks[4].callout.rich_text[1].text.content, /Monthly 0\/100 · Annual 0\/100 · Lifetime 1\/100/);
   const verifiedOnly = [...pages.values()].find(page => page.parent.data_source_id === "users" && page.id !== summary.id);
   assert.equal(verifiedOnly.properties.Downloads.number, 0);
-  assert.equal(verifiedOnly.properties.Access.rich_text[0].text.content, "Complimentary · perpetual");
+  assert.equal(verifiedOnly.properties.Access.rich_text[0].text.content, "Trial");
   assert.equal(verifiedOnly.properties["First verified"].date.start, new Date(time).toISOString());
   assert.equal(verifiedOnly.properties["Latest build"].number, null);
 
   time += 120_000;
-  sql.prepare("UPDATE downloads SET installed_at = ? WHERE id = ?").run(time, "web-download");
-  sql.prepare("UPDATE incidents SET resolved_at = ?, log_json = NULL, notion_dirty = 1 WHERE id = ?").run(time, incidentID);
-  request.properties.Email.title[0].text.content = "renamed@example.test";
+  sql.prepare("UPDATE downloads SET activated_at = ? WHERE id = ?").run(time, "web-download");
+  sql.prepare("UPDATE incidents SET resolved_at = ?, log_expires_at = ?, notion_dirty = 1 WHERE id = ?")
+    .run(time, time + LOG_RETENTION_AFTER_RESOLUTION, incidentID);
+  time += LOG_RETENTION_AFTER_RESOLUTION;
+  await expireIncidentLogs(db, time);
   await sync();
-  assert.equal(download.properties.Installed.date.start, new Date(time).toISOString());
+  assert.equal(download.properties.Activated.date.start, new Date(time - LOG_RETENTION_AFTER_RESOLUTION).toISOString());
   assert.equal(pages.size, 6);
   assert.equal(incident.properties.Status.select.name, "Resolved");
   assert.equal(incident.properties.Log.rich_text[0].text.link.url, detailURL);
   assert.deepEqual(incident.properties["Direct download"].rich_text, []);
-  assert.equal(request.properties.Email.title[0].text.content, "user@example.test");
-  assert.equal(sql.prepare("SELECT enabled FROM complimentary_access WHERE email = ?").get("renamed@example.test"), undefined);
 
-  request.hidden = true;
+  newPage({ data_source_id: "free" }, { Email: { title: [{ text: { content: "uninvited@example.test" } }] } });
+  mirror.in_trash = true;
   await sync();
-  assert.equal(sql.prepare("SELECT enabled FROM complimentary_access WHERE email = ?").get("user@example.test").enabled, 1);
-  request.hidden = false;
-  time = grant.expires_at;
-  await sync();
-  assert.equal(request.properties["Sync status"].rich_text[0].text.content, "Expired 2027-12-06 UTC");
-  assert.match(blocks[2].callout.rich_text[1].text.content, /0 active/);
-  request.in_trash = true;
-  await sync();
-  assert.equal(sql.prepare("SELECT enabled FROM complimentary_access WHERE email = ?").get("user@example.test").enabled, 0);
-  assert.match(blocks[2].callout.rich_text[1].text.content, /0 active/);
+  assert.equal(sql.prepare("SELECT complimentary_enabled FROM accounts WHERE id = ?").get(user.id).complimentary_enabled, 1);
+  assert.equal(sql.prepare("SELECT id FROM accounts WHERE email = ?").get("uninvited@example.test"), undefined);
+  mirror.in_trash = false;
 
-  assert.equal(summary.properties.Access.rich_text[0].text.content, "Lifetime");
+  sql.prepare("UPDATE accounts SET complimentary_enabled = 0, complimentary_version = 2 WHERE id = ?").run(user.id);
   time += 120_000;
-  const renewed = newPage({ data_source_id: "free" }, { Email: request.properties.Email });
   await sync();
-  assert.equal(sql.prepare("SELECT enabled FROM complimentary_access WHERE email = ?").get("user@example.test").enabled, 1);
-  assert.equal(sql.prepare("SELECT expires_at FROM complimentary_access WHERE email = ?").get("user@example.test").expires_at, null);
-  sql.prepare("UPDATE complimentary_access SET enabled = 0, changed_at = ? WHERE email = ?").run(time, "user@example.test");
-  await sync();
-  assert.equal(renewed.in_trash, true);
-
-  sql.prepare("INSERT INTO complimentary_access (email, enabled, changed_at) VALUES (?, 1, ?)").run("legacy@example.test", time);
-  await sync();
-  const legacy = [...pages.values()].find(page => page.properties.Email?.title[0].text.content === "legacy@example.test");
-  assert.equal(legacy.properties["Sync status"].rich_text[0].text.content, "Perpetual · active until revoked");
-  assert.equal(sql.prepare("SELECT expires_at FROM complimentary_access WHERE email = ?").get("legacy@example.test").expires_at, null);
+  assert.equal(mirror.properties["Sync status"].rich_text[0].text.content, "Revoked");
+  assert.equal(summary.properties.Access.rich_text[0].text.content, "Lifetime");
+  assert.match(blocks[2].callout.rich_text[1].text.content, /0 active/);
 });

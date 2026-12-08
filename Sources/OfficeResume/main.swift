@@ -70,7 +70,7 @@ enum Office: String, Codable, CaseIterable, Sendable {
     }
 }
 
-struct Window: Codable {
+struct Window: Codable, Equatable {
     var file: URL?
     var position: CGPoint?
     var size: CGSize?
@@ -287,66 +287,29 @@ func place(_ element: AXUIElement, _ saved: Window) throws {
     if saved.minimized == true { try set(kAXMinimizedAttribute, kCFBooleanTrue) }
 }
 
-private func restoreAutomaticWindow(_ app: Office, file: URL, saved: Window) async throws {
-    if !file.isFileURL, app != .outlook {
-        guard editorDocumentURL(file.absoluteString) != nil else { throw Failure("Invalid cloud document URL") }
-        try await restoreEditorWindow(app, original: file, saved: saved)
-        return
-    }
-    guard file.isFileURL, FileManager.default.fileExists(atPath: file.path),
-          app != .outlook,
-          let application = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.rawValue)
-    else { throw Failure("local document or editor unavailable") }
-    func matches() throws -> [AXUIElement] {
-        guard let process = app.running else { return [] }
-        return try windows(process).filter { documentURL($0) == file }
-    }
-    var found = try matches()
-    if found.isEmpty {
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = false
-        config.createsNewApplicationInstance = false
-        _ = try await NSWorkspace.shared.open([file], withApplicationAt: application, configuration: config)
-        for _ in 0..<16 {
-            found = try matches()
-            if !found.isEmpty { break }
-            try await Task.sleep(nanoseconds: 150_000_000)
-        }
-    }
-    if found.isEmpty {
-        try await restoreEditorWindow(app, original: file, saved: saved)
-        return
-    }
-    guard found.count == 1, let window = found.first else { throw Failure("window identity unresolved") }
-    try? place(window, saved)
-}
-
 func restore(_ snapshot: Snapshot) async throws {
     guard snapshot.version == 1 else { throw Failure("Unknown snapshot version") }
     guard AXIsProcessTrusted() else { throw Failure("Accessibility access is required to restore windows") }
-    var restored = 0, skipped = 0, failed = 0
-    for app in Office.allCases {
-        let entries = snapshot.apps[app.rawValue] ?? []
-        skipped += entries.filter { $0.file == nil }.count
-        let identified = entries.compactMap { window in window.file.map { ($0, window) } }
-        for (file, group) in Dictionary(grouping: identified, by: { $0.0 }) {
-            // A file URI alone cannot identify multiple views of the same document.
-            guard group.count == 1, let saved = group.first?.1 else { skipped += group.count; continue }
-            do {
-                try await retryTransientAsync {
-                    try await restoreAutomaticWindow(app, file: file, saved: saved)
-                }
-                restored += 1
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                failed += 1
-                print("\(app): \(error.localizedDescription)")
-            }
+    let apps = Office.allCases.filter { $0 != .outlook && !(snapshot.apps[$0.rawValue] ?? []).isEmpty }
+    var skipped = 0
+    try await runHostOperations(apps, perform: { app in
+        let views = snapshot.apps[app.rawValue] ?? []
+        if app != .excel, Set(views.compactMap(\.file)).count < views.compactMap(\.file).count {
+            return .foreground { try await restoreNamedEditorCheckpoint(app, views: views) }
+        }
+        try await restoreNamedEditorCheckpoint(app, views: views)
+        return .finished(())
+    }) { app, result in
+        switch result {
+        case .success: break
+        case .failure(let error as CancellationError): throw error
+        case .failure(let error as RecoveryItemsSkipped): skipped += error.count
+        case .failure(let error):
+            skipped += snapshot.apps[app.rawValue]?.count ?? 1
+            print("\(app): \(error.localizedDescription)")
         }
     }
-    print("Restored \(restored) saved-file windows. Skipped \(skipped) unidentified or ambiguous windows. Failed \(failed).")
-    if failed + skipped > 0 { throw RecoveryItemsSkipped(count: failed + skipped) }
+    if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
 }
 
 func outlook(_ mode: String, file: URL) throws {

@@ -10,6 +10,7 @@ struct PlannedHost: Codable {
     var resumedLaunch: Date?
     var skippedItems: Int?
     var quitIncomplete: Bool?
+    var recoverWhenOpened: Bool?
 
     func canMonitorOpenHost(_ process: NSRunningApplication?) -> Bool {
         quitIncomplete == true && process != nil
@@ -36,6 +37,11 @@ struct PlannedHost: Codable {
         windows.removeAll { $0.file.map { paths.contains($0.standardizedFileURL) } == true }
         windows.append(contentsOf: current)
     }
+}
+
+func shouldRecoverPreparedHost(_ host: PlannedHost, launch: Date, openedForSetup: Bool) -> Bool {
+    host.recoverWhenOpened == true && host.resumedLaunch == nil && host.quitIncomplete != true
+        && !openedForSetup && launch != host.launch
 }
 
 struct PlannedSession: Codable {
@@ -110,18 +116,17 @@ private func interruptedHosts(in root: URL) throws -> [String: PlannedHost] {
 
 // Launch Services can briefly omit a live host as its windows register or close.
 // Retain the identified process and launch date through the operation.
-private func runningHost(_ app: Office) async throws -> (NSRunningApplication, Date) {
-    for attempt in 0..<10 {
-        if let process = app.running, !process.isTerminated, let date = process.launchDate { return (process, date) }
-        if attempt < 9 { try await Task.sleep(nanoseconds: 100_000_000) }
+private func runningHost(_ app: Office) throws -> (NSRunningApplication, Date) {
+    guard let process = app.running, !process.isTerminated, let launch = process.launchDate else {
+        throw Failure("Cannot identify the running " + app.displayName + " instance.")
     }
-    throw Failure("Cannot identify the running " + app.displayName + " instance.")
+    return (process, launch)
 }
 
 /// Uniform host lifecycle adapter across all 4 Office apps so prepare, close,
 /// and resume share one orchestrator path.
 private struct OfficeHostAdapter {
-    let prepareNew: (_ folder: URL, _ stagedURL: URL, _ entry: PlannedHost) async throws -> HostOperation<PlannedHost>
+    let prepareNew: (_ folder: URL, _ stagedURL: URL, _ entry: PlannedHost, _ history: History?) async throws -> HostOperation<PlannedHost>
     let prepareExisting: (_ folder: URL) async throws -> Void
     let closeBeforeQuit: (_ folder: URL) async throws -> (() throws -> Void)?
     let resume: (_ process: NSRunningApplication, _ launch: Date, _ folder: URL,
@@ -132,7 +137,7 @@ private struct OfficeHostAdapter {
         switch app {
         case .outlook:
             return OfficeHostAdapter(
-                prepareNew: { folder, stagedURL, entry in
+                prepareNew: { folder, stagedURL, entry, history in
                     func discardEmptyStage() throws {
                         if rmdir(folder.path) == 0 {
                             try FileManager.default.removeItem(at: stagedURL)
@@ -140,7 +145,8 @@ private struct OfficeHostAdapter {
                         }
                     }
                     do {
-                        let finish = try beginOutlookCapture(at: folder.appendingPathComponent("outlook.json"))
+                        let finish = try beginOutlookCapture(at: folder.appendingPathComponent("outlook.json"),
+                                                             monitoredCheckpoint: history?.outlook)
                         return .foreground {
                             do { try finish() }
                             catch {
@@ -183,9 +189,13 @@ private struct OfficeHostAdapter {
             )
         case .word, .excel, .powerpoint:
             return OfficeHostAdapter(
-                prepareNew: { folder, _, entry in
-                    try await prepareEditorSession(app, in: folder)
-                    return .finished(entry)
+                prepareNew: { folder, _, entry, history in
+                    var prepared = entry
+                    if let windows = try await prepareEditorSession(app, in: folder, checkpoint: history?.windows,
+                                                                    liveWindows: entry.windows) {
+                        prepared.windows = windows
+                    }
+                    return .finished(prepared)
                 },
                 prepareExisting: { folder in
                     try await prepareEditorSession(app, in: folder)
@@ -219,9 +229,9 @@ private struct OfficeHostAdapter {
     }
 }
 
-private func quitCapturedHost(_ app: Office, entry: PlannedHost, root: URL) async throws {
-    let (process, _) = try await runningHost(app)
+private func quitCapturedHost(_ app: Office, entry: PlannedHost, root: URL, process: NSRunningApplication) async throws {
     guard entry.matches(process) else { throw Failure("The application was restarted during capture. Its new windows were left open.") }
+    if process.isTerminated { return }
     let verifyBeforeTermination = try await OfficeHostAdapter.forApp(app).closeBeforeQuit(entry.directory(app, in: root))
     // Launch Services can briefly omit a live host while its last window closes.
     // Keep checking the exact process captured before document close.
@@ -231,12 +241,12 @@ private func quitCapturedHost(_ app: Office, entry: PlannedHost, root: URL) asyn
     exit.setEventHandler { completion.yield(true) }
     exit.activate()
     let timeout = DispatchWorkItem { completion.yield(false) }
-    DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
     defer { timeout.cancel(); exit.cancel(); completion.finish() }
     if process.isTerminated { return }
-    try verifyBeforeTermination?()
-    try Task.checkCancellation()
-    guard process.terminate() else {
+    guard try requestPlannedQuit(verify: verifyBeforeTermination, terminate: { process.terminate() },
+                                 startExitTimeout: {
+                                     DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
+                                 }) else {
         if process.isTerminated || (kill(process.processIdentifier, 0) != 0 && errno == ESRCH) { return }
         throw Failure("The application declined to quit.")
     }
@@ -247,6 +257,14 @@ private func quitCapturedHost(_ app: Office, entry: PlannedHost, root: URL) asyn
     try Task.checkCancellation()
     if process.isTerminated || (kill(process.processIdentifier, 0) != 0 && errno == ESRCH) { return }
     throw Failure("The application is still open. Its checkpoint was retained.")
+}
+
+func requestPlannedQuit(verify: (() throws -> Void)?, terminate: () -> Bool, startExitTimeout: () -> Void) throws -> Bool {
+    try verify?()
+    try Task.checkCancellation()
+    guard terminate() else { return false }
+    startExitTimeout()
+    return true
 }
 
 enum HostOperation<T> {
@@ -287,7 +305,7 @@ func runHostOperations<T>(_ apps: [Office], perform: @escaping (Office) async th
 }
 
 private func prepareHost(_ app: Office, process: NSRunningApplication, previous: PlannedHost?,
-                         generation: UUID, root: URL) async throws -> HostOperation<PlannedHost> {
+                         generation: UUID, root: URL, monitorDirectory: URL) async throws -> HostOperation<PlannedHost> {
     try await AutomationSetup().requireForCommand(app, capturedPID: process.processIdentifier)
     let adapter = OfficeHostAdapter.forApp(app)
     // Preserve the only copy of pending work, even after a manual relaunch.
@@ -319,18 +337,45 @@ private func prepareHost(_ app: Office, process: NSRunningApplication, previous:
                 throw Failure("Resume the interrupted session first.")
             }
             entry = PlannedHost(generation: generation, launch: launch, pid: process.processIdentifier,
-                                windows: try windows(process).map(recordEditorWindow), resumedLaunch: nil)
+                                windows: try windows(process).map(recordEditorWindow), resumedLaunch: nil,
+                                recoverWhenOpened: true)
             try persist(JSONEncoder().encode(entry), to: stagedURL)
         }
         let folder = entry.directory(app, in: root)
         _ = try profileDestination(folder.path)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        return try await adapter.prepareNew(folder, stagedURL, entry)
+        let history = currentMonitoredHistory(for: app, launch: launch, in: monitorDirectory)
+        return try await adapter.prepareNew(folder, stagedURL, entry, history)
     }
 }
 
-func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.allCases, supportLog: SupportLog? = nil) async throws -> String {
+func recoverPreparedHost(_ app: Office, entry: PlannedHost, process: NSRunningApplication,
+                         root: URL, session: PlannedSession) async throws -> Int {
+    guard let launch = process.launchDate else { throw Failure("The application launch is unidentified.") }
+    let folder = entry.directory(app, in: root)
+    _ = try profileDestination(folder.path)
+    try await AutomationSetup().requireForCommand(app, capturedPID: process.processIdentifier)
+    // Older Outlook generations belong to separate sessions. The explicit
+    // Resume operation reconciles those in their original order.
+    let operation = try await OfficeHostAdapter.forApp(app).resume(process, launch, folder, entry, false, [])
+    let (restoredLaunch, skipped): (Date, Int)
+    switch operation {
+    case .finished(let result): (restoredLaunch, skipped) = result
+    case .foreground(let finish): (restoredLaunch, skipped) = try await finish()
+    }
+    var restored = entry
+    restored.resumedLaunch = restoredLaunch
+    restored.skippedItems = skipped > 0 ? skipped : nil
+    restored.quitIncomplete = nil
+    var updated = session
+    updated.hosts[app.rawValue] = restored
+    try updated.write(root)
+    return skipped
+}
+
+func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.allCases, supportLog: SupportLog? = nil,
+                       monitorDirectory: URL = officeSupportDirectory.appendingPathComponent("Monitor")) async throws -> String {
     let lock = try checkpointLock(root)
     defer { withExtendedLifetime(lock) {} }
     var legacyWordLock: WordCommandLock?
@@ -358,7 +403,7 @@ func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.a
     try await runHostOperations(candidates.map { $0.0 }, perform: { app in
         guard let process = processes[app] else { throw Failure("The application closed before preparation.") }
         return try await prepareHost(app, process: process, previous: previousHosts[app.rawValue],
-                                     generation: generation, root: root)
+                                     generation: generation, root: root, monitorDirectory: monitorDirectory)
     }) { app, outcome in
         switch outcome {
         case .success(let entry):
@@ -385,7 +430,10 @@ func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.a
         }
     }
     // Publish before closing even a single host. A failed write leaves every host running.
-    errors += try await publishAndQuit(saved, ready: ready, root: root, supportLog: supportLog, stop: quitCapturedHost)
+    errors += try await publishAndQuit(saved, ready: ready, root: root, supportLog: supportLog) { app, entry, root in
+        guard let process = processes[app] else { throw Failure("Missing captured process.") }
+        try await quitCapturedHost(app, entry: entry, root: root, process: process)
+    }
     if !errors.isEmpty { throw Failure(errors.joined(separator: "\n")) }
     return "Office session saved and closed"
 }
@@ -487,7 +535,7 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
         _ = try profileDestination(folder.path)
         let launchingWithoutWindows = entry.windows.isEmpty && (coldHosts.contains(app) || app.running == nil)
         try await authorize(app)
-        let (process, launch) = try await runningHost(app)
+        let (process, launch) = try runningHost(app)
         return try await OfficeHostAdapter.forApp(app).resume(
             process, launch, folder, entry, launchingWithoutWindows, outstandingOutlook
         )

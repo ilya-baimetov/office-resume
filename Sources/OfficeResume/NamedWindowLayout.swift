@@ -151,8 +151,12 @@ private func addExcelView(file: URL, observed: Int) throws {
 }
 
 func restoreNamedViews(app: Office, entry: PlannedHost, process captured: NSRunningApplication? = nil) async throws {
+    try await restoreNamedViews(app: app, windows: entry.windows, process: captured)
+}
+
+func restoreNamedViews(app: Office, windows savedWindows: [Window], process captured: NSRunningApplication? = nil) async throws {
     guard app != .outlook else { return }  // Outlook's adapter verifies mailbox views.
-    let groups = Dictionary(grouping: entry.windows.compactMap { view in
+    let groups = Dictionary(grouping: savedWindows.compactMap { view in
         view.file.map { ($0.isFileURL ? $0.standardizedFileURL : $0, view) }
     }, by: { $0.0 })
     guard !groups.isEmpty else { return }
@@ -208,8 +212,9 @@ private func addViewFromWindowMenu(file: URL, target: AXUIElement, process: NSRu
     guard AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success else {
         throw Failure("Could not raise the source window.")
     }
-    for _ in 0..<10 where focusedFile() != file {
-        try await Task.sleep(nanoseconds: 80_000_000)
+    if focusedFile() != file {
+        let arrival = await EditorWindowArrival(process: process)
+        _ = try await arrival.observe(focusedFile, until: { $0 == file })
     }
     let windowTitles = localizedMenuTitles(for: "Window", fallback: "Window", in: process)
     let newWindowTitles = localizedMenuTitles(for: "New Window", fallback: "New Window", in: process)
@@ -239,10 +244,10 @@ private func restoreViews(of file: URL, saved: [Window], app: Office, process: N
     }
 
     var live = try views()
-    // The document adapter may have just opened this file. Wait briefly for AX to register it.
-    for _ in 0..<8 where live.isEmpty {
-        try await Task.sleep(nanoseconds: 100_000_000)
-        live = try views()
+    var arrival: EditorWindowArrival?
+    if live.isEmpty {
+        arrival = await EditorWindowArrival(process: process)
+        if let arrival { live = try await arrival.observe(views, until: { !$0.isEmpty }) }
     }
     guard !live.isEmpty else { throw Failure("No window exposes the captured file \(file.lastPathComponent).") }
     while live.count < saved.count {
@@ -252,9 +257,10 @@ private func restoreViews(of file: URL, saved: [Window], app: Office, process: N
         } else {
             try await addViewFromWindowMenu(file: file, target: live[0], process: process, observed: previous)
         }
-        for _ in 0..<15 where live.count == previous {
-            try await Task.sleep(nanoseconds: 100_000_000)
-            live = try views()
+        live = try views()
+        if live.count == previous {
+            if arrival == nil { arrival = await EditorWindowArrival(process: process) }
+            if let arrival { live = try await arrival.observe(views, until: { $0.count != previous }) }
         }
         guard live.count == previous + 1 else { break }
     }

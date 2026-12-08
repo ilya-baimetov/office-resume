@@ -1,0 +1,102 @@
+import XCTest
+@testable import OfficeResume
+
+final class RecoveryHarnessTests: XCTestCase {
+    func testPreparedCheckpointIsEligibleOnlyForANewUserLaunch() {
+        let first = Date(timeIntervalSinceReferenceDate: 100)
+        let later = first.addingTimeInterval(1)
+        var host = PlannedHost(generation: UUID(), launch: first, pid: 1, windows: [], recoverWhenOpened: true)
+        XCTAssertFalse(shouldRecoverPreparedHost(host, launch: first, openedForSetup: false))
+        XCTAssertFalse(shouldRecoverPreparedHost(host, launch: later, openedForSetup: true))
+        XCTAssertTrue(shouldRecoverPreparedHost(host, launch: later, openedForSetup: false))
+        host.quitIncomplete = true
+        XCTAssertFalse(shouldRecoverPreparedHost(host, launch: later, openedForSetup: false))
+        host.quitIncomplete = nil
+        host.resumedLaunch = later
+        XCTAssertFalse(shouldRecoverPreparedHost(host, launch: later, openedForSetup: false))
+    }
+
+    func testSharedReplayBatchesLocalFilesAndRetriesOnlyUnconfirmedFiles() async throws {
+        let existing = URL(fileURLWithPath: "/fixture/existing.docx")
+        let first = URL(fileURLWithPath: "/fixture/a.docx")
+        let second = URL(fileURLWithPath: "/fixture/b.docx")
+        let cloud = try XCTUnwrap(URL(string: "https://example.test/site/report.docx"))
+        let expected = Set([existing, first, second, cloud])
+        var live = Set([existing]), pending: Set<URL> = []
+        var localBatches: [[URL]] = [], cloudOpens: [URL] = [], retries: [URL] = [], confirmations = 0
+        let restored = try await replayNamedEditorFiles([existing, first, second, first, cloud], inventory: { live },
+            openLocal: { batch in
+                localBatches.append(batch)
+                pending.insert(first)
+                throw Failure("The host accepted just the first file")
+            }, openCloud: { cloudOpens.append($0); pending.insert($0) },
+            confirm: { _ in
+                confirmations += 1
+                live.formUnion(pending) // simulate the window notification
+                pending.removeAll()
+                return live
+            }, retry: { retries.append($0); live.insert($0) })
+        XCTAssertEqual(localBatches, [[first, second]])
+        XCTAssertEqual(cloudOpens, [cloud])
+        XCTAssertEqual(retries, [second])
+        XCTAssertEqual(confirmations, 1)
+        XCTAssertEqual(restored, expected)
+    }
+
+    func testReuseRequiresMatchingWindowsAndEveryNamedOriginalToBeSaved() {
+        let file = URL(fileURLWithPath: "/fixture/a.docx")
+        let view = Window(file: file, position: CGPoint(x: 10, y: 20))
+        let saved = EditorDocument(name: "a.docx", path: file.path, saved: true)
+        let edited = EditorDocument(name: "a.docx", path: file.path, saved: false)
+        let untitled = EditorDocument(name: "Untitled", path: "", saved: false)
+        XCTAssertEqual(reusableEditorCheckpoint([view], live: [view], documents: [saved]), [view])
+        XCTAssertNil(reusableEditorCheckpoint([view], live: [view], documents: [edited]))
+        XCTAssertNil(reusableEditorCheckpoint([view], live: [view], documents: [saved, untitled]))
+        XCTAssertNil(reusableEditorCheckpoint([view], live: [view, Window()], documents: [saved]))
+        XCTAssertNil(reusableEditorCheckpoint([view], live: [Window()], documents: [saved]))
+    }
+
+    func testQuitCommitsCheckpointBeforeAllFourAppsReceiveTheirQuitRequests() async throws {
+        let root = try officeTemporaryDirectory().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let apps = Office.allCases
+        let fixture = HeadlessOffice()
+        let reachedQuit = expectation(description: "All four hosts reach quit without waiting for another app")
+        reachedQuit.expectedFulfillmentCount = apps.count
+        let release = Dictionary(uniqueKeysWithValues: apps.map { ($0, AsyncStream<Void>.makeStream()) })
+        let launch = Date(timeIntervalSinceReferenceDate: 100)
+        let host = PlannedHost(generation: UUID(), launch: launch, pid: 1, windows: [])
+        let seed = PlannedSession(version: 1, hosts: Dictionary(uniqueKeysWithValues: apps.map { ($0.rawValue, host) }))
+
+        let run = Task {
+            try await publishAndQuit(seed, ready: apps, root: root) { app, entry, root in
+                let checkpoint = try XCTUnwrap(PlannedSession.read(root))
+                XCTAssertEqual(checkpoint.hosts[app.rawValue]?.generation, entry.generation)
+                await fixture.recordQuit(app)
+                reachedQuit.fulfill()
+                if let gate = release[app] {
+                    for await _ in gate.stream { break }
+                }
+                if app == .outlook { throw Failure("Draft still saving") }
+            }
+        }
+        await fulfillment(of: [reachedQuit], timeout: 3)
+        release.values.forEach { $0.continuation.finish() }
+        let failures = try await run.value
+        let received = await fixture.quitRequests
+        XCTAssertEqual(Set(received), Set(apps))
+        XCTAssertEqual(received.count, apps.count)
+        XCTAssertEqual(failures.count, 1)
+        XCTAssertEqual(try PlannedSession.read(root)?.hosts[Office.outlook.rawValue]?.quitIncomplete, true)
+    }
+}
+
+private actor HeadlessOffice {
+    private(set) var quitRequests: [Office] = []
+
+    func recordQuit(_ app: Office) {
+        quitRequests.append(app)
+    }
+}

@@ -20,7 +20,7 @@ const FILTERS = new Map([
 ]);
 const PAGE_SIZE = 40;
 const INCIDENTS_PATH = "/admin/incidents";
-const INCIDENT_COLUMNS = "id, received_at, account_email, app_version, build, resolved_at, log_expires_at";
+const INCIDENT_COLUMNS = "i.id, i.received_at, a.email AS account_email, i.app_version, i.build, i.resolved_at, i.log_expires_at";
 
 function incidentRoute(path) {
   const match = /^\/admin\/incidents\/([^/]+)(?:\/(log\.txt|resolve))?$/.exec(path);
@@ -35,13 +35,6 @@ function incidentDestination(path) {
 
 export function isAdminPath(path) {
   return path === "/admin" || path.startsWith("/admin/");
-}
-
-export async function complimentaryAccess(db, email, legacyEmails, now) {
-  const row = await db?.prepare("SELECT enabled, expires_at FROM complimentary_access WHERE email = ?").bind(email).first();
-  if (!row) return legacyEmails.has(email) ? { expiresAt: null } : null;
-  return row.enabled === 1 && (row.expires_at === null || row.expires_at > now)
-    ? { expiresAt: row.expires_at } : null;
 }
 
 const HEADERS = {
@@ -83,7 +76,7 @@ async function pkceChallenge(verifier) {
 async function googleEmail(fetchImpl, { code, clientID, clientSecret, callback, verifier }) {
   // This Worker rejects non-2xx responses without forwarding OAuth credentials on redirects.
   const exchange = await fetchImpl(GOOGLE_TOKEN, {
-    method: "POST", redirect: "manual",
+    method: "POST", redirect: "manual", signal: AbortSignal.timeout(10000),
     headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
       client_id: clientID, client_secret: clientSecret, redirect_uri: callback,
@@ -94,7 +87,7 @@ async function googleEmail(fetchImpl, { code, clientID, clientSecret, callback, 
   const { access_token: accessToken } = await exchange.json();
   if (typeof accessToken !== "string" || !accessToken) return null;
   const profile = await fetchImpl(GOOGLE_USERINFO, {
-    redirect: "manual", headers: { authorization: "Bearer " + accessToken },
+    redirect: "manual", signal: AbortSignal.timeout(10000), headers: { authorization: "Bearer " + accessToken },
   });
   if (!profile.ok) return null;
   const identity = await profile.json();
@@ -109,44 +102,45 @@ function filters(fields) {
   return { query, page };
 }
 
-async function readDashboard(db, legacyEmails, fields, now) {
+async function readDashboard(db, fields) {
   const state = FILTERS.has(fields.state) ? fields.state : "all";
   const { query, page } = filters(fields);
+  const filter = query ? "AND (instr(d.id, ?) > 0 OR instr(COALESCE(a.email, ''), ?) > 0)" : "";
+  const search = query ? [query, query] : [];
   const statements = [
     db.prepare(`SELECT count(*) AS downloaded, count(installed_at) AS installed, count(activated_at) AS activated,
       count(CASE WHEN source = 'website' THEN 1 END) AS website, count(CASE WHEN source = 'in_app' THEN 1 END) AS in_app
       FROM downloads`),
-    db.prepare(`SELECT id, downloaded_at, installed_at, activated_at, email, source FROM downloads
-      WHERE (${FILTERS.get(state)}) AND (instr(id, ?) > 0 OR instr(COALESCE(email, ''), ?) > 0)
-      ORDER BY downloaded_at DESC, id DESC LIMIT ? OFFSET ?`).bind(query, query, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE),
-    db.prepare("SELECT email, enabled, expires_at FROM complimentary_access ORDER BY email"),
+    db.prepare(`SELECT d.id, d.downloaded_at, d.installed_at, d.activated_at, a.email, d.source
+      FROM downloads d LEFT JOIN accounts a ON a.id = d.account_id WHERE (${FILTERS.get(state)}) ${filter}
+      ORDER BY d.downloaded_at DESC, d.id DESC LIMIT ? OFFSET ?`).bind(...search, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE),
+    db.prepare("SELECT email FROM accounts WHERE complimentary_enabled = 1 ORDER BY email"),
   ];
   const [counts, downloads, grants] = await db.batch(statements);
-  const emails = new Set(legacyEmails);
-  for (const grant of grants.results) {
-    if (grant.enabled && (grant.expires_at === null || grant.expires_at > now)) emails.add(grant.email);
-    else emails.delete(grant.email);
-  }
   return {
     totals: counts.results[0], rows: downloads.results.slice(0, PAGE_SIZE), hasNext: downloads.results.length > PAGE_SIZE,
-    emails: [...emails].sort(), state, query, page,
+    emails: grants.results.map(row => row.email), state, query, page,
   };
 }
 
 async function readInstallations(db, fields) {
   const { query, page } = filters(fields);
-  const filter = "WHERE instr(email, ?) > 0 OR instr(installation_id, ?) > 0";
+  const querySource = "FROM installations i LEFT JOIN accounts a ON a.id = i.account_id";
+  const filter = query ? "WHERE instr(a.email, ?) > 0 OR instr(i.installation_id, ?) > 0" : "";
+  const search = query ? [query, query] : [];
+  const total = query ? db.prepare(`SELECT count(*) AS total ${querySource} ${filter}`).bind(...search)
+    : db.prepare("SELECT count(*) AS total FROM installations");
   const [count, items] = await db.batch([
-    db.prepare(`SELECT count(*) AS total FROM app_installations ${filter}`).bind(query, query),
-    db.prepare(`SELECT installation_id, build, email, recorded_at FROM app_installations ${filter}
-      ORDER BY recorded_at DESC, installation_id, build DESC LIMIT ? OFFSET ?`)
-      .bind(query, query, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE),
+    total,
+    db.prepare(`SELECT i.installation_id, i.build, a.email, i.recorded_at ${querySource} ${filter}
+      ORDER BY i.recorded_at DESC, i.installation_id, i.build DESC LIMIT ? OFFSET ?`)
+      .bind(...search, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE),
   ]);
   return { total: count.results[0].total, rows: items.results.slice(0, PAGE_SIZE),
     hasNext: items.results.length > PAGE_SIZE, query, page };
 }
 
-export function createAdminRoutes({ db, legacyEmails, origin, clientID, clientSecret, helpers }) {
+export function createAdminRoutes({ db, origin, clientID, clientSecret, helpers }) {
   const { nowMillis, fetchImpl, escapeHTML, normalize, parseRequestBody, randomToken, timingSafeEqual, digest } = helpers;
   const callback = origin + GOOGLE_CALLBACK_PATH;
   const clearSignIn = cookie(SIGN_IN_COOKIE, "", 0);
@@ -176,15 +170,15 @@ export function createAdminRoutes({ db, legacyEmails, origin, clientID, clientSe
 
     const email = normalize(await googleEmail(fetchImpl, { code, clientID, clientSecret, callback, verifier }));
     if (!email) return fail("Google could not verify your sign-in. Please try again.", 401);
-    const owner = await db.prepare("SELECT 1 FROM admin_accounts WHERE email = ?").bind(email).first();
+    const owner = await db.prepare("SELECT id FROM accounts WHERE is_admin = 1 AND email = ?").bind(email).first();
     if (!owner) return fail("This Google account does not have dashboard access.", 403);
 
     const token = randomToken();
     const now = nowMillis();
     await db.batch([
-      db.prepare("DELETE FROM admin_sessions WHERE expires_at <= ?").bind(now),
-      db.prepare("INSERT INTO admin_sessions (token_hash, email, expires_at) VALUES (?, ?, ?)")
-        .bind(await digest(token), email, now + SESSION_SECONDS * 1000),
+      db.prepare("UPDATE accounts SET email_verified_at = COALESCE(email_verified_at, ?) WHERE id = ?").bind(now, owner.id),
+      db.prepare("INSERT INTO sessions (token_hash, account_id, kind, created_at, expires_at) VALUES (?, ?, 'admin', ?, ?)")
+        .bind(await digest(token), owner.id, now, now + SESSION_SECONDS * 1000),
     ]);
     return redirect(incidentDestination(destination), [clearSignIn, cookie(SESSION_COOKIE, token, SESSION_SECONDS)]);
   }
@@ -204,15 +198,15 @@ export function createAdminRoutes({ db, legacyEmails, origin, clientID, clientSe
 
       const token = requestCookie(request, SESSION_COOKIE);
       const tokenHash = db && TOKEN.test(token) ? await digest(token) : null;
-      const session = tokenHash && await db.prepare(`SELECT admin_sessions.email FROM admin_sessions
-        JOIN admin_accounts USING (email) WHERE token_hash = ? AND expires_at > ?`)
+      const session = tokenHash && await db.prepare(`SELECT a.email FROM sessions s JOIN accounts a ON a.id = s.account_id
+        WHERE s.kind = 'admin' AND a.is_admin = 1 AND s.token_hash = ? AND s.expires_at > ?`)
         .bind(tokenHash, nowMillis()).first();
 
       if (!session) {
         return html(loginPage("", incidentDestination(path)), method === "GET" && (path === "/admin" || path === "/admin/") ? 200 : 401);
       }
       if (method === "POST" && path === "/admin/sign-out") {
-        await db.prepare("DELETE FROM admin_sessions WHERE token_hash = ?").bind(tokenHash).run();
+        await db.prepare("DELETE FROM sessions WHERE kind = 'admin' AND token_hash = ?").bind(tokenHash).run();
         return redirect("/admin", [cookie(SESSION_COOKIE, "", 0)]);
       }
       if (method === "POST" && path === "/admin/complimentary") {
@@ -222,9 +216,15 @@ export function createAdminRoutes({ db, legacyEmails, origin, clientID, clientSe
         if (email.length > 254 || !EMAIL.test(email) || (action !== "grant" && action !== "remove")) {
           return redirect("/admin?notice=invalid#complimentary");
         }
-        await db.prepare(`INSERT INTO complimentary_access (email, enabled, changed_at) VALUES (?, ?, ?)
-          ON CONFLICT(email) DO UPDATE SET enabled = excluded.enabled, changed_at = excluded.changed_at, expires_at = NULL`)
-          .bind(email, action === "grant" ? 1 : 0, nowMillis()).run();
+        if (action === "grant") {
+          await db.prepare(`INSERT INTO accounts (email, created_at, complimentary_enabled, complimentary_version)
+            VALUES (?, ?, 1, 1) ON CONFLICT(email) DO UPDATE SET
+              complimentary_enabled = 1, complimentary_version = accounts.complimentary_version + 1,
+              notion_user_synced_at = NULL WHERE accounts.complimentary_enabled = 0`).bind(email, nowMillis()).run();
+        } else {
+          await db.prepare(`UPDATE accounts SET complimentary_enabled = 0, complimentary_version = complimentary_version + 1,
+            notion_user_synced_at = NULL WHERE email = ? AND complimentary_enabled = 1`).bind(email).run();
+        }
         return redirect("/admin?notice=" + action + "#complimentary");
       }
       if (path === "/admin/installations" && (method === "GET" || method === "POST")) {
@@ -233,8 +233,8 @@ export function createAdminRoutes({ db, legacyEmails, origin, clientID, clientSe
       }
       if (method === "GET" && path === INCIDENTS_PATH) {
         const { page } = filters({ page: url.searchParams.get("page") });
-        const { results } = await db.prepare(`SELECT ${INCIDENT_COLUMNS} FROM incidents
-          ORDER BY received_at DESC, id DESC LIMIT ? OFFSET ?`).bind(PAGE_SIZE + 1, (page - 1) * PAGE_SIZE).all();
+        const { results } = await db.prepare(`SELECT ${INCIDENT_COLUMNS} FROM incidents i LEFT JOIN accounts a ON a.id = i.account_id
+          ORDER BY i.received_at DESC, i.id DESC LIMIT ? OFFSET ?`).bind(PAGE_SIZE + 1, (page - 1) * PAGE_SIZE).all();
         return html(incidentsPage({ rows: results.slice(0, PAGE_SIZE), page, hasNext: results.length > PAGE_SIZE }, escapeHTML));
       }
       const incident = incidentRoute(path);
@@ -262,7 +262,7 @@ export function createAdminRoutes({ db, legacyEmails, origin, clientID, clientSe
       if ((method === "GET" && (path === "/admin" || path === "/admin/")) ||
           (method === "POST" && path === "/admin/downloads")) {
         const fields = method === "POST" ? await parseRequestBody(request) : {};
-        const data = await readDashboard(db, legacyEmails, fields, nowMillis());
+        const data = await readDashboard(db, fields);
         return html(dashboard({ ...data, email: session.email, notice: url.searchParams.get("notice") }, escapeHTML));
       }
       return html(adminPage("Page unavailable", '<p><a href="/admin">Return to dashboard</a></p>'), 404);

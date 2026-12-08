@@ -55,7 +55,7 @@ final class LiveRecoveryContinuationTests: XCTestCase {
         try seed(.outlook, windows: [], outlook: checkpoint)
         let log = SupportLog(directory: root.appendingPathComponent("Diagnostics"))
         let task = Task { try await watch(monitor, wordRoot: root.appendingPathComponent("Word"), supportLog: log, replayOutlook: { url in
-            try await restoreOutlookSession(from: url, automatic: true) { index, error in
+            try await restoreOutlookSession(from: url, authorizeOnLaunch: true) { index, error in
                 if index == 1 { XCTFail("Valid disposable draft could not be restored: " + error.localizedDescription) }
             }
         }) }

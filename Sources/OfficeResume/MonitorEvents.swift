@@ -61,7 +61,8 @@ private final class HostWindowObserver {
     }
 
     private func subscribe(_ element: AXUIElement, _ name: String) -> Bool {
-        // Hosts can omit notifications. The minute reconciliation covers gaps.
+        // Some Office builds omit individual notifications. Workspace activation
+        // and the host's other subscriptions still provide event-driven checks.
         let status = AXObserverAddNotification(observer, element, name as CFString, Unmanaged.passUnretained(handler).toOpaque())
         return status == .success || status == .notificationAlreadyRegistered || status == .notificationUnsupported
     }
@@ -92,6 +93,63 @@ private final class HostWindowObserver {
     }
 }
 
+/// Operation-scoped notifications for a batch open. There is one deadline
+/// per confirmation and no repeating timer.
+@MainActor
+final class EditorWindowArrival {
+    private var observer: HostWindowObserver?
+    private var continuation: AsyncStream<Void>.Continuation?
+    private var expiry: DispatchWorkItem?
+    private var confirmation: UUID?
+
+    init(process: NSRunningApplication) {
+        observer = HostWindowObserver(process: process, handler: HostWindowNotifications { [weak self] _ in
+            self?.continuation?.yield()
+        })
+    }
+
+    private func beginConfirmation() -> (UUID, AsyncStream<Void>) {
+        continuation?.finish()
+        expiry?.cancel()
+        let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        self.continuation = continuation
+        let expiry = DispatchWorkItem { continuation.finish() }
+        self.expiry = expiry
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2), execute: expiry)
+        let token = UUID()
+        confirmation = token
+        return (token, stream)
+    }
+
+    private func endConfirmation(_ token: UUID) {
+        guard confirmation == token else { return }
+        expiry?.cancel()
+        continuation?.finish()
+        continuation = nil
+        expiry = nil
+        confirmation = nil
+    }
+
+    nonisolated func observe<T>(_ read: () throws -> T, until ready: (T) -> Bool) async throws -> T {
+        let (token, stream) = await beginConfirmation()
+        defer { Task { @MainActor in self.endConfirmation(token) } }
+        return try await readOnOfficeEvents(stream, read: read, until: ready)
+    }
+}
+
+func readOnOfficeEvents<T>(_ events: AsyncStream<Void>, read: () throws -> T, until ready: (T) -> Bool) async throws -> T {
+    try Task.checkCancellation()
+    let initial = try read()
+    if ready(initial) { return initial }
+    for await _ in events {
+        try Task.checkCancellation()
+        let updated = try read()
+        if ready(updated) { return updated }
+    }
+    try Task.checkCancellation()
+    return try read()
+}
+
 @MainActor
 final class MonitorEvents {
     static let observedApps = Set(Office.allCases)
@@ -103,7 +161,6 @@ final class MonitorEvents {
     private var pending = Set<Office>()
     private var flush: DispatchWorkItem?
     var hasPendingLayoutFlush: Bool { flush != nil }
-    private let fallback = DispatchSource.makeTimerSource(queue: .main)
 
     init(center: NotificationCenter = NSWorkspace.shared.notificationCenter,
          runningApplication: (Office) -> NSRunningApplication? = { $0.running }) {
@@ -127,9 +184,6 @@ final class MonitorEvents {
                 }
             })
         }
-        fallback.schedule(deadline: .now() + .seconds(60), repeating: .seconds(60), leeway: .seconds(3))
-        fallback.setEventHandler { [weak self] in self?.signal(Self.observedApps) }
-        fallback.resume()
         // Attach every host before an inventory or restore for one host can delay the others.
         for app in Office.allCases {
             if let process = runningApplication(app) { observe(app, process: process) }
@@ -193,7 +247,6 @@ final class MonitorEvents {
 
     func stop() {
         for listener in listeners { center.removeObserver(listener) }
-        fallback.cancel()
         flush?.cancel()
         hosts.removeAll()
         continuation.finish()

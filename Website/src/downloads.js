@@ -43,19 +43,20 @@ export async function serveDownload(request, env, source) {
 
 export async function markDownloadInstalled(db, id) {
   await db.prepare(
-    "UPDATE downloads SET installed_at = ? WHERE id = ? AND installed_at IS NULL",
+    "UPDATE downloads SET installed_at = MAX(downloaded_at, ?) WHERE id = ? AND installed_at IS NULL",
   ).bind(Date.now(), id).run();
 }
 
-export async function markDownloadActivated(db, id, email) {
+export async function markDownloadActivated(db, id, accountID) {
   const now = Date.now();
   try {
     const download = await db.prepare(`
       UPDATE downloads
-      SET installed_at = COALESCE(installed_at, ?), activated_at = COALESCE(activated_at, ?), email = ?
-      WHERE id = ? AND (email IS NULL OR email = ?)
+      SET installed_at = COALESCE(installed_at, MAX(downloaded_at, ?1)),
+          activated_at = COALESCE(activated_at, MAX(COALESCE(installed_at, downloaded_at), ?1)), account_id = ?2
+      WHERE id = ?3 AND (account_id IS NULL OR account_id = ?2)
       RETURNING id
-    `).bind(now, now, email, id, email).first();
+    `).bind(now, accountID, id).first();
     return Boolean(download);
   } catch {
     console.warn("Could not link an Office Resume activation to its download.");
@@ -63,16 +64,16 @@ export async function markDownloadActivated(db, id, email) {
   }
 }
 
-export async function recordInstallations(db, installationID, builds, downloadIDs, email, now) {
+export async function recordInstallations(db, installationID, builds, downloadIDs, accountID, now) {
   const statements = builds.map(build => db.prepare(`
-    INSERT INTO app_installations (installation_id, build, email, recorded_at)
+    INSERT INTO installations (installation_id, build, account_id, recorded_at)
     VALUES (?, ?, ?, ?) ON CONFLICT (installation_id, build) DO NOTHING
-  `).bind(installationID, build, email, now));
+  `).bind(installationID, build, accountID, now));
   for (const downloadID of downloadIDs) {
     statements.push(db.prepare(`
-      UPDATE downloads SET installed_at = COALESCE(installed_at, ?), email = ?
-      WHERE id = ? AND (email IS NULL OR email = ?)
-    `).bind(now, email, downloadID, email));
+      UPDATE downloads SET installed_at = COALESCE(installed_at, MAX(downloaded_at, ?1)), account_id = ?2
+      WHERE id = ?3 AND (account_id IS NULL OR account_id = ?2)
+    `).bind(now, accountID, downloadID));
   }
   await db.batch(statements);
 }

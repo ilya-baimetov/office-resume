@@ -1,21 +1,28 @@
 import { LaunchCheckouts, launchCatalog, plans, subscriptionFields } from "./launch-checkouts.js";
 import { createDeviceRoutes, DeviceLoginStore, digest } from "./device-login.js";
 import { isDownloadID, markDownloadInstalled, recordInstallations } from "./downloads.js";
-import { createAdminRoutes, complimentaryAccess, isAdminPath } from "./admin.js";
+import { createAdminRoutes, isAdminPath } from "./admin.js";
+import { TRIAL_MILLIS, randomToken } from "./accounts.js";
+import { D1EntitlementStore } from "./entitlements.js";
 import { receiveIncident } from "./incidents.js";
 import { escapeHTML, renderBrandPage, siteURL } from "./brand-page.js";
+
+export { D1EntitlementStore };
 
 const JSON_HEADERS = { "content-type": "application/json", "cache-control": "no-store" };
 const HTML_HEADERS = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" };
 const SESSION_TTL_SECONDS = 90 * 24 * 60 * 60;
 const MAGIC_LINK_TTL_SECONDS = 15 * 60;
 const BILLING_ENTRY_TTL_SECONDS = 15 * 60;
-const TRIAL_LENGTH_MILLIS = 30 * 24 * 60 * 60 * 1000;
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
     headers: JSON_HEADERS,
   });
+}
+
+function privateRedirect(location, status) {
+  return new Response(null, { status, headers: { location, "cache-control": "no-store", "referrer-policy": "no-referrer" } });
 }
 
 function htmlResponse(body, status = 200) {
@@ -31,12 +38,6 @@ function parseBearerToken(request) {
     return null;
   }
   return header.slice(7).trim();
-}
-
-function randomToken() {
-  const bytes = new Uint8Array(32);
-  crypto.getRandomValues(bytes);
-  return hex(bytes.buffer);
 }
 
 function hex(buffer) {
@@ -78,7 +79,8 @@ async function parseRequestBody(request) {
   const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
 
   if (contentType.includes("application/json")) {
-    return request.json().catch(() => ({}));
+    const value = await request.json().catch(() => null);
+    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
   }
 
   if (contentType.includes("application/x-www-form-urlencoded")) {
@@ -189,8 +191,7 @@ function inactiveEntitlement(nowMillis) {
   };
 }
 
-function activeTrialEntitlement(trialStartMillis, nowMillis) {
-  const trialEndsMillis = trialStartMillis + TRIAL_LENGTH_MILLIS;
+function activeTrialEntitlement(trialEndsMillis, nowMillis) {
   const trialEndsAt = new Date(trialEndsMillis).toISOString();
   if (nowMillis >= trialEndsMillis) {
     return {
@@ -211,8 +212,9 @@ function activeTrialEntitlement(trialStartMillis, nowMillis) {
   };
 }
 
-function activeFreePassEntitlement(nowMillis, { expiresAt }) {
-  const validUntil = new Date(expiresAt ?? nowMillis + 10 * 365 * 24 * 60 * 60 * 1000).toISOString();
+function activeFreePassEntitlement(nowMillis) {
+  // The app uses this as an offline refresh deadline. The D1 grant is perpetual.
+  const validUntil = new Date(nowMillis + 86_400_000).toISOString();
   return {
     isActive: true,
     plan: "yearly",
@@ -292,7 +294,7 @@ async function sendMagicLinkEmail({ email, verifyURL, options, deviceSignIn = fa
     ? "If you confirm on another device, reopen this link on the Mac where you started sign-in. The link expires in 15 minutes and can complete one sign-in."
     : "Open this link on your Mac to sign in. It expires in 15 minutes and can only be opened once.";
   const response = await options.fetchImpl("https://api.resend.com/emails", {
-    method: "POST",
+    method: "POST", redirect: "manual", signal: AbortSignal.timeout(10000),
     headers: {
       authorization: `Bearer ${apiKey}`,
       "content-type": "application/json",
@@ -336,7 +338,7 @@ async function createStripeBillingPortalURL({ customerID, options }) {
   if (options.stripePortalConfiguration) body.set("configuration", options.stripePortalConfiguration);
 
   const response = await options.fetchImpl("https://api.stripe.com/v1/billing_portal/sessions", {
-    method: "POST",
+    method: "POST", redirect: "manual", signal: AbortSignal.timeout(10000),
     headers: {
       authorization: `Bearer ${stripeSecretKey}`,
       "content-type": "application/x-www-form-urlencoded",
@@ -349,7 +351,7 @@ async function createStripeBillingPortalURL({ customerID, options }) {
   }
 
   const payload = await response.json();
-  return typeof payload.url === "string" ? payload.url : null;
+  return typeof payload?.url === "string" ? payload.url : null;
 }
 
 function hasCheckoutConfiguration(options) {
@@ -400,7 +402,7 @@ function renderPricingPage({ entryToken, checkoutPath, offers, cancelled = false
     heading: "Upgrade Office Resume",
     wide: true,
     siteOrigin,
-    bodyHTML: `<p>Choose a plan when you are ready. Your 30-day trial requires no card and ends automatically.</p>
+    bodyHTML: `<p>Choose a plan when you are ready. Your 15-day trial requires no card and ends automatically.</p>
       <p class="caption">Payment starts at Stripe Checkout. Each launch discount is limited to 100 paid purchases per plan and one plan per verified account.</p>
       ${notice}
       <section class="plans" aria-label="Available plans">${planCards}</section>`,
@@ -433,11 +435,6 @@ function renderCheckoutReturnPage({ callbackURL, siteOrigin = "" }) {
       <div class="actions"><a class="btn btn-primary btn-block" href="${escapedURL}">Open Office Resume</a></div>`,
     footerHTML: `<a href="${termsHref}">Purchase terms</a>`,
   }));
-}
-
-function billingEntryRecordTTL(record, now) {
-  const remainingSeconds = Math.ceil((Number(record.expiresAt) - now) / 1000);
-  return Math.max(60, remainingSeconds);
 }
 
 export class InMemoryEntitlementStore {
@@ -550,363 +547,9 @@ export class InMemoryEntitlementStore {
   }
 }
 
-export class D1KVEntitlementStore {
-  constructor({ d1 = null, kv = null, now = Date.now } = {}) {
-    this.d1 = d1;
-    this.kv = kv;
-    this.now = now;
-    this.schema = null;
-  }
-
-  async ensureSchema() {
-    if (!this.d1) return;
-    if (!this.schema) this.schema = this.createSchema().catch(error => {
-      this.schema = null;
-      throw error;
-    });
-    await this.schema;
-  }
-
-  async createSchema() {
-    const schemaStatements = [
-      "CREATE TABLE IF NOT EXISTS magic_links (token TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at INTEGER NOT NULL);",
-      "CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, email TEXT NOT NULL, created_at INTEGER NOT NULL);",
-      "CREATE TABLE IF NOT EXISTS subscriptions (email TEXT PRIMARY KEY, status TEXT NOT NULL, plan TEXT NOT NULL, valid_until TEXT, trial_ends_at TEXT, customer_id TEXT);",
-      "CREATE TABLE IF NOT EXISTS trials (email TEXT PRIMARY KEY, started_at INTEGER NOT NULL);",
-      "CREATE TABLE IF NOT EXISTS billing_entries (token TEXT PRIMARY KEY, email TEXT NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);",
-      "CREATE TABLE IF NOT EXISTS device_logins (token_hash TEXT PRIMARY KEY, email TEXT NOT NULL, challenge TEXT NOT NULL, expires_at INTEGER NOT NULL, approved INTEGER NOT NULL DEFAULT 0);",
-      "CREATE TABLE IF NOT EXISTS login_limits (key TEXT PRIMARY KEY, bucket INTEGER NOT NULL, requests INTEGER NOT NULL);",
-    ];
-
-    for (const statement of schemaStatements) {
-      await this.d1.exec(statement);
-    }
-  }
-
-  async createMagicLink(email) {
-    const normalized = normalize(email);
-    const token = randomToken();
-    const expiresAt = this.now() + MAGIC_LINK_TTL_SECONDS * 1000;
-    const record = { email: normalized, expiresAt };
-
-    if (this.kv) {
-      await this.kv.put(`magic:${token}`, JSON.stringify(record), { expirationTtl: MAGIC_LINK_TTL_SECONDS });
-    }
-
-    if (this.d1) {
-      await this.ensureSchema();
-      await this.d1
-        .prepare("INSERT OR REPLACE INTO magic_links(token, email, expires_at) VALUES (?1, ?2, ?3)")
-        .bind(token, normalized, expiresAt)
-        .run();
-    }
-
-    return token;
-  }
-
-  async consumeMagicLink(token) {
-    if (this.kv) {
-      const raw = await this.kv.get(`magic:${token}`);
-      if (!raw) {
-        return null;
-      }
-      await this.kv.delete(`magic:${token}`);
-      const record = JSON.parse(raw);
-      if (record.expiresAt < this.now()) {
-        return null;
-      }
-      return normalize(record.email);
-    }
-
-    if (this.d1) {
-      await this.ensureSchema();
-      const result = await this.d1
-        .prepare("SELECT email, expires_at FROM magic_links WHERE token = ?1")
-        .bind(token)
-        .first();
-      await this.d1.prepare("DELETE FROM magic_links WHERE token = ?1").bind(token).run();
-      if (!result) {
-        return null;
-      }
-      if (result.expires_at < this.now()) {
-        return null;
-      }
-      return normalize(result.email);
-    }
-
-    return null;
-  }
-
-  async createSession(email) {
-    const normalized = normalize(email);
-    const token = randomToken();
-    const createdAt = this.now();
-    const record = { email: normalized, createdAt };
-
-    if (this.kv) {
-      await this.kv.put(`session:${token}`, JSON.stringify(record), { expirationTtl: SESSION_TTL_SECONDS });
-    }
-
-    if (this.d1) {
-      await this.ensureSchema();
-      await this.d1
-        .prepare("INSERT OR REPLACE INTO sessions(token, email, created_at) VALUES (?1, ?2, ?3)")
-        .bind(token, normalized, createdAt)
-        .run();
-    }
-
-    return token;
-  }
-
-  async sessionByToken(token) {
-    if (!this.d1 && this.kv) {
-      const raw = await this.kv.get(`session:${token}`);
-      if (!raw) {
-        return null;
-      }
-      const record = JSON.parse(raw);
-      if (record.createdAt + SESSION_TTL_SECONDS * 1000 < this.now()) {
-        await this.kv.delete(`session:${token}`);
-        return null;
-      }
-      return { email: normalize(record.email), createdAt: Number(record.createdAt) };
-    }
-
-    if (this.d1) {
-      await this.ensureSchema();
-      const row = await this.d1
-        .prepare("SELECT email, created_at FROM sessions WHERE token = ?1")
-        .bind(token)
-        .first();
-      if (!row) {
-        return null;
-      }
-      const createdAt = Number(row.created_at ?? this.now());
-      if (createdAt + SESSION_TTL_SECONDS * 1000 < this.now()) {
-        await this.d1.prepare("DELETE FROM sessions WHERE token = ?1").bind(token).run();
-        return null;
-      }
-      return {
-        email: normalize(row.email),
-        createdAt,
-      };
-    }
-
-    return null;
-  }
-
-  async upsertSubscription(email, subscription, stripeID) {
-    const normalized = normalize(email);
-    const payload = {
-      status: subscription.status ?? "inactive",
-      plan: subscription.plan ?? "monthly",
-      validUntil: subscription.validUntil ?? null,
-      trialEndsAt: subscription.trialEndsAt ?? null,
-      customerID: subscription.customerID ?? null,
-    };
-
-    if (!this.d1 && this.kv) {
-      await this.kv.put(`sub:${normalized}`, JSON.stringify(payload));
-    }
-
-    if (this.d1) {
-      await this.ensureSchema();
-      const args = [normalized, payload.status, payload.plan, payload.validUntil, payload.trialEndsAt, payload.customerID];
-      // Evaluate the latest purchase in this write transaction. A newer checkout can
-      // finish between webhook validation and this statement.
-      let condition = "WHERE 1";
-      if (stripeID !== undefined) {
-        args.push(stripeID);
-        condition = `WHERE COALESCE((SELECT stripe_subscription_id FROM launch_checkouts
-          WHERE email=?1 AND plan!='lifetime' AND state='paid' ORDER BY paid_at DESC, rowid DESC LIMIT 1),?7)=?7`;
-      }
-      await this.d1
-        .prepare(
-          `
-          INSERT INTO subscriptions(email, status, plan, valid_until, trial_ends_at, customer_id)
-          SELECT ?1, ?2, ?3, ?4, ?5, ?6 ${condition}
-          ON CONFLICT(email) DO UPDATE SET
-            status = excluded.status,
-            plan = excluded.plan,
-            valid_until = excluded.valid_until,
-            trial_ends_at = excluded.trial_ends_at,
-            customer_id = excluded.customer_id
-          `,
-        )
-        .bind(...args)
-        .run();
-    }
-  }
-
-  async subscriptionByEmail(email) {
-    const normalized = normalize(email);
-    if (!this.d1 && this.kv) {
-      const raw = await this.kv.get(`sub:${normalized}`);
-      if (!raw) {
-        return null;
-      }
-      return JSON.parse(raw);
-    }
-
-    if (this.d1) {
-      await this.ensureSchema();
-      const row = await this.d1
-        .prepare("SELECT status, plan, valid_until, trial_ends_at, customer_id FROM subscriptions WHERE email = ?1")
-        .bind(normalized)
-        .first();
-      if (!row) {
-        return null;
-      }
-      return {
-        status: row.status,
-        plan: row.plan,
-        validUntil: row.valid_until ?? null,
-        trialEndsAt: row.trial_ends_at ?? null,
-        customerID: row.customer_id ?? null,
-      };
-    }
-
-    return null;
-  }
-
-  async ensureTrialStart(email) {
-    const normalized = normalize(email);
-    if (this.d1) {
-      await this.ensureSchema();
-      const row = await this.d1.prepare(
-        "INSERT INTO trials (email, started_at) VALUES (?1, ?2) " +
-        "ON CONFLICT(email) DO UPDATE SET started_at = trials.started_at RETURNING started_at"
-      ).bind(normalized, this.now()).first();
-      return Number(row.started_at);
-    }
-    const existing = await this.trialStartByEmail(email);
-    if (existing !== null) return existing;
-    const startedAt = this.now();
-    await this.kv?.put(`trial:${normalized}`, JSON.stringify({ startedAt }));
-    return startedAt;
-  }
-
-  async trialStartByEmail(email) {
-    const normalized = normalize(email);
-    if (this.kv) {
-      const raw = await this.kv.get(`trial:${normalized}`);
-      if (raw) {
-        return Number(JSON.parse(raw).startedAt);
-      }
-    }
-
-    if (this.d1) {
-      await this.ensureSchema();
-      const row = await this.d1
-        .prepare("SELECT started_at FROM trials WHERE email = ?1")
-        .bind(normalized)
-        .first();
-      if (row) {
-        return Number(row.started_at);
-      }
-    }
-
-    return null;
-  }
-
-  async createBillingEntry(email) {
-    const normalized = normalize(email);
-    const token = randomToken();
-    const expiresAt = this.now() + BILLING_ENTRY_TTL_SECONDS * 1000;
-    const record = { email: normalized, expiresAt, usedAt: null };
-
-    if (this.kv) {
-      await this.kv.put(`billing:${token}`, JSON.stringify(record), { expirationTtl: BILLING_ENTRY_TTL_SECONDS });
-    }
-
-    if (this.d1) {
-      await this.ensureSchema();
-      await this.d1
-        .prepare("INSERT OR REPLACE INTO billing_entries(token, email, expires_at, used_at) VALUES (?1, ?2, ?3, NULL)")
-        .bind(token, normalized, expiresAt)
-        .run();
-    }
-
-    return token;
-  }
-
-  async billingEntryByToken(token, { allowUsed = false } = {}) {
-    if (this.kv) {
-      const raw = await this.kv.get(`billing:${token}`);
-      if (!raw) {
-        return null;
-      }
-      const record = JSON.parse(raw);
-      if (Number(record.expiresAt) < this.now()) {
-        await this.kv.delete(`billing:${token}`);
-        return null;
-      }
-      if (record.usedAt && !allowUsed) {
-        return null;
-      }
-      return {
-        email: normalize(record.email),
-        expiresAt: Number(record.expiresAt),
-        usedAt: record.usedAt ? Number(record.usedAt) : null,
-      };
-    }
-
-    if (this.d1) {
-      await this.ensureSchema();
-      const row = await this.d1
-        .prepare("SELECT email, expires_at, used_at FROM billing_entries WHERE token = ?1")
-        .bind(token)
-        .first();
-      if (!row) {
-        return null;
-      }
-      const expiresAt = Number(row.expires_at);
-      if (expiresAt < this.now()) {
-        await this.d1.prepare("DELETE FROM billing_entries WHERE token = ?1").bind(token).run();
-        return null;
-      }
-      const usedAt = row.used_at == null ? null : Number(row.used_at);
-      if (usedAt && !allowUsed) {
-        return null;
-      }
-      return {
-        email: normalize(row.email),
-        expiresAt,
-        usedAt,
-      };
-    }
-
-    return null;
-  }
-
-  async markBillingEntryUsed(token) {
-    const usedAt = this.now();
-    if (this.d1) {
-      await this.ensureSchema();
-      const row = await this.d1.prepare(
-        "UPDATE billing_entries SET used_at = ?2 WHERE token = ?1 AND used_at IS NULL AND expires_at > ?2 RETURNING token"
-      ).bind(token, usedAt).first();
-      if (!row) return false;
-    }
-    if (this.kv) {
-      const record = await this.billingEntryByToken(token);
-      if (!record) return Boolean(this.d1);
-      await this.kv.put(`billing:${token}`, JSON.stringify({ ...record, usedAt }), {
-        expirationTtl: billingEntryRecordTTL(record, this.now()),
-      });
-      return true;
-    }
-    return Boolean(this.d1);
-  }
-}
-
 function createStoreFromEnvironment(env, options) {
   const d1 = options.d1 ?? env?.ENTITLEMENTS_DB ?? env?.DB ?? null;
-  const kv = options.kv ?? env?.ENTITLEMENTS_KV ?? env?.KV ?? null;
-  if (d1 || kv) {
-    return new D1KVEntitlementStore({ d1, kv, now: options.now ?? Date.now });
-  }
-  return new InMemoryEntitlementStore(options.now ?? Date.now);
+  return d1 ? new D1EntitlementStore({ d1, now: options.now ?? Date.now }) : new InMemoryEntitlementStore(options.now ?? Date.now);
 }
 
 export function createApp(store = null, options = {}) {
@@ -923,10 +566,7 @@ export function createApp(store = null, options = {}) {
     ? parsedToleranceSeconds
     : 300;
 
-  const freePassEmails = new Set([
-    ...csvSet(options.freePassEmails ?? ""),
-    ...csvSet(options.env?.FREE_PASS_EMAILS ?? ""),
-  ]);
+  const freePassEmails = csvSet(options.freePassEmails ?? "");
 
   const resolvedOptions = {
     nowMillis,
@@ -956,6 +596,7 @@ export function createApp(store = null, options = {}) {
   let deviceRoutes;
   let deviceStore;
   let adminRoutes;
+  const hasComplimentary = email => resolvedStore.d1 ? resolvedStore.complimentary(email) : freePassEmails.has(email);
 
   async function ensureSession(request) {
     const sessionToken = parseBearerToken(request);
@@ -982,7 +623,7 @@ export function createApp(store = null, options = {}) {
     if (isAdminPath(path)) {
       const settings = options.env ?? env;
       adminRoutes ??= createAdminRoutes({
-        db: resolvedStore.d1, legacyEmails: freePassEmails, origin: options.adminOrigin ?? "https://officeresume.com",
+        db: resolvedStore.d1, origin: options.adminOrigin ?? "https://officeresume.com",
         clientID: settings.ADMIN_GOOGLE_CLIENT_ID, clientSecret: settings.ADMIN_GOOGLE_CLIENT_SECRET,
         helpers: { nowMillis, fetchImpl, escapeHTML, normalize, parseRequestBody, randomToken, timingSafeEqual, digest },
       });
@@ -993,13 +634,12 @@ export function createApp(store = null, options = {}) {
       try {
         const account = request.headers.has("Authorization") ? await ensureSession(request) : {};
         if (account.error) return account.error;
-        await resolvedStore.ensureSchema?.();
         deviceStore ??= new DeviceLoginStore(resolvedStore.d1, nowMillis);
         const ip = request.headers.get("CF-Connecting-IP") ?? "local";
         if (!await deviceStore.limit(await digest("support-report-ip:" + ip), 8)) {
           return jsonResponse({ error: "Try again later." }, 429);
         }
-        return await receiveIncident(request, { db: resolvedStore.d1, email: account.session?.email ?? null,
+        return await receiveIncident(request, { db: resolvedStore.d1, accountID: account.session?.id ?? null,
           now: nowMillis(), json: jsonResponse });
       } catch {
         console.error("Office Resume incident submission failed.");
@@ -1029,7 +669,7 @@ export function createApp(store = null, options = {}) {
       try {
         const ids = new Set(downloadIDs);
         if (downloadID) ids.add(downloadID);
-        await recordInstallations(resolvedStore.d1, installationID, [...new Set(builds)], ids, auth.session.email, nowMillis());
+        await recordInstallations(resolvedStore.d1, installationID, [...new Set(builds)], ids, auth.session.id, nowMillis());
       } catch {
         return jsonResponse({ error: "Installation status temporarily unavailable." }, 503);
       }
@@ -1037,7 +677,6 @@ export function createApp(store = null, options = {}) {
     }
     if (path.startsWith("/auth/device/")) {
       // The production handler shares the existing D1 identity and trial tables.
-      await resolvedStore.ensureSchema?.();
       deviceStore ??= new DeviceLoginStore(resolvedStore.d1, nowMillis);
       deviceRoutes ??= createDeviceRoutes({
         store: () => resolvedStore,
@@ -1056,7 +695,6 @@ export function createApp(store = null, options = {}) {
       if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
         return jsonResponse({ error: "A valid email is required." }, 400);
       }
-      await resolvedStore.ensureSchema?.();
       deviceStore ??= new DeviceLoginStore(resolvedStore.d1, nowMillis);
       const allowedEmail = await deviceStore.limit(await digest("email:" + email), 3);
       const allowedIP = await deviceStore.limit(await digest("IP:" + (request.headers.get("CF-Connecting-IP") ?? "local")), 18);
@@ -1072,50 +710,61 @@ export function createApp(store = null, options = {}) {
           verifyURL: verifyURL.toString(),
           options: { ...resolvedOptions, fetchImpl },
         });
-      } catch (error) {
-        return jsonResponse({ error: error.message || "failed to send email" }, 500);
+      } catch {
+        return jsonResponse({ error: "Sign-in email is temporarily unavailable." }, 503);
       }
 
       return jsonResponse({ ok: true }, 202);
     }
 
-    if (request.method === "GET" && path === "/auth/verify") {
-      const token = (url.searchParams.get("token") ?? "").trim();
-      if (!token) {
-        return jsonResponse({ error: "token is required" }, 400);
-      }
-
-      const email = await resolvedStore.consumeMagicLink(token);
-      if (!email) {
+    if (path === "/auth/verify" && ["GET", "POST"].includes(request.method)) {
+      const token = request.method === "GET" ? url.searchParams.get("token") : (await parseRequestBody(request)).token;
+      if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) {
         return jsonResponse({ error: "invalid token" }, 401);
       }
-
-      const sessionToken = await resolvedStore.createSession(email);
-      await resolvedStore.ensureTrialStart(email);
-      const redirectURL = callbackURLForSession(email, sessionToken, resolvedOptions);
-      return Response.redirect(redirectURL, 302);
+      if (request.method === "GET") {
+        return htmlResponse(renderBrandPage({
+          title: "Confirm your sign-in", heading: "Confirm your sign-in", siteOrigin: resolvedOptions.siteOrigin,
+          bodyHTML: `<form method="post" action="${escapeHTML(apiPath(path, resolvedOptions))}"><input type="hidden" name="token" value="${token}"><button class="btn btn-primary" type="submit">Confirm email</button></form>`,
+        }));
+      }
+      let result;
+      if (resolvedStore.d1) {
+        result = await resolvedStore.exchangeMagicLink(token);
+      } else {
+        const email = await resolvedStore.consumeMagicLink(token);
+        if (email) {
+          await resolvedStore.ensureTrialStart(email);
+          result = { email, sessionToken: await resolvedStore.createSession(email) };
+        }
+      }
+      if (!result) return jsonResponse({ error: "invalid token" }, 401);
+      return privateRedirect(callbackURLForSession(result.email, result.sessionToken, resolvedOptions), 302);
     }
 
     if (request.method === "GET" && path === "/entitlements/current") {
-      const authResult = await ensureSession(request);
-      if (authResult.error) {
-        return authResult.error;
+      const now = nowMillis();
+      if (resolvedStore.d1) {
+        const token = parseBearerToken(request);
+        if (!token) return jsonResponse({ error: "missing bearer token" }, 401);
+        const access = await resolvedStore.accessByToken(token);
+        if (!access) return jsonResponse({ error: "invalid session" }, 401);
+        const coverage = access.updatesUntil ? { updatesUntil: access.updatesUntil } : {};
+        if (access.complimentary) return jsonResponse({ ...activeFreePassEntitlement(now), ...coverage });
+        const paid = subscriptionToEntitlement(access.subscription, now);
+        if (paid.isActive) return jsonResponse({ ...paid, ...coverage });
+        if (access.updatesUntil) return jsonResponse(lifetimeEntitlement(now, coverage, request));
+        return jsonResponse(access.trialEndsAt === null ? inactiveEntitlement(now) : activeTrialEntitlement(access.trialEndsAt, now));
       }
 
-      const email = normalize(authResult.session.email);
-      const now = nowMillis();
-      const lifetime = await launch.lifetime(email);
-      const coverage = lifetime ? { updatesUntil: lifetime.updates_until } : {};
-      const grant = await complimentaryAccess(resolvedStore.d1, email, freePassEmails, now);
-      if (grant) return jsonResponse({ ...activeFreePassEntitlement(now, grant), ...coverage });
-
-      const subscription = await resolvedStore.subscriptionByEmail(email);
-      const paid = subscriptionToEntitlement(subscription, now);
-      if (paid.isActive) return jsonResponse({ ...paid, ...coverage });
-      if (lifetime) return jsonResponse(lifetimeEntitlement(now, coverage, request));
-
+      const authResult = await ensureSession(request);
+      if (authResult.error) return authResult.error;
+      const email = authResult.session.email;
+      if (await hasComplimentary(email)) return jsonResponse(activeFreePassEntitlement(now));
+      const paid = subscriptionToEntitlement(await resolvedStore.subscriptionByEmail(email), now);
+      if (paid.isActive) return jsonResponse(paid);
       const trialStart = await resolvedStore.ensureTrialStart(email);
-      return jsonResponse(activeTrialEntitlement(trialStart, nowMillis()), 200);
+      return jsonResponse(activeTrialEntitlement(trialStart + TRIAL_MILLIS, now));
     }
 
     if (request.method === "GET" && path === "/billing/intro-offer") {
@@ -1148,14 +797,14 @@ export function createApp(store = null, options = {}) {
             if (portalURL) {
               return jsonResponse({ kind: "manageSubscription", title: "Manage Subscription", url: portalURL }, 200);
             }
-          } catch (error) {
-            return jsonResponse({ error: error.message || "billing portal unavailable" }, 500);
+          } catch {
+            return jsonResponse({ error: "Billing portal is temporarily unavailable." }, 503);
           }
         }
         return new Response(null, { status: 204 });
       }
 
-      if (await complimentaryAccess(resolvedStore.d1, email, freePassEmails, nowMillis())) {
+      if (await hasComplimentary(email)) {
         return new Response(null, { status: 204 });
       }
 
@@ -1211,7 +860,7 @@ export function createApp(store = null, options = {}) {
 
     if (request.method === "POST" && path === "/billing/checkout") {
       const body = await parseRequestBody(request);
-      const entryToken = String(body.entry ?? "").trim();
+      const entryToken = typeof body.entry === "string" ? body.entry.trim() : "";
       const plan = normalize(body.plan);
       const wantsIntro = body.offer === "intro";
       if (!entryToken || !Object.hasOwn(plans, plan) || (body.offer && !wantsIntro)) {
@@ -1222,7 +871,7 @@ export function createApp(store = null, options = {}) {
         });
       }
 
-      const entryRecord = await resolvedStore.billingEntryByToken(entryToken);
+      const entryRecord = await resolvedStore.billingEntryByToken(entryToken, { allowUsed: Boolean(launch.db) });
       if (!entryRecord) {
         return failure({
           title: "Checkout link expired",
@@ -1232,7 +881,7 @@ export function createApp(store = null, options = {}) {
       }
 
       const email = normalize(entryRecord.email);
-      if (await complimentaryAccess(resolvedStore.d1, email, freePassEmails, nowMillis())) {
+      if (await hasComplimentary(email)) {
         return failure({
           title: "Subscription not required",
           message: "This account already has free-pass access.",
@@ -1253,7 +902,7 @@ export function createApp(store = null, options = {}) {
         return failure({ title: "Lifetime license already owned", message: "Return to Office Resume to see your update coverage.", status: 409 });
       }
 
-      if (!(await resolvedStore.markBillingEntryUsed(entryToken))) {
+      if (!launch.db && !(await resolvedStore.markBillingEntryUsed(entryToken))) {
         return failure({
           title: "Checkout already opened",
           message: "Use the open Checkout tab or request a new link from Office Resume.",
@@ -1269,22 +918,16 @@ export function createApp(store = null, options = {}) {
         if (resolvedOptions.checkoutSessionFactory) {
           checkoutURL = await resolvedOptions.checkoutSessionFactory({ email, plan, successURL: successURL.toString(), cancelURL: cancelURL.toString() });
         } else {
-          const hold = await launch.reserve(entryToken, email, plan, wantsIntro);
+          const hold = await launch.reserve(entryRecord, plan, wantsIntro);
           if (!hold) return failure({ title: "Checkout unavailable",
             message: "An existing checkout or a change in availability prevents this purchase. Finish or cancel any open checkout, then check pricing again.", status: 409 });
-          try {
-            checkoutURL = await launch.createSession(hold, successURL.toString(), cancelURL.toString());
-          } catch (error) {
-            // No Checkout URL has been sent to the buyer.
-            await launch.release(entryToken);
-            throw error;
-          }
+          checkoutURL = await launch.createSession(hold, successURL.toString(), cancelURL.toString());
         }
-      } catch (error) {
+      } catch {
         return failure({
           title: "Checkout unavailable",
           message: wantsIntro ? "The introductory price could not be applied. Return to Office Resume and choose a plan again." :
-            error.message || "Stripe Checkout is unavailable right now.",
+            "Stripe Checkout is unavailable right now.",
           status: 503,
         });
       }
@@ -1297,7 +940,7 @@ export function createApp(store = null, options = {}) {
         });
       }
 
-      return Response.redirect(checkoutURL, 303);
+      return privateRedirect(checkoutURL, 303);
     }
 
     if (request.method === "GET" && path === "/billing/checkout/success") {
@@ -1315,28 +958,27 @@ export function createApp(store = null, options = {}) {
         });
       }
 
-      const entryRecord = await resolvedStore.billingEntryByToken(entryToken, { allowUsed: true });
-      const reservation = launch.db && await launch.byEntry(entryToken);
-      let email = entryRecord?.email;
-      if (reservation?.state === "reserved") {
+      let replacementEntry;
+      if (launch.db) {
+        const row = await resolvedStore.billingEntryByToken(entryToken, { allowUsed: true, forCancel: true });
         try {
-          const closed = await launch.cancel(reservation);
-          // The original handoff expires before Stripe Checkout. Its cancel link can
-          // replace the entry only after the still-current bound Checkout is closed.
-          if (closed && reservation.expires_at > nowMillis()) email = reservation.email;
-          if (!closed) email = null;
+          if (row && row.reservation_expires_at > nowMillis() && await launch.cancel(row)) {
+            replacementEntry = await resolvedStore.replaceBillingEntry(row.id);
+          }
         } catch {
           return failure({ title: "Checkout could not be closed", message: "Return to your Checkout tab or try again shortly.", status: 503 });
         }
+      } else {
+        const row = await resolvedStore.billingEntryByToken(entryToken, { allowUsed: true });
+        if (row?.usedAt) replacementEntry = await resolvedStore.createBillingEntry(row.email);
       }
-      if (!email || reservation?.state === "paid") {
+      if (!replacementEntry) {
         return failure({ title: "Return to Office Resume", message: "Open Account to check your access or choose a plan again.", status: 200 });
       }
-      const replacementEntry = await resolvedStore.createBillingEntry(email);
       const pricingURL = apiURL("/billing/pricing", url.origin, resolvedOptions);
       pricingURL.searchParams.set("entry", replacementEntry);
       pricingURL.searchParams.set("cancelled", "1");
-      return Response.redirect(pricingURL.toString(), 302);
+      return privateRedirect(pricingURL.toString(), 302);
     }
 
     if (request.method === "POST" && path === "/webhooks/stripe") {
@@ -1360,46 +1002,28 @@ export function createApp(store = null, options = {}) {
         return jsonResponse({ error: "invalid webhook payload" }, 400);
       }
 
-      if (["checkout.session.completed", "checkout.session.expired"].includes(event.type)) {
+      const object = event.data?.object ?? {};
+      if (launch.db) {
         try {
-          await launch.webhook(event);
+          if (["checkout.session.completed", "checkout.session.expired", "checkout.session.async_payment_succeeded",
+               "checkout.session.async_payment_failed"].includes(event.type)) {
+            await launch.webhook(event);
+          } else if (event.type.startsWith("customer.subscription.")) {
+            await launch.subscriptionWebhook(object);
+          } else if (["charge.refunded", "charge.dispute.created", "charge.dispute.updated", "charge.dispute.closed"].includes(event.type)) {
+            await launch.paymentAdjustment(event);
+          }
         } catch {
-          console.error("Could not verify or record Office Resume Checkout.");
-          return jsonResponse({ error: "Checkout verification temporarily unavailable." }, 503);
+          console.error("Office Resume could not reconcile a Stripe event.", event.type, event.id ?? "");
+          return jsonResponse({ error: "Payment verification temporarily unavailable." }, 503);
         }
-      }
-
-      if (event.type.startsWith("customer.subscription.")) {
-        let object = event.data?.object ?? {};
-        const legacy = { monthly: resolvedOptions.stripePriceMonthly, yearly: resolvedOptions.stripePriceYearly };
-        const prices = Object.fromEntries(Object.entries(legacy).filter(([, id]) => id).map(([plan, id]) => [id, plan]));
-        for (const plan of ["monthly", "yearly"]) {
-          const id = resolvedOptions.catalog[plan].price;
-          if (id) prices[id] = plan;
-        }
-        const matchingPrice = sub => sub.items?.data?.map(item => item.price?.id).find(id => Object.hasOwn(prices, id));
-        if (!matchingPrice(object)) return jsonResponse({ received: true });
-        if (resolvedOptions.stripeSecretKey && /^sub_[A-Za-z0-9_]+$/.test(object.id ?? "")) {
-          const current = await fetchImpl(`https://api.stripe.com/v1/subscriptions/${object.id}`, {
-            headers: { authorization: `Bearer ${resolvedOptions.stripeSecretKey}` },
-          });
-          if (!current.ok) return jsonResponse({ error: "Subscription status temporarily unavailable." }, 503);
-          object = await current.json();
-        }
-        const price = matchingPrice(object);
-        if (!price) return jsonResponse({ received: true });
-        const plan = prices[price];
-        let email = extractCustomerEmail(object);
-        if (price === resolvedOptions.catalog[plan].price) {
-          const token = object.metadata?.office_resume_checkout;
-          const purchase = token && launch.db && await launch.byEntry(token);
-          if (!purchase || purchase.state !== "paid" || purchase.stripe_subscription_id !== object.id ||
-              purchase.price_id !== price) return jsonResponse({ received: true });
-          email = purchase.email;
-        }
-        if (email) {
-          await resolvedStore.upsertSubscription(email, subscriptionFields(plan, price, object), object.id || "");
-        }
+      } else if (event.type.startsWith("customer.subscription.")) {
+        const prices = new Map([
+          [resolvedOptions.stripePriceMonthly, "monthly"], [resolvedOptions.stripePriceYearly, "yearly"],
+        ].filter(([price]) => price));
+        const price = object.items?.data?.map(item => item.price?.id).find(id => prices.has(id));
+        const email = extractCustomerEmail(object);
+        if (price && email) await resolvedStore.upsertSubscription(email, subscriptionFields(prices.get(price), price, object));
       }
 
       return jsonResponse({ received: true }, 200);
@@ -1411,9 +1035,6 @@ export function createApp(store = null, options = {}) {
 
 export default {
   async fetch(request, env, context) {
-    if (!globalThis.__officeResumeWorkerApp) {
-      globalThis.__officeResumeWorkerApp = createApp(null, { env });
-    }
-    return globalThis.__officeResumeWorkerApp(request, env, context);
+    return createApp(null, { env })(request, env, context);
   },
 };

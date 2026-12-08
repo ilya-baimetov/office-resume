@@ -311,6 +311,7 @@ final class OutlookSessionTests: XCTestCase {
             inspectLive: { ([["kind": "draftText", "subject": "Proposal", "title": "Proposal • Work"]], [1]) },
             currentWindows: { [1] },
             isDraftSaved: { _, _ in true },
+            recheckContents: { _, _ in },
             writeFinal: { finalized = $0 }
         )
         XCTAssertEqual(finalized?.count, 1)
@@ -324,6 +325,7 @@ final class OutlookSessionTests: XCTestCase {
             inspectLive: { ([["kind": "draftText", "subject": "Proposal", "title": "Proposal • Work"]], [1]) },
             currentWindows: { [1] },
             isDraftSaved: { _, _ in true },
+            recheckContents: { _, _ in },
             writeFinal: { finalized = $0 }
         ))
         XCTAssertNil(finalized)
@@ -347,20 +349,57 @@ final class OutlookSessionTests: XCTestCase {
 
     }
 
-    func testFolderSelectionOnlyWritesOnceAndRequiresCurrentSidebar() throws {
+    func testFolderSelectionWritesOnceAndReadsAgainOnlyAfterAChangeOrDeadline() throws {
         let path = ["Work", "Inbox"]
         var writes = 0
         for observed in [nil, ["Work", "Archive"]] as [[String]?] {
-            XCTAssertThrowsError(try selectOutlookFolder(path, select: { writes += 1; return true },
-                                                       selectedPath: { observed }, timeout: 0))
+            XCTAssertThrowsError(try selectOutlookFolder(path, beforeSelection: {}, select: { writes += 1; return true },
+                selectedPath: { observed }, waitForChange: { _ in XCTFail("Zero deadline"); return false }, timeout: 0))
         }
-        var reads = 0
-        try selectOutlookFolder(path, select: { writes += 1; return true }, selectedPath: {
+
+        var reads = 0, changes = 0
+        try selectOutlookFolder(path, beforeSelection: {}, select: { writes += 1; return true }, selectedPath: {
             reads += 1
-            return reads == 2 ? path : nil
-        })
+            if reads == 1 { throw Failure("Sidebar is being rebuilt") }
+            return path
+        }, waitForChange: { _ in changes += 1; return true })
         XCTAssertEqual(writes, 3)
         XCTAssertEqual(reads, 2)
+        XCTAssertEqual(changes, 1)
+
+        reads = 0
+        try selectOutlookFolder(path, beforeSelection: {}, select: { writes += 1; return true }, selectedPath: {
+            reads += 1
+            return reads == 2 ? path : nil
+        }, waitForChange: { _ in false })
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(writes, 4)
+    }
+
+    func testFolderRestoreReusesMailAndCalendarAndFallsBackAfterTransientWindowRead() throws {
+        let mail: OutlookEntry = ["kind": "mainWindow", "view": "mail view", "title": "Inbox", "bounds": bounds]
+        let calendar: OutlookEntry = ["kind": "mainWindow", "view": "calendar view", "title": "Calendar", "bounds": bounds]
+        let keys = [1: try XCTUnwrap(OutlookWindowKey(mail)), 2: try XCTUnwrap(OutlookWindowKey(calendar))]
+        let cached = try resolveOutlookFolderTarget(for: mail, saved: [mail], cached: [mail, calendar],
+            liveWindows: { [2, 1] }, freshInventory: { XCTFail("Cache was usable"); return [] }, key: { keys[$0] })
+        XCTAssertEqual(cached.window, 1)
+
+        var reads = 0, fresh = 0
+        let fallback = try resolveOutlookFolderTarget(for: mail, saved: [mail], cached: [mail, calendar],
+            liveWindows: {
+                reads += 1
+                if reads == 1 { throw Failure("Transient Accessibility window read") }
+                return [2, 1]
+            }, freshInventory: { fresh += 1; return [mail, calendar] }, key: { keys[$0] })
+        XCTAssertEqual(fallback.window, 1)
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(fresh, 1)
+
+        var writes = 0
+        XCTAssertThrowsError(try selectOutlookFolder(["Inbox"], beforeSelection: {
+            try verifyUnchangedOutlookWindows(initial: fallback.inventory, current: [2, 1, 3])
+        }, select: { writes += 1; return true }, selectedPath: { ["Inbox"] }, waitForChange: { _ in false }))
+        XCTAssertEqual(writes, 0)
     }
 
     func testQuitWithholdsCheckpointWhenWindowOpensDuringLastDraftRead() {
@@ -371,7 +410,7 @@ final class OutlookSessionTests: XCTestCase {
             inspectLive: { (entries, windows) }, currentWindows: { windows }, isDraftSaved: { _, _ in
                 windows.append(2)
                 return true
-            }, writeFinal: { _ in published = true })) { error in
+            }, recheckContents: { _, _ in }, writeFinal: { _ in published = true })) { error in
                 XCTAssertTrue(error.localizedDescription.contains("window opened or closed"))
             }
         XCTAssertFalse(published)
@@ -382,9 +421,33 @@ final class OutlookSessionTests: XCTestCase {
         var windows = [1], reads = 0
         let verifyBeforeTermination = try validateOutlookBeforeQuit(saved: rows, verifyMailbox: { _ in XCTFail() },
             inspectLive: { (rows, windows) }, currentWindows: { reads += 1; return windows },
-            isDraftSaved: { _, _ in XCTFail(); return false }, writeFinal: { _ in windows.append(2) })
-        XCTAssertThrowsError(try verifyBeforeTermination())
+            isDraftSaved: { _, _ in XCTFail(); return false }, recheckContents: { _, _ in },
+            writeFinal: { _ in windows.append(2) })
+        XCTAssertThrowsError(try requestPlannedQuit(verify: verifyBeforeTermination,
+                                                   terminate: { XCTFail("Unexpected termination"); return true },
+                                                   startExitTimeout: { XCTFail("Unexpected timer") }))
         XCTAssertEqual(reads, 2)
+    }
+
+    func testQuitWithholdsTerminationWhenTheDraftChangesDuringTheWrite() throws {
+        let draft: OutlookEntry = ["kind": "draftText", "subject": "Draft", "bodyText": "original",
+                                   "title": "Draft • Work", "accountLabel": "Work", "verifiedInDrafts": true]
+        var body = "original"
+        let verify = try validateOutlookBeforeQuit(saved: [draft], verifyMailbox: { _ in },
+            inspectLive: { ([draft], [1]) }, currentWindows: { [1] }, isDraftSaved: { _, _ in true },
+            recheckContents: { entries, _ in
+                try verifyOutlookDraftUnchanged(entries[0], fields: ["subject": "Draft", "bodyText": body])
+            }, writeFinal: { _ in body = "edited" })
+        XCTAssertThrowsError(try requestPlannedQuit(verify: verify, terminate: {
+            XCTFail("Changed draft must remain open"); return true
+        }, startExitTimeout: { XCTFail("Unexpected timer") }))
+
+        body = "original"
+        var steps = [String]()
+        XCTAssertTrue(try requestPlannedQuit(verify: { try verify(); steps.append("verified") },
+                                            terminate: { steps.append("quit"); return true },
+                                            startExitTimeout: { steps.append("timer") }))
+        XCTAssertEqual(steps, ["verified", "quit", "timer"])
     }
 
     func testFolderInventoryUsesOnlyTypedMainWindowsAndPropagatesAnUnreadableView() throws {
@@ -396,6 +459,7 @@ final class OutlookSessionTests: XCTestCase {
             let fail = true, count = 0;
             const mail = {name: () => 'Inbox', bounds: () => ({}), view: () => 'mail view'};
             const second = {view() { if (fail) throw Error('unreadable'); return 'mail view'; }};
+            const calendar = {view: () => 'calendar view', name() { throw Error('unreadable title'); }};
             const app = {mainWindows() { count++; return [mail, second]; }};
             const state = {version: 1, windows: [{kind: 'draftText', folderPath: ['Inbox']}]};
             """)
@@ -404,6 +468,8 @@ final class OutlookSessionTests: XCTestCase {
         XCTAssertEqual(js.evaluateScript("try { mailFolderWindows(app); false } catch (e) { true }")?.toBool(), true)
         XCTAssertEqual(js.evaluateScript("fail=false; mailFolderWindows(app).length")?.toInt32(), 0)
         XCTAssertEqual(js.evaluateScript("mailFolderWindows({mainWindows:()=>[mail]})[0].title")?.toString(), "Inbox")
+        XCTAssertEqual(js.evaluateScript("mailFolderWindows({mainWindows:()=>[mail,calendar]})[1].view")?.toString(),
+                       "calendar view")
         XCTAssertNil(js.exception)
     }
 
@@ -591,8 +657,8 @@ final class OutlookSessionTests: XCTestCase {
               drafts.allSatisfy({ $0["verifiedInDrafts"] as? Bool == true }) else {
             throw Failure("An unexpected Outlook item is open.")
         }
-        try validateOutlookBeforeQuit(at: capture)
-        guard process.terminate() else { throw Failure("Outlook declined to exit.") }
+        let verify = try validateOutlookBeforeQuit(at: capture)
+        guard try requestPlannedQuit(verify: verify, terminate: { process.terminate() }, startExitTimeout: {}) else { throw Failure("Outlook declined to exit.") }
         for _ in 0..<100 where !process.isTerminated { try await Task.sleep(nanoseconds: 100_000_000) }
         guard process.isTerminated else { throw Failure("Outlook remained open.") }
         try await restoreOutlookSession(from: capture)

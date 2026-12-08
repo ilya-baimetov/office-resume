@@ -7,17 +7,11 @@ private struct EditorInstance: Codable, Equatable {
     let launch: Date
 
     init(_ app: Office) throws {
-        // Launch Services may transiently omit a running process while the host registers
-        // new windows. Reconcile briefly before treating a missing identity as a relaunch.
-        for attempt in 0..<8 {
-            if let process = app.running, let launch = process.launchDate {
-                self.pid = process.processIdentifier
-                self.launch = launch
-                return
-            }
-            if attempt < 7 { Thread.sleep(forTimeInterval: 0.05) }
+        guard let process = app.running, !process.isTerminated, let launch = process.launchDate else {
+            throw Failure("Cannot identify the running editor")
         }
-        throw Failure("Cannot identify the running editor")
+        self.pid = process.processIdentifier
+        self.launch = launch
     }
 }
 
@@ -55,6 +49,7 @@ private struct EditorInventory: Codable {
     let app: Office
     let instance: EditorInstance
     var items: [EditorItem]
+    var nativeQuit: Bool? = nil
 
     static func load(_ directory: URL, _ app: Office) throws -> Self {
         let state = try JSONDecoder().decode(Self.self, from: Data(contentsOf: directory.appendingPathComponent("editor.json")))
@@ -176,25 +171,11 @@ final class VerifiedCaptureCache {
     }
 }
 
-func waitForEditorDocument(now: () -> ContinuousClock.Instant = { .now },
-                           sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
-                           probe: () throws -> EditorDocument?) async throws -> EditorDocument {
-    let deadline = now() + .seconds(5)
-    var interval = Duration.milliseconds(80)
-    while true {
-        try Task.checkCancellation()
-        if let found = try probe() { return found }
-        let remaining = now().duration(to: deadline)
-        guard remaining > .zero else { throw Failure("Editor did not expose the expected document") }
-        try await sleep(min(interval, remaining))
-        interval = min(interval * 2, .milliseconds(400))
-    }
-}
-
 private final class EditorAdapter {
     let app: Office
     let ext: String
-    let scriptSession: EditorScriptSession
+    private let scriptSource: String
+    private var scriptSession: EditorScriptSession?
     let seed: URL
     private var loadedSeed: Data?
     let retryInventory: Bool
@@ -322,12 +303,19 @@ private final class EditorAdapter {
             .replacingOccurrences(of: "__OPEN_WORKBOOK__", with: openWorkbook)
             .replacingOccurrences(of: "__CAPTURE__", with: capture)
             .replacingOccurrences(of: "__FRAGMENT__", with: fragment)
-        self.scriptSession = try EditorScriptSession(source: source)
+        scriptSource = source
+    }
+
+    private func runScript(_ arguments: [String]) throws -> Data {
+        if let scriptSession { return try scriptSession.run(arguments) }
+        let session = try EditorScriptSession(source: scriptSource)
+        scriptSession = session
+        return try session.run(arguments)
     }
 
     func list() throws -> [EditorDocument] {
         func read() throws -> [EditorDocument] {
-            let data = try scriptSession.run(["list"])
+            let data = try runScript(["list"])
             guard let rows = try JSONSerialization.jsonObject(with: data) as? [[Any]] else { throw Failure("Invalid editor document list") }
             return try rows.map { row in
                 guard row.count == 3, let name = row[0] as? String, !name.isEmpty, let path = row[1] as? String,
@@ -339,15 +327,15 @@ private final class EditorAdapter {
     }
 
     func windowDocuments() throws -> [EditorWindowDocument] {
-        try decodeEditorWindowRows(scriptSession.run(["window-documents"]), app: app)
+        try decodeEditorWindowRows(runScript(["window-documents"]), app: app)
     }
 
     func act(_ verb: String, _ document: EditorDocument, _ extra: [String] = []) throws {
-        _ = try scriptSession.run([verb, document.name, document.path] + extra)
+        _ = try runScript([verb, document.name, document.path] + extra)
     }
 
     func captureFragment(_ doc: EditorDocument, to output: URL) throws {
-        let data = try scriptSession.run(["fragment", doc.name, doc.path])
+        let data = try runScript(["fragment", doc.name, doc.path])
         try editorFragmentPackage(app, payload: data, seed: seed, output: output)
     }
 
@@ -361,33 +349,30 @@ private final class EditorAdapter {
     }
 
     func wait(_ predicate: ([EditorDocument]) throws -> EditorDocument?) async throws -> EditorDocument {
-        try await waitForEditorDocument { try predicate(list()) }
+        if let document = try predicate(list()) { return document }
+        guard let process = app.running, !process.isTerminated else { throw Failure("The editor closed during recovery.") }
+        let arrival = await EditorWindowArrival(process: process)
+        let document = try await arrival.observe({
+            guard !process.isTerminated else { throw Failure("The editor closed during recovery.") }
+            return try predicate(list())
+        }, until: { $0 != nil })
+        guard let document else { throw Failure("Editor did not expose the expected document") }
+        return document
     }
 
     func exact(_ url: URL) async throws -> EditorDocument {
         try await wait { items in items.first { $0.path == url.path } }
     }
 
-    func openOriginal(_ path: String) async throws -> EditorDocument {
-        if app == .excel, let url = editorDocumentURL(path), !url.isFileURL {
-            // Excel reports the OneDrive URL even when the File Provider has a local copy.
-            // Let the same host resolve its saved identity, then verify it in the live model.
-            _ = try scriptSession.run(["open-workbook", path])
-            return try await wait { $0.first { editorDocumentURL($0.path) == url } }
+    func openCloud(_ original: URL) throws {
+        if app == .excel {
+            _ = try runScript(["open-workbook", original.absoluteString])
+            return
         }
-        if let original = editorDocumentURL(path), !original.isFileURL {
-            guard let action = editorOpenURL(original, app: app),
-                  let handler = NSWorkspace.shared.urlForApplication(toOpen: action),
-                  Bundle(url: handler)?.bundleIdentifier == app.rawValue,
-                  NSWorkspace.shared.open(action) else { throw Failure("Editor could not open the cloud document") }
-            return try await wait { $0.first { editorDocumentURL($0.path) == original } }
-        }
-        guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path) else {
-            throw Failure("Original is unavailable")
-        }
-        let original = URL(fileURLWithPath: path)
-        try await open(original)
-        return try await exact(original)
+        guard let action = editorOpenURL(original, app: app),
+              let handler = NSWorkspace.shared.urlForApplication(toOpen: action),
+              Bundle(url: handler)?.bundleIdentifier == app.rawValue,
+              NSWorkspace.shared.open(action) else { throw Failure("Editor could not open the cloud document") }
     }
 
     struct WindowSnapshot {
@@ -436,7 +421,7 @@ private final class EditorAdapter {
         if count != nil {
             guard app == .excel else { throw Failure("Cannot recreate this editor view") }
         }
-        let data = try scriptSession.run(["untitled-captions", name, count.map(String.init) ?? ""])
+        let data = try runScript(["untitled-captions", name, count.map(String.init) ?? ""])
         return try JSONDecoder().decode([String].self, from: data)
     }
 
@@ -499,7 +484,7 @@ private final class EditorAdapter {
 
     func markedPresentation(_ file: URL, clearFrom owner: String? = nil) throws -> String? {
         let token = try transferToken(file)
-        let data = try scriptSession.run(["marked-presentation", token, owner ?? ""])
+        let data = try runScript(["marked-presentation", token, owner ?? ""])
         let name = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .newlines)
         return name.isEmpty ? nil : name
     }
@@ -623,6 +608,21 @@ private func isSingleFilenameComponent(_ raw: String) -> Bool {
     !raw.isEmpty && raw != "." && raw != ".." && !raw.contains("/") && !raw.contains(":") && !raw.contains("\\") && !raw.contains("\0")
 }
 
+private func cloudDirectoryMatches(_ directory: URL, document: URL) -> Bool {
+    guard let parent = URLComponents(url: directory, resolvingAgainstBaseURL: false),
+          let file = URLComponents(url: document, resolvingAgainstBaseURL: false),
+          parent.host?.lowercased() == file.host?.lowercased(),
+          (parent.port ?? 443) == (file.port ?? 443) else { return false }
+    // Compare decoded components individually so an escaped slash cannot change the hierarchy.
+    func components(_ url: URLComponents) -> [String] {
+        var parts = url.percentEncodedPath.split(separator: "/", omittingEmptySubsequences: false)
+        if parts.first == "" { parts.removeFirst() }
+        if parts.last == "" { parts.removeLast() }
+        return parts.map { $0.removingPercentEncoding ?? String($0) }
+    }
+    return components(parent) == Array(components(file).dropLast())
+}
+
 private func editorDocumentFilenameMatches(_ name: String, url: URL, app: Office) -> Bool {
     let last = url.lastPathComponent
     if last == name { return true }
@@ -669,10 +669,14 @@ struct EditorWindowDocument {
             return
         }
         // A cloud full name and a local File Provider parent can describe the same document.
-        if url.isFileURL, let directory, directory.isFileURL,
-           url.deletingLastPathComponent().standardizedFileURL.path != directory.standardizedFileURL.path {
-            location = .unresolved
-            return
+        if let directory, url.isFileURL == directory.isFileURL {
+            let matches = url.isFileURL
+                ? url.deletingLastPathComponent().standardizedFileURL.path == directory.standardizedFileURL.path
+                : cloudDirectoryMatches(directory, document: url)
+            guard matches else {
+                location = .unresolved
+                return
+            }
         }
         location = .named(url)
     }
@@ -831,34 +835,127 @@ func resolveEditorWindows(_ app: Office, observations: [(window: Window, caption
     return EditorWindowCapture(windows: entries, incomplete: incomplete)
 }
 
-func restoreEditorWindow(_ app: Office, original: URL, saved: Window) async throws {
-    try await AutomationSetup().requireForCommand(app)
-    guard let process = app.running else { throw Failure("Editor did not open") }
-    let host = try EditorAdapter(app, retryInventory: false)
-    let current = try host.list().filter { editorDocumentURL($0.path) == original }
-    guard current.count <= 1 else { throw Failure("Document identity is ambiguous") }
-    let document: EditorDocument
-    if let opened = current.first { document = opened }
-    else { document = try await host.openOriginal(original.isFileURL ? original.path : original.absoluteString) }
-    let snapshots = try windows(process).map { view -> (view: AXUIElement, url: URL?, title: String?) in
-        let attrs = readWindowAttributes(view)
-        return (view, attrs.document.flatMap(editorDocumentURL), attrs.title)
+func restoreNamedEditorCheckpoint(_ app: Office, views: [Window]) async throws {
+    let paths = Set(views.compactMap(\.file))
+    guard !paths.isEmpty else {
+        if !views.isEmpty { throw RecoveryItemsSkipped(count: views.count) }
+        return
     }
-    let exact = snapshots.filter { $0.url == original }.map(\.view)
-    let match = exact.isEmpty
-        ? snapshots.filter { $0.url == nil && editorCaptionMatches($0.title, name: document.name, app: app) }.map(\.view)
-        : exact
-    guard match.count == 1, let view = match.first else { throw Failure("Editor window could not be identified") }
-    try? place(view, saved)
+    let host = try EditorAdapter(app, retryInventory: false)
+    let process = try await runningEditor(app)
+    let opened = try await restoreNamedEditorFiles(host, process: process, views: views, preauthorized: false)
+    try await restoreNamedViews(app: app, windows: views.filter { $0.file.map(opened.contains) == true }, process: process)
+    let skipped = paths.subtracting(opened).count + views.filter { $0.file == nil }.count
+    if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
 }
 
-func prepareEditorSession(_ app: Office, in directory: URL) async throws {
+private func runningEditor(_ app: Office) async throws -> NSRunningApplication {
+    if let process = app.running, !process.isTerminated { return process }
+    guard let bundle = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.rawValue) else {
+        throw Failure("Editor unavailable")
+    }
+    let config = NSWorkspace.OpenConfiguration()
+    config.activates = false
+    return try await NSWorkspace.shared.openApplication(at: bundle, configuration: config)
+}
+
+private func restoreNamedEditorFiles(_ host: EditorAdapter, process: NSRunningApplication,
+                                     views: [Window], preauthorized: Bool = true) async throws -> Set<URL> {
+    let files = views.compactMap(\.file)
+    guard !files.isEmpty else { return [] }
+    var captured: [(view: AXUIElement, window: Window, caption: String?)] = []
+    var native: [EditorDocument] = []
+    var arrival: EditorWindowArrival?
+    var nativeAccess: AutomationAccess? = preauthorized ? .allowed : nil
+    func authorizeNative() async throws {
+        if nativeAccess == nil {
+            nativeAccess = await AutomationSetup().probe(process.processIdentifier, false)
+        }
+        guard !process.isTerminated, nativeAccess == .allowed else {
+            throw Failure("Editor Automation is unavailable for this document.")
+        }
+    }
+    func inventory() throws -> Set<URL> {
+        guard !process.isTerminated else { throw Failure("The editor closed during recovery.") }
+        captured = try windows(process).map {
+            let (window, caption) = readEditorView($0)
+            return ($0, window, caption)
+        }
+        let identified = Set(captured.compactMap { $0.window.file })
+        native = []
+        if nativeAccess == .allowed, captured.contains(where: { $0.window.file == nil }), !Set(files).isSubset(of: identified) {
+            native = try host.list()
+        }
+        return identified.union(native.compactMap { editorDocumentURL($0.path) })
+    }
+    func observe(_ requested: Set<URL>) async throws -> Set<URL> {
+        let current = try inventory()
+        guard !requested.isSubset(of: current) else { return current }
+        if arrival == nil { arrival = await EditorWindowArrival(process: process) }
+        guard let arrival else { return current }
+        return try await arrival.observe(inventory, until: { requested.isSubset(of: $0) })
+    }
+    func openLocal(_ urls: [URL]) async throws {
+        guard !process.isTerminated else { throw Failure("The editor closed during recovery.") }
+        let available = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
+        if !available.isEmpty { try await host.open(available) }
+    }
+    let opened = try await replayNamedEditorFiles(files, inventory: inventory, openLocal: openLocal, openCloud: {
+        try await authorizeNative()
+        try host.openCloud($0)
+    }, confirm: observe, retry: { file in
+        // An editor can expose the document before AX exposes its window.
+        // Recheck the exact native identity before any repeat open.
+        try await authorizeNative()
+        let documentIsOpen = try host.list().contains { editorDocumentURL($0.path) == file }
+        guard !documentIsOpen else { return }
+        if file.isFileURL { try await openLocal([file]) }
+        else { try host.openCloud(file) }
+    })
+    for (file, frames) in Dictionary(grouping: views.filter { $0.file != nil }, by: \.file) {
+        guard let file, opened.contains(file), frames.count == 1, let frame = frames.first else { continue }
+        let doc = native.filter { editorDocumentURL($0.path) == file }
+        let matches = captured.filter { candidate in
+            candidate.window.file == file ||
+                (candidate.window.file == nil && doc.count == 1 &&
+                 editorCaptionMatches(candidate.caption, name: doc[0].name, app: host.app))
+        }
+        if matches.count == 1, !exactFrameMatches(frame, matches[0].window) { try? place(matches[0].view, frame) }
+    }
+    return opened
+}
+
+func reusableEditorCheckpoint(_ checkpoint: [Window]?, live: [Window], documents: [EditorDocument]) -> [Window]? {
+    guard let checkpoint, !checkpoint.isEmpty,
+          Dictionary(grouping: checkpoint, by: \.file) == Dictionary(grouping: live, by: \.file),
+          documents.allSatisfy({ $0.saved && !$0.path.isEmpty }) else { return nil }
+    let files = Set(checkpoint.compactMap(\.file))
+    let nativeFiles = documents.compactMap { editorDocumentURL($0.path) }
+    guard checkpoint.allSatisfy({ $0.file != nil }), documents.count == nativeFiles.count,
+          Set(nativeFiles).count == nativeFiles.count, Set(nativeFiles) == files else { return nil }
+    return checkpoint
+}
+
+@discardableResult
+func prepareEditorSession(_ app: Office, in directory: URL, checkpoint: [Window]? = nil,
+                          liveWindows: [Window]? = nil) async throws -> [Window]? {
     let host = try EditorAdapter(app), instance = try EditorInstance(app)
     let inventoryURL = directory.appendingPathComponent("editor.json")
     var state = FileManager.default.fileExists(atPath: inventoryURL.path)
         ? try EditorInventory.load(directory, app) : EditorInventory(version: 1, app: app, instance: instance, items: [])
     guard state.instance == instance else { throw Failure("Editor relaunched during preparation") }
     let live = try host.list()
+    if state.items.isEmpty, let liveWindows,
+       let reused = reusableEditorCheckpoint(checkpoint, live: liveWindows, documents: live) {
+        state.items = live.map { doc in
+            let matching = reused.filter { $0.file == editorDocumentURL(doc.path) }
+            return EditorItem(name: doc.name, path: doc.path, frame: matching.count == 1 ? matching[0] : nil, protected: true)
+        }
+        state.nativeQuit = true
+        try state.write(directory, durable: true)
+        return reused
+    }
+    state.nativeQuit = nil
     let views = host.windowSnapshot()
     for doc in live {
         let matched = state.items.firstIndex {
@@ -926,8 +1023,12 @@ func prepareEditorSession(_ app: Office, in directory: URL) async throws {
         }
     }
     if untitledIssue { issues.append("Some work is still open in the editor.") }
+    if issues.isEmpty, state.items.allSatisfy({ $0.protected && !$0.path.isEmpty }) {
+        state.nativeQuit = true
+    }
     try state.write(directory, durable: true)
     if !issues.isEmpty { throw Failure(issues.joined(separator: "\n")) }
+    return nil
 }
 
 func closeEditorDocuments(_ app: Office, in directory: URL) async throws {
@@ -936,6 +1037,17 @@ func closeEditorDocuments(_ app: Office, in directory: URL) async throws {
     var issues: [String] = []
     var untitledIssue = false
     let initial = Dictionary(grouping: try host.list(), by: \.path)
+    if state.nativeQuit == true {
+        guard try EditorInstance(app) == state.instance else { throw Failure("Editor relaunched before quit") }
+        let expected = Set(state.items.map(\.path))
+        guard Set(initial.keys).isSubset(of: expected),
+              initial.values.allSatisfy({ $0.count == 1 }) else {
+            throw Failure("The documents changed after checkpoint capture. The editor kept them open.")
+        }
+        // Native Quit can close the entire verified editor in one command. If an
+        // original was edited again, use the normal protected save and close path.
+        if initial.values.allSatisfy({ $0[0].saved }) { return }
+    }
     for i in state.items.indices where !state.items[i].closed {
         let item = state.items[i]
         do {
@@ -1092,27 +1204,20 @@ private func editorTransfer(_ file: URL, host: EditorAdapter, before: Set<String
 
 // Office can show its native template chooser a moment after launching with no documents.
 private func dismissStartupGallery(_ process: NSRunningApplication, host: EditorAdapter) async throws {
-    for _ in 0..<24 {
-        guard !process.isTerminated else { throw Failure("The editor closed during launch.") }
-        if let views = try? windows(process), !views.isEmpty {
-            guard views.count == 1, let gallery = views.first,
-                  attribute(gallery, kAXIdentifierAttribute) as? String == "DocStage",
-                  attribute(gallery, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
-                  (attribute(gallery, "AXSheets") as? [AXUIElement] ?? []).isEmpty,
-                  try host.list().isEmpty else { return }
-            guard let button = attribute(gallery, kAXCloseButtonAttribute),
-                  CFGetTypeID(button) == AXUIElementGetTypeID(),
-                  AXUIElementPerformAction(button as! AXUIElement, kAXPressAction as CFString) == .success
-            else { throw Failure("The editor's startup chooser stayed open.") }
-            for _ in 0..<20 {
-                if try !windows(process).contains(gallery) { return }
-                try await Task.sleep(nanoseconds: 80_000_000)
-            }
-            throw Failure("The editor's startup chooser stayed open.")
-        }
-        try await Task.sleep(nanoseconds: 80_000_000)
-    }
-    _ = try windows(process)
+    let arrival = await EditorWindowArrival(process: process)
+    let views = try await arrival.observe({ try windows(process) }, until: { !$0.isEmpty })
+    guard !process.isTerminated, views.count == 1, let gallery = views.first,
+          attribute(gallery, kAXIdentifierAttribute) as? String == "DocStage",
+          attribute(gallery, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
+          (attribute(gallery, "AXSheets") as? [AXUIElement] ?? []).isEmpty,
+          try host.list().isEmpty else { return }
+    try Task.checkCancellation()
+    guard let button = attribute(gallery, kAXCloseButtonAttribute),
+          CFGetTypeID(button) == AXUIElementGetTypeID(),
+          AXUIElementPerformAction(button as! AXUIElement, kAXPressAction as CFString) == .success
+    else { throw Failure("The editor's startup chooser stayed open.") }
+    let final = try await arrival.observe({ try windows(process) }, until: { !$0.contains(gallery) })
+    guard !final.contains(gallery) else { throw Failure("The editor's startup chooser stayed open.") }
 }
 
 /// Each attempt reconciles current host state with the item's journal before issuing any mutation.
@@ -1168,37 +1273,16 @@ func clearEditorMarker(owner: String, previouslyVerified: Bool, find: () throws 
 func resumeEditorSession(_ app: Office, from directory: URL, capturedWithoutWindows: Bool = false) async throws {
     var state = try EditorInventory.load(directory, app)
     let host = try EditorAdapter(app, retryInventory: false)
-    if app.running == nil {
-        guard let bundle = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.rawValue) else { throw Failure("Editor unavailable") }
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = false
-        _ = try await NSWorkspace.shared.openApplication(at: bundle, configuration: config)
-    }
+    let process = try await runningEditor(app)
     let instance = try EditorInstance(app)
-    if capturedWithoutWindows && state.items.isEmpty, let process = app.running {
-        try await dismissStartupGallery(process, host: host)
+    if capturedWithoutWindows && state.items.isEmpty { try await dismissStartupGallery(process, host: host) }
+    let namedViews = state.items.compactMap { item -> Window? in
+        guard let url = editorDocumentURL(item.path) else { return nil }
+        var frame = item.frame ?? Window()
+        frame.file = url
+        return frame
     }
-    let localPaths = state.items.map(\.path).filter { $0.hasPrefix("/") }
-    if localPaths.count > 1, let live = try? host.list() {
-        let livePaths = Set(live.map(\.path))
-        let missing = localPaths.filter { !livePaths.contains($0) && FileManager.default.fileExists(atPath: $0) }
-        if missing.count > 1, Set(missing).count == missing.count {
-            do {
-                try await host.open(missing.map { URL(fileURLWithPath: $0) })
-                _ = try await host.wait { docs in
-                    Set(missing).isSubset(of: Set(docs.map(\.path))) ? docs.first : nil
-                }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                // Office may accept only part of an open request. Reconcile each exact path below.
-            }
-        }
-    }
-    // A fresh AX document URL confirms each cached native identity just before placement.
-    // Ambiguous, missing and cloud windows use the ordinary live reconciliation path.
-    let named = localPaths.count > 1 ? Dictionary(grouping: (try? host.list()) ?? [], by: \.path) : [:]
-    let views = named.isEmpty ? [:] : Dictionary(grouping: host.windowSnapshot(), by: { $0.file?.path })
+    let restoredNamed = try await restoreNamedEditorFiles(host, process: process, views: namedViews)
     let temp = try officeTemporaryDirectory()
     func restoreItem(_ i: Int) async throws {
         let item = state.items[i]
@@ -1209,12 +1293,8 @@ func resumeEditorSession(_ app: Office, from directory: URL, capturedWithoutWind
         guard try EditorInstance(app) == instance else { throw Failure("Editor relaunched during restore") }
         var view: AXUIElement?
         if !item.path.isEmpty {
-            if named[item.path]?.count == 1, let matches = views[item.path], matches.count == 1,
-               documentURL(matches[0].window)?.path == item.path {
-                view = matches[0].window
-            } else {
-                let document = try await namedEditorDocument(item.path, live: host.list(), reopen: host.openOriginal)
-                view = host.window(document)
+            guard let url = editorDocumentURL(item.path), restoredNamed.contains(url) else {
+                throw Failure("The editor did not open the original document.")
             }
         } else {
             let live = try host.list()
@@ -1289,10 +1369,9 @@ func resumeEditorSession(_ app: Office, from directory: URL, capturedWithoutWind
                 state.items[i].newWindow = host.identity(document)
                 try state.write(directory, durable: true)
                 // Office's native document can precede its accessibility window.
-                for _ in 0..<8 where state.items[i].newWindow == nil {
-                    if app == .excel, host.window(document) != nil { break }
-                    try await Task.sleep(nanoseconds: 80_000_000)
-                    if let anchor = host.identity(document) {
+                if state.items[i].newWindow == nil, app != .excel || host.window(document) == nil {
+                    let arrival = await EditorWindowArrival(process: process)
+                    if let anchor = try await arrival.observe({ host.identity(document) }, until: { $0 != nil }) {
                         state.items[i].newWindow = anchor
                         try state.write(directory)
                     }

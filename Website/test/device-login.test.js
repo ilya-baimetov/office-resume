@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
+import { database } from "../test-support/d1.js";
 import test from "node:test";
-import { createApp, D1KVEntitlementStore, InMemoryEntitlementStore } from "../src/billing.js";
+import { createApp, D1EntitlementStore, InMemoryEntitlementStore } from "../src/billing.js";
 import { digest } from "../src/device-login.js";
 
 const origin = "https://billing.example.test";
@@ -13,19 +13,8 @@ function fixture(t, useD1 = false) {
   const now = () => time;
   let store;
   if (useD1) {
-    const sql = new DatabaseSync(":memory:");
-    t.after(() => sql.close());
-    const d1 = {
-      exec: query => sql.exec(query),
-      prepare: query => ({
-        bind: (...args) => ({
-          first: () => sql.prepare(query).get(...args) ?? null,
-          run: () => sql.prepare(query).run(...args),
-        }),
-      }),
-      batch: statements => statements.map(statement => statement.run()),
-    };
-    store = new D1KVEntitlementStore({ d1, now });
+    const { db: d1 } = database(t);
+    store = new D1EntitlementStore({ d1, now });
   } else {
     store = new InMemoryEntitlementStore(now);
   }
