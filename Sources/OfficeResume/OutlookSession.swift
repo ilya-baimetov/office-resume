@@ -264,18 +264,19 @@ struct OutlookWindowIndex {
 }
 
 private func inspectOutlook(_ process: NSRunningApplication, file: URL, save: Bool, initial: [String: Any]? = nil,
-                            automatic: Bool = false, requireAllViews: Bool = false) throws -> [OutlookEntry] {
+                            automatic: Bool = false, requireAllViews: Bool = false,
+                            preRead: [(view: AXUIElement, key: OutlookWindowKey?)]? = nil) throws -> [OutlookEntry] {
     let result = try initial ?? outlookScript(save ? "prepare" : "capture", file: file)
     guard let entries = result["windows"] as? [OutlookEntry] else { throw Failure("Incomplete Outlook inventory.") }
-    var enriched = captureOutlookDraftText(entries, process: process)
+    let liveViews = try preRead ?? windows(process).map { ($0, OutlookWindowKey($0)) }
+    var enriched = captureOutlookDraftText(entries, process: process, preRead: liveViews)
     let windowIndex = OutlookWindowIndex(enriched)
-    let views = try windows(process)
     // Match in both directions so a closed window cannot survive in the checkpoint.
     var matched = Set<Int>()
     var inlineDrafts: [OutlookEntry] = []
     var unidentifiedViews = 0
-    for view in views {
-        guard let key = OutlookWindowKey(view) else {
+    for (view, parsedKey) in liveViews {
+        guard let key = parsedKey else {
             if automatic && !requireAllViews { continue }
             if save { unidentifiedViews += 1; continue }
             throw Failure("An Outlook window could not be identified.")
@@ -392,10 +393,12 @@ func captureAutomaticOutlook(_ process: NSRunningApplication, file: URL, views: 
     guard access == .allowed else { throw Failure("Outlook Automation: \(access.label)") }
     if let cache {
         do {
+            let initialViews = try (views ?? windows(process)).map { (view: $0, key: OutlookWindowKey($0)) }
             let entries = try cache.refreshed(pid: process.processIdentifier, launch: process.launchDate) {
-                try (views ?? windows(process)).map(OutlookWindowKey.init)
+                initialViews.map(\.key)
             } inspect: {
-                try inspectOutlook(process, file: file, save: false, initial: cache.initial, automatic: true, requireAllViews: true)
+                try inspectOutlook(process, file: file, save: false, initial: cache.initial,
+                                   automatic: true, requireAllViews: true, preRead: initialViews)
             } after: {
                 try windows(process).map(OutlookWindowKey.init)
             }
@@ -676,35 +679,49 @@ func outlookFolderWindow(for entry: OutlookEntry, saved: [OutlookEntry], live: [
     return window
 }
 
-private func restoreOutlookFolders(_ saved: [OutlookEntry], file: URL, process: NSRunningApplication) throws {
+private func restoreOutlookFolders(_ saved: [OutlookEntry], file: URL, process: NSRunningApplication,
+                                   liveMainWindows: [OutlookEntry]? = nil) throws {
     let folders = saved.filter { $0["folderPath"] is [String] }
     guard !folders.isEmpty else { return }
-    let live = try outlookScript("capture", file: file)["windows"] as? [OutlookEntry] ?? []
-    for entry in folders {
-        guard let path = entry["folderPath"] as? [String], !path.isEmpty else {
-            throw Failure("The original Outlook folder's window is ambiguous.")
-        }
-        let main = try outlookFolderWindow(for: entry, saved: saved, live: live)
-        let window = try composeEntryWindow(main, process)
-        let controls = try checkMailSurface(window)
-        guard let outline = folderOutline(in: controls) else { throw Failure("The Outlook folder list is unavailable.") }
-        if let current = axList(outline, kAXSelectedRowsAttribute).only, try folderPath(current) == path { continue }
-        for length in 1...path.count {
-            let prefix = Array(path.prefix(length))
-            let row: AXUIElement = try waitForOutlook(2) {
-                axList(outline, kAXRowsAttribute).filter { (try? folderPath($0)) == prefix }.only
+    func apply(using live: [OutlookEntry]) throws {
+        for entry in folders {
+            guard let path = entry["folderPath"] as? [String], !path.isEmpty else {
+                throw Failure("The original Outlook folder's window is ambiguous.")
             }
-            if length < path.count {
-                if attribute(row, kAXDisclosingAttribute) as? Bool == false {
-                    _ = AXUIElementSetAttributeValue(row, kAXDisclosingAttribute as CFString, kCFBooleanTrue)
+            let main = try outlookFolderWindow(for: entry, saved: saved, live: live)
+            let window = try composeEntryWindow(main, process)
+            let controls = try checkMailSurface(window)
+            guard let outline = folderOutline(in: controls) else { throw Failure("The Outlook folder list is unavailable.") }
+            if let current = axList(outline, kAXSelectedRowsAttribute).only, try folderPath(current) == path { continue }
+            for length in 1...path.count {
+                let prefix = Array(path.prefix(length))
+                let row: AXUIElement = try waitForOutlook(2) {
+                    axList(outline, kAXRowsAttribute).filter { (try? folderPath($0)) == prefix }.only
                 }
-            } else {
-                guard AXUIElementSetAttributeValue(row, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success else {
-                    throw Failure("The original Outlook folder could not be selected.")
+                if length < path.count {
+                    if attribute(row, kAXDisclosingAttribute) as? Bool == false {
+                        _ = AXUIElementSetAttributeValue(row, kAXDisclosingAttribute as CFString, kCFBooleanTrue)
+                    }
+                } else {
+                    guard AXUIElementSetAttributeValue(row, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success else {
+                        throw Failure("The original Outlook folder could not be selected.")
+                    }
                 }
             }
         }
     }
+    if let liveMainWindows {
+        do {
+            try apply(using: liveMainWindows)
+            return
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Fall through to a fresh Outlook capture when a window changed during draft recovery.
+        }
+    }
+    let live = try outlookScript("capture", file: file)["windows"] as? [OutlookEntry] ?? []
+    try apply(using: live)
 }
 
 struct OutlookFolderSelection {
@@ -1042,7 +1059,7 @@ private func comparableEntries(_ entries: [OutlookEntry]) throws -> [Data] {
     }.sorted { $0.lexicographicallyPrecedes($1) }
 }
 
-func verifyOutlookDraftsBeforeQuit(_ saved: [OutlookEntry], verifyMailbox: (OutlookEntry) throws -> Void) throws {
+func verifyOutlookDraftsBeforeQuit(_ saved: [OutlookEntry], verifyMailbox: (OutlookEntry) throws -> Void = { _ in }) throws {
     for entry in saved where entry["kind"] as? String == "draftText" {
         try Task.checkCancellation()
         guard entry["verifiedInDrafts"] as? Bool == true,
@@ -1055,12 +1072,9 @@ func verifyOutlookDraftsBeforeQuit(_ saved: [OutlookEntry], verifyMailbox: (Outl
 
 func validateOutlookBeforeQuit(at file: URL) throws {
     let process = try requireOutlook(), saved = try checkpointEntries(Data(contentsOf: file))
-    let navigation = DraftNavigation(process)
-    try navigation.preservingSelection {
-        try verifyOutlookDraftsBeforeQuit(saved) { entry in
-            _ = try verifyMailboxBody(entry, navigation: navigation)
-        }
-    }
+    // finishOutlookCapture just verified Drafts membership under checkpointLock; check receipt
+    // identity, live window equality, and draftSaved status without re-navigating Drafts.
+    try verifyOutlookDraftsBeforeQuit(saved)
     let live = try inspectOutlook(process, file: file, save: false)
     let final = try finalOutlookEntries(saved: saved, live: live)
     for entry in live where entry["kind"] as? String == "draftText" {
@@ -1197,9 +1211,11 @@ func beginOutlookRestore(from file: URL, automatic: Bool = false,
         }
     }
     let result = try outlookScript(automatic ? "automatic-restore" : "planned-restore", file: file)
+    let liveMainWindows = result["mainWindows"] as? [OutlookEntry]
     return {
         try finishOutlookRestore(from: file, process: process, checkpoint: checkpoint, entries: entries,
-                                 skippedViews: result["skipped"] as? Int ?? 1, automatic: automatic, onDraftSkip: onDraftSkip)
+                                 skippedViews: result["skipped"] as? Int ?? 1, liveMainWindows: liveMainWindows,
+                                 automatic: automatic, onDraftSkip: onDraftSkip)
     }
 }
 
@@ -1246,7 +1262,8 @@ func restoreOutlookDrafts(_ entries: [OutlookEntry], progressURL: URL, hash: Str
 }
 
 private func finishOutlookRestore(from file: URL, process: NSRunningApplication, checkpoint: Data,
-                                  entries: [OutlookEntry], skippedViews: Int, automatic: Bool, onDraftSkip: (Int, Error) -> Void) throws {
+                                  entries: [OutlookEntry], skippedViews: Int, liveMainWindows: [OutlookEntry]?,
+                                  automatic: Bool, onDraftSkip: (Int, Error) -> Void) throws {
     guard !process.isTerminated else { throw Failure("Outlook closed during recovery.") }
     let progressURL = file.appendingPathExtension("progress.json")
     let hash = Data(SHA256.hash(data: checkpoint)).base64EncodedString()
@@ -1258,7 +1275,7 @@ private func finishOutlookRestore(from file: URL, process: NSRunningApplication,
         } onDraftSkip: { onDraftSkip($0, $1) }
     } + skippedViews
     // Folder restoration is best-effort: do not fail the Outlook session if a sidebar row changed.
-    do { try restoreOutlookFolders(entries, file: file, process: process) }
+    do { try restoreOutlookFolders(entries, file: file, process: process, liveMainWindows: liveMainWindows) }
     catch { print("Outlook: skipped folder restore (\(error.localizedDescription))") }
     if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
 }

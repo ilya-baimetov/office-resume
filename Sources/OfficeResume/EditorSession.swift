@@ -620,7 +620,7 @@ private func editorCaptionMatches(_ caption: String?, name: String, app: Office)
     return matches(name) || (base != name && matches(base))
 }
 
-enum EditorDocumentLocation {
+enum EditorDocumentLocation: Equatable {
     case named(URL)
     case untitled
     case unresolved
@@ -648,16 +648,24 @@ struct EditorWindowDocument {
     }
 }
 
-// Bulk full names identify ordinary files by their own basename. Unusual display names
-// and untitled documents require a property query addressed to that individual name.
-func editorWindowDocuments(names: [String], fullNames: [String], confirmedNames: [String],
-                           lookup: (String) throws -> EditorDocumentLocation) throws -> [EditorWindowDocument] {
-    guard names == confirmedNames, names.count == fullNames.count, Set(names).count == names.count,
+// Bulk document properties resolve all local POSIX/HFS, cloud, and untitled paths in constant IPCs
+// regardless of hidden file extensions or duplicate basenames in different directories.
+func editorWindowDocuments(names: [String], parentPaths: [String], fullNames: [String],
+                           confirmedNames: [String]) throws -> [EditorWindowDocument] {
+    guard names == confirmedNames, names.count == parentPaths.count, names.count == fullNames.count,
           !names.contains("") else { throw Failure("Editor document list changed during read") }
-    return try zip(names, fullNames).map { name, raw in
+    return zip(names, zip(parentPaths, fullNames)).map { name, pair in
+        let (parent, raw) = pair
         let location: EditorDocumentLocation
-        if let url = editorDocumentURL(raw), url.lastPathComponent == name { location = .named(url) }
-        else { location = try lookup(name) }
+        if parent.isEmpty {
+            location = .untitled
+        } else if let url = editorDocumentURL(raw) {
+            location = .named(url)
+        } else if parent.hasPrefix("/"), let url = editorDocumentURL(parent + "/" + raw) {
+            location = .named(url)
+        } else {
+            location = .unresolved
+        }
         return EditorWindowDocument(name: name, location: location)
     }
 }
@@ -696,13 +704,10 @@ private func directEditorDocuments(_ app: Office, process: NSRunningApplication)
         return try (0..<list.numberOfItems).map { try readString(list.atIndex($0 + 1)) }
     }
     let names = try strings(pName)
+    let parentPaths = try strings(parentPath)
     let fullNames = try strings(fullName)
-    return try editorWindowDocuments(names: names, fullNames: fullNames, confirmedNames: strings(pName)) { name in
-        let document = try officeObjectSpecifier(kind, UInt32(formName), NSAppleEventDescriptor(string: name), in: .null())
-        if try readString(read(parentPath, of: document)).isEmpty { return .untitled }
-        let raw = try readString(read(fullName, of: document))
-        return editorDocumentURL(raw).map(EditorDocumentLocation.named) ?? .unresolved
-    }
+    let confirmed = try strings(pName)
+    return try editorWindowDocuments(names: names, parentPaths: parentPaths, fullNames: fullNames, confirmedNames: confirmed)
 }
 
 struct EditorWindowCapture {
@@ -1305,12 +1310,16 @@ func resumeEditorSession(_ app: Office, from directory: URL, capturedWithoutWind
     }
 }
 
-// Successful items can precede a skipped item or cancellation. Flush their receipts on either exit.
+// Successful items can precede a skipped item or cancellation. Flush their receipts on either exit,
+// without masking a CancellationError or primary failure if flushing throws.
 func finishEditorJournal(flush: () throws -> Void, operation: () async throws -> Void) async throws {
     do {
         try await operation()
+    } catch is CancellationError {
+        try? flush()
+        throw CancellationError()
     } catch {
-        try flush()
+        try? flush()
         throw error
     }
     try flush()

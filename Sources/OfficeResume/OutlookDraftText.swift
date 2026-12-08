@@ -179,14 +179,20 @@ struct OutlookWindowKey: Hashable {
     }
 }
 
-func captureOutlookDraftText(_ entries: [[String: Any]], process: NSRunningApplication?) -> [[String: Any]] {
+func captureOutlookDraftText(_ entries: [[String: Any]], process: NSRunningApplication?,
+                             preRead: [(view: AXUIElement, key: OutlookWindowKey?)]? = nil) -> [[String: Any]] {
     guard entries.contains(where: { $0["kind"] as? String == "unresolved" }),
-          let process, !process.isTerminated, AXIsProcessTrusted(),
-          let live = try? windows(process) else { return entries }
+          let process, !process.isTerminated, AXIsProcessTrusted() else { return entries }
+    if let preRead {
+        return enrichOutlookDrafts(entries, views: preRead, windowKey: { $0.key },
+                                   confirmKey: { OutlookWindowKey($0.view) }, fields: { composeText(in: $0.view) })
+    }
+    guard let live = try? windows(process) else { return entries }
     return enrichOutlookDrafts(entries, views: live, windowKey: OutlookWindowKey.init, fields: composeText)
 }
 
 func enrichOutlookDrafts<View>(_ entries: [OutlookEntry], views: [View], windowKey: (View) -> OutlookWindowKey?,
+                               confirmKey: ((View) -> OutlookWindowKey?)? = nil,
                                fields: (View) -> [String: String]?) -> [OutlookEntry] {
     let keyedEntries = entries.map(OutlookWindowKey.init)
     let counts = keyedEntries.compactMap { $0 }.reduce(into: [OutlookWindowKey: Int]()) { $0[$1, default: 0] += 1 }
@@ -196,7 +202,7 @@ func enrichOutlookDrafts<View>(_ entries: [OutlookEntry], views: [View], windowK
         guard entry["kind"] as? String == "unresolved", let key, counts[key] == 1,
               let matches = viewsByKey[key], matches.count == 1 else { return entry }
         let view = matches[0].1
-        guard let fields = fields(view), windowKey(view) == key else { return entry }
+        guard let fields = fields(view), (confirmKey?(view) ?? windowKey(view)) == key else { return entry }
         var result = entry
         result["kind"] = "draftText"
         result.merge(fields) { _, value in value }

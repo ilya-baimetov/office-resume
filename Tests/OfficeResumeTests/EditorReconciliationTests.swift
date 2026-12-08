@@ -5,17 +5,25 @@ final class EditorReconciliationTests: XCTestCase {
     func testEqualCountReplacementCannotAttachAnotherFilesURLToAnOldCaption() throws {
         let a = "First.docx", b = "Second.docx"
         let path = "/fixtures/" + b
-        XCTAssertThrowsError(try editorWindowDocuments(names: [a], fullNames: [path], confirmedNames: [b]) { _ in
-            XCTFail("A changing collection must be discarded")
-            return .unresolved
-        })
-        let documents = try editorWindowDocuments(names: [a], fullNames: [path], confirmedNames: [a]) { name in
-            XCTAssertEqual(name, a)
-            return .unresolved
-        }
-        let capture = resolveEditorWindows(.word, observations: [(Window(), a)], documents: documents)
+        XCTAssertThrowsError(try editorWindowDocuments(names: [a], parentPaths: ["/fixtures"], fullNames: [path], confirmedNames: [b]))
+        let unresolved = try editorWindowDocuments(names: [a], parentPaths: ["cloud"], fullNames: ["relative"], confirmedNames: [a])
+        let capture = resolveEditorWindows(.word, observations: [(Window(), a)], documents: unresolved)
         XCTAssertTrue(capture.incomplete)
         XCTAssertTrue(capture.windows.isEmpty)
+
+        // Duplicate basenames across directories and hidden file extensions must resolve cleanly in bulk.
+        let dup = try editorWindowDocuments(
+            names: ["Notes.docx", "Notes.docx", "Budget", "Draft"],
+            parentPaths: ["/a", "/b", "/fixtures", ""],
+            fullNames: ["/a/Notes.docx", "/b/Notes.docx", "/fixtures/Budget.xlsx", "Draft"],
+            confirmedNames: ["Notes.docx", "Notes.docx", "Budget", "Draft"]
+        )
+        XCTAssertEqual(dup.map(\.location), [
+            .named(URL(fileURLWithPath: "/a/Notes.docx")),
+            .named(URL(fileURLWithPath: "/b/Notes.docx")),
+            .named(URL(fileURLWithPath: "/fixtures/Budget.xlsx")),
+            .untitled
+        ])
     }
 
     func testOnlyAConfirmedUntitledWindowCanBeDroppedFromACompleteCapture() {
@@ -98,6 +106,15 @@ final class EditorReconciliationTests: XCTestCase {
             XCTFail("The final journal write was ignored")
         } catch { XCTAssertEqual(error.localizedDescription, "flush failed") }
         XCTAssertEqual(flushes, 3)
+        do {
+            try await finishEditorJournal(flush: { flushes += 1; throw Failure("flush failed") }) {
+                throw CancellationError()
+            }
+            XCTFail("Cancellation must not be masked by flush errors")
+        } catch is CancellationError {
+            // Expected.
+        }
+        XCTAssertEqual(flushes, 4)
     }
 
     func testReturnedObjectSelectsOnlyItsNewPathlessDocument() throws {
