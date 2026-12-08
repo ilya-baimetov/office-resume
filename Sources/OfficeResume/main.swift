@@ -293,12 +293,7 @@ func restore(_ snapshot: Snapshot) async throws {
     let apps = Office.allCases.filter { $0 != .outlook && !(snapshot.apps[$0.rawValue] ?? []).isEmpty }
     var skipped = 0
     try await runHostOperations(apps, perform: { app in
-        let views = snapshot.apps[app.rawValue] ?? []
-        if app != .excel, Set(views.compactMap(\.file)).count < views.compactMap(\.file).count {
-            return .foreground { try await restoreNamedEditorCheckpoint(app, views: views) }
-        }
-        try await restoreNamedEditorCheckpoint(app, views: views)
-        return .finished(())
+        try await beginNamedEditorCheckpoint(app, views: snapshot.apps[app.rawValue] ?? [])
     }) { app, result in
         switch result {
         case .success: break

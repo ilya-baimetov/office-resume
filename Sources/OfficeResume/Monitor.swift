@@ -8,6 +8,7 @@ struct History: Codable {
     var running: Bool
     var setupOnly: Bool?
     var outlook: Data? = nil
+    var capturedAt: Date? = nil
 
     var hasRecovery: Bool { !windows.isEmpty || outlook != nil }
 
@@ -16,7 +17,8 @@ struct History: Codable {
     }
 
     func holdingSetupLaunch(boot: String, launch: Date) -> History {
-        History(boot: boot, launch: launch, windows: windows, running: false, setupOnly: true, outlook: outlook)
+        History(boot: boot, launch: launch, windows: windows, running: false, setupOnly: true, outlook: outlook,
+                capturedAt: capturedAt)
     }
 
     func recordingReplay(boot: String, originalLaunch: Date?, originalExited: Bool,
@@ -25,7 +27,7 @@ struct History: Codable {
         // keeps its own receipt even if it exits or disappears from Launch Services.
         let date = originalLaunch ?? (originalExited ? nil : discoverLaunch())
         return History(boot: boot, launch: date ?? launch, windows: windows,
-                       running: date != nil && !originalExited, outlook: outlook)
+                       running: date != nil && !originalExited, outlook: outlook, capturedAt: capturedAt)
     }
 }
 
@@ -59,10 +61,110 @@ private func isPrivateRecoveryFile(_ url: URL?) -> Bool {
     return url.standardizedFileURL.path.hasPrefix(officeSupportDirectory.standardizedFileURL.path + "/")
 }
 
+func monitoredHistoryFile(_ app: Office, in directory: URL) -> URL {
+    directory.appendingPathComponent(app.rawValue + ".json")
+}
+
+func savedMonitoredHistory(_ app: Office, in directory: URL) -> History? {
+    let file = monitoredHistoryFile(app, in: directory)
+    guard let data = try? Data(contentsOf: file), var history = try? JSONDecoder().decode(History.self, from: data),
+          history.setupOnly != true else { return nil }
+    history.removeUnusableItems(for: app)
+    return history
+}
+
+private extension History {
+    mutating func removeUnusableItems(for app: Office) {
+        if app == .outlook { windows = [] }
+        else {
+            outlook = nil
+            windows.removeAll { isPrivateRecoveryFile($0.file) }
+        }
+    }
+}
+
+func beginMonitoredRecovery(_ app: Office, history: History, outlookFile: URL) async throws -> HostOperation<Void> {
+    if app == .outlook {
+        let finish = try await beginOutlookRestore(from: outlookFile, authorizeOnLaunch: true)
+        return .foreground { try finish() }
+    }
+    return try await beginNamedEditorCheckpoint(app, views: history.windows)
+}
+
+func runMonitorLanes(_ stream: AsyncStream<Void>, takePending: @escaping () async -> Set<Office>,
+                     observe: @escaping (Office, AsyncStream<Void>) async throws -> Void) async throws {
+    let lanes = Dictionary(uniqueKeysWithValues: Office.allCases.map { ($0, AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))) })
+    try await withThrowingTaskGroup(of: Void.self) { group in
+        for (app, lane) in lanes {
+            group.addTask { try await observe(app, lane.stream) }
+        }
+        group.addTask {
+            defer { lanes.values.forEach { $0.continuation.finish() } }
+            for await _ in stream {
+                try Task.checkCancellation()
+                for app in await takePending() { lanes[app]?.continuation.yield() }
+            }
+            try Task.checkCancellation()
+        }
+        for try await _ in group {}
+    }
+}
+
+/// Independent window opens may overlap. Window-menu and Drafts operations
+/// need exclusive focus, so admit those only after in-flight opens complete.
+actor MonitorRecoveryCoordinator {
+    private var opening = 0
+    private var usingForeground = false
+    private var waiting: [(foreground: Bool, continuation: CheckedContinuation<Void, Never>)] = []
+
+    func recover<T>(_ begin: () async throws -> HostOperation<T>) async throws -> T {
+        switch try await perform(foreground: false, begin) {
+        case .finished(let result): return result
+        case .foreground(let finish): return try await perform(foreground: true, finish)
+        }
+    }
+
+    private func perform<T>(foreground: Bool, _ operation: () async throws -> T) async throws -> T {
+        await withCheckedContinuation { continuation in
+            waiting.append((foreground, continuation))
+            admitWaiting()
+        }
+        defer {
+            if foreground { usingForeground = false }
+            else { opening -= 1 }
+            admitWaiting()
+        }
+        try Task.checkCancellation()
+        return try await operation()
+    }
+
+    private func admitWaiting() {
+        while !usingForeground, let next = waiting.first, !next.foreground || opening == 0 {
+            waiting.removeFirst()
+            if next.foreground { usingForeground = true }
+            else { opening += 1 }
+            next.continuation.resume()
+        }
+    }
+
+    func recordPreparedRecovery(_ app: Office, generation: UUID, launch: Date, skipped: Int, root: URL) throws {
+        try Task.checkCancellation()
+        guard var session = try PlannedSession.read(root), var host = session.hosts[app.rawValue],
+              host.generation == generation, host.resumedLaunch == nil else {
+            throw Failure("The saved Office session changed during recovery.")
+        }
+        host.resumedLaunch = launch
+        host.skippedItems = skipped > 0 ? skipped : nil
+        host.quitIncomplete = nil
+        session.hosts[app.rawValue] = host
+        try session.write(root)
+    }
+}
+
 func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Office: Date] = [:],
            supportLog: SupportLog? = nil,
-           replayOutlook: (URL) async throws -> Void = { try await restoreOutlookSession(from: $0, authorizeOnLaunch: true) },
-           restoreCheckpoint: (Snapshot) async throws -> Void = restore) async throws {
+           replayOutlook: ((URL) async throws -> Void)? = nil,
+           restoreCheckpoint: ((Snapshot) async throws -> Void)? = nil) async throws {
     guard AXIsProcessTrusted() else { throw Failure("Accessibility access is required for monitoring") }
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                             attributes: [.posixPermissions: 0o700])
@@ -72,26 +174,25 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
     defer { close(lock) }
     guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw Failure("Monitor already running") }
     let boot = try bootID()
-    var emptySince: [Office: Date] = [:]
-    var outlookCache: OutlookAutomaticCache?
-    var preparedAttempts: [Office: Date] = [:]
-    var timedCapture: [Office: Date] = [:]
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.sortedKeys]
+    let sessionsRoot = wordRoot.deletingLastPathComponent().appendingPathComponent("Sessions")
+    let coordinator = MonitorRecoveryCoordinator()
     let events = await MainActor.run { MonitorEvents() }
     let stream = await MainActor.run { events.stream }
     defer { Task { @MainActor in events.stop() } }
-    for await _ in stream {
-        try Task.checkCancellation()
-        let pending = await MainActor.run { events.takePending() }
-        for app in Office.allCases where pending.contains(app) {
+    try await runMonitorLanes(stream, takePending: { await events.takePending() }) { app, lane in
+        var emptySince: Date?
+        var outlookCache: OutlookAutomaticCache?
+        var preparedAttempt: Date?
+        var timedCapture: Date?
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        for await _ in lane {
             try Task.checkCancellation()
-            let file = directory.appendingPathComponent(app.rawValue + ".json")
+            let file = monitoredHistoryFile(app, in: directory)
             do {
-                let sessionsRoot = wordRoot.deletingLastPathComponent().appendingPathComponent("Sessions")
                 // The first planned Quit can create Sessions while an automatic restore awaits Office.
                 // Take the same lock even on a fresh profile, before sampling the current instance.
-                guard let coordinatorLock = try WordCommandLock(sessionsRoot) else { continue }
+                guard let coordinatorLock = try WordCommandLock(sessionsRoot, shared: true) else { continue }
                 defer { withExtendedLifetime(coordinatorLock) {} }
                 let commandLock = app == .word ? try WordCommandLock(wordRoot) : nil
                 defer { withExtendedLifetime(commandLock) {} }
@@ -101,12 +202,16 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                 let staged = try interruptedHost(app, in: sessionsRoot)
                 if let staged, !staged.canMonitorOpenHost(process) { continue }
                 let session = try PlannedSession.read(sessionsRoot)
-                let host = session?.hosts[app.rawValue]
+                let plannedHost = session?.hosts[app.rawValue]
                 let planned = app == .word ? try wordMonitorState(wordRoot) : nil
                 if planned?.pending == true { continue }
                 let oldData = FileManager.default.fileExists(atPath: file.path) ? try Data(contentsOf: file) : nil
                 var old = try oldData.map { try JSONDecoder().decode(History.self, from: $0) }
-                old?.windows.removeAll { isPrivateRecoveryFile($0.file) }
+                old?.removeUnusableItems(for: app)
+                let monitorIsNewer = plannedHost.map { host in
+                    old?.hasRecovery == true && monitorIsNewerThanPlan(old, host, app: app, root: sessionsRoot)
+                } ?? false
+                let host = monitorIsNewer ? nil : plannedHost
                 let newBoot = old.map { $0.boot != boot } ?? false
                 let relaunched = launch.map { old?.launch != $0 } ?? false
                 let explicitResume = launch.map { date in
@@ -116,24 +221,28 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     || session?.outstandingOutlook?.isEmpty == false
                 // A receipt is for one launch. While a sibling is pending, it must not
                 // authorize replay of a captured editor after a crash or another boot.
-                let holdReplay = staged != nil || (pendingSession && (host != nil || newBoot))
+                let holdReplay = staged != nil || (!monitorIsNewer && pendingSession && (host != nil || newBoot))
                 let openedForSetup = launch.map { date in
                     old?.openedForSetup(launch: date, observedSetupLaunch: setupLaunches[app]) ?? false
                 } ?? false
                 if let session, let host, let process, let launch, staged == nil,
                    shouldRecoverPreparedHost(host, launch: launch, openedForSetup: openedForSetup),
                    app != .outlook || session.outstandingOutlook?.isEmpty != false {
-                    guard preparedAttempts[app] != launch else { continue }
-                    preparedAttempts[app] = launch
+                    guard preparedAttempt != launch else { continue }
+                    preparedAttempt = launch
                     // Stamp the recipient before the shared replay so a partially
                     // opened host cannot also run the older monitor checkpoint.
-                    let recipient = History(boot: boot, launch: launch, windows: host.windows,
-                                            running: true, outlook: old?.outlook)
+                    let recipient = History(boot: boot, launch: launch, windows: app == .outlook ? [] : host.windows,
+                                            running: true, outlook: old?.outlook,
+                                            capturedAt: app == .outlook ? old?.capturedAt : host.capturedAt)
                     try encoder.encode(recipient).write(to: file, options: .atomic)
                     let started = ContinuousClock.now
                     do {
-                        let skipped = try await recoverPreparedHost(app, entry: host, process: process,
-                                                                     root: sessionsRoot, session: session)
+                        let (restoredLaunch, skipped) = try await coordinator.recover {
+                            try await beginPreparedHostRecovery(app, entry: host, process: process, root: sessionsRoot)
+                        }
+                        try await coordinator.recordPreparedRecovery(app, generation: host.generation,
+                                                                     launch: restoredLaunch, skipped: skipped, root: sessionsRoot)
                         let error = skipped > 0 ? RecoveryItemsSkipped(count: skipped) : nil
                         await supportLog?.record(.monitoring, .restore, error == nil ? .succeeded : .failed,
                                                  app: app, error: error, started: started)
@@ -143,7 +252,7 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                         await supportLog?.record(.monitoring, .restore, .failed, app: app, error: error, started: started)
                         throw error
                     }
-                    emptySince[app] = nil
+                    emptySince = nil
                     if app == .outlook { outlookCache = nil }
                     continue
                 }
@@ -156,10 +265,15 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     try persist(checkpoint, to: recoveryFile)
                     let started = ContinuousClock.now
                     do {
-                        if app == .outlook, prior.outlook != nil {
-                            try await replayOutlook(recoveryFile)
-                        } else {
-                            try await restoreCheckpoint(state)
+                        try await coordinator.recover {
+                            if app == .outlook, prior.outlook != nil, let replayOutlook {
+                                return .foreground { try await replayOutlook(recoveryFile) }
+                            }
+                            if let restoreCheckpoint {
+                                try await restoreCheckpoint(state)
+                                return .finished(())
+                            }
+                            return try await beginMonitoredRecovery(app, history: prior, outlookFile: recoveryFile)
                         }
                         try Task.checkCancellation()
                         await supportLog?.record(.monitoring, .restore, .succeeded, app: app, started: started)
@@ -179,12 +293,12 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                         }
                     }
                     try encoder.encode(resumed).write(to: file, options: .atomic)
-                    emptySince[app] = nil
+                    emptySince = nil
                     if app == .outlook { outlookCache = nil }
                     continue
                 }
                 guard let process, let launch else {
-                    emptySince[app] = nil
+                    emptySince = nil
                     if app == .outlook { outlookCache = nil }
                     if var previous = old, previous.running {
                         previous.running = false
@@ -216,7 +330,8 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     await events.update(app, windows: currentWindows)
                 }
                 try Task.checkCancellation()
-                let latest = History(boot: boot, launch: launch, windows: entries, running: true, outlook: outlook)
+                var latest = History(boot: boot, launch: launch, windows: entries, running: true, outlook: outlook,
+                                     capturedAt: old?.capturedAt)
                 // Opening an editor only to review permission must not replay or clear its prior files.
                 if openedForSetup, !latest.hasRecovery, let prior = old, prior.hasRecovery {
                     let held = prior.holdingSetupLaunch(boot: boot, launch: launch)
@@ -226,16 +341,18 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                 }
                 if !latest.hasRecovery, old?.hasRecovery == true, !(explicitResume && (relaunched || newBoot)) {
                     // Office can drop its windows before its process exits.
-                    if emptySince[app] == nil {
-                        emptySince[app] = Date()
+                    if emptySince == nil {
+                        emptySince = Date()
                         await MainActor.run { events.confirmEmptyLater(app) }
                     }
-                    if Date().timeIntervalSince(emptySince[app]!) < 20 { continue }
-                } else { emptySince[app] = nil }
-                let data = try encoder.encode(latest)
-                if data != oldData { try data.write(to: file, options: .atomic) }
-                if !openedForSetup, !currentWindows.isEmpty, timedCapture[app] != launch {
-                    timedCapture[app] = launch
+                    if Date().timeIntervalSince(emptySince!) < 20 { continue }
+                } else { emptySince = nil }
+                if try encoder.encode(latest) != oldData || (latest.capturedAt == nil && latest.hasRecovery && !captureIncomplete && !openedForSetup) {
+                    if !captureIncomplete && !openedForSetup { latest.capturedAt = Date() }
+                    try encoder.encode(latest).write(to: file, options: .atomic)
+                }
+                if !openedForSetup, !currentWindows.isEmpty, timedCapture != launch {
+                    timedCapture = launch
                     await supportLog?.record(.monitoring, .capture, captureIncomplete ? .failed : .succeeded,
                                              app: app, started: captureStarted)
                 }

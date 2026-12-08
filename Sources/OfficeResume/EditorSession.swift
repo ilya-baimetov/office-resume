@@ -835,18 +835,20 @@ func resolveEditorWindows(_ app: Office, observations: [(window: Window, caption
     return EditorWindowCapture(windows: entries, incomplete: incomplete)
 }
 
-func restoreNamedEditorCheckpoint(_ app: Office, views: [Window]) async throws {
+func beginNamedEditorCheckpoint(_ app: Office, views: [Window]) async throws -> HostOperation<Void> {
     let paths = Set(views.compactMap(\.file))
     guard !paths.isEmpty else {
         if !views.isEmpty { throw RecoveryItemsSkipped(count: views.count) }
-        return
+        return .finished(())
     }
     let host = try EditorAdapter(app, retryInventory: false)
     let process = try await runningEditor(app)
     let opened = try await restoreNamedEditorFiles(host, process: process, views: views, preauthorized: false)
-    try await restoreNamedViews(app: app, windows: views.filter { $0.file.map(opened.contains) == true }, process: process)
+    let restored = views.filter { $0.file.map(opened.contains) == true }
     let skipped = paths.subtracting(opened).count + views.filter { $0.file == nil }.count
-    if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
+    return try await beginNamedWindowLayout(app: app, savedWindows: restored, process: process) {
+        if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
+    }
 }
 
 private func runningEditor(_ app: Office) async throws -> NSRunningApplication {

@@ -340,7 +340,8 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         let available = Office.allCases.contains { $0.running != nil }
         add("Quit Office", #selector(quitOffice),
             enabled: available && trusted && !working && !updates.interactive && subscription.enabled)
-        let hasSession = hasPlannedSession() || FileManager.default.fileExists(atPath: wordSessionRoot.appendingPathComponent("state.json").path)
+        let hasSession = hasPlannedSession() || hasMonitoredSession(in: officeSupportDirectory.appendingPathComponent("Monitor"))
+            || FileManager.default.fileExists(atPath: wordSessionRoot.appendingPathComponent("state.json").path)
         add("Resume Office", #selector(resumeOffice),
             enabled: hasSession && trusted && !working && !updates.interactive && subscription.enabled)
         if currentIssue != nil { add("Show Issue Details…", #selector(showIssue)) }

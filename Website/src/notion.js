@@ -4,6 +4,10 @@ const BATCH_SIZE = 3;
 const RETRY_MILLIS = 10 * 60_000;
 const ACTIVE_GRANT = "Perpetual · active until revoked";
 const METRICS = ["Downloads", "Version installs", "Free users", "Launch discounts", "Last synced"];
+const FUNNEL_TITLE = "Weekly launch funnel";
+const FUNNEL_COLUMNS = ["Week of (UTC)", "Website downloads", "Linked installs", "Verified trials", "Paid accounts", "Updater downloads"];
+const WEEK_MILLIS = 7 * 86_400_000;
+const FUNNEL_WEEKS = 8;
 
 class NotionError extends Error {
   constructor(status) {
@@ -291,7 +295,8 @@ async function findDashboard(notion, id) {
       for (const block of response.results) {
         const content = plain(block[block.type]?.rich_text);
         const label = METRICS.find(metric => content.startsWith(`${metric} ·`) || content.startsWith(`${metric}:`));
-        if (label && ["callout", "paragraph"].includes(block.type)) blocks[label] = { id: block.id, type: block.type, content };
+        if (label && ["callout", "paragraph"].includes(block.type)) blocks[label] = { id: block.id, type: block.type, content, parent };
+        if (parent === id && block.type === "toggle" && content === FUNNEL_TITLE) blocks.funnel = block.id;
         if (block.has_children && ["column_list", "column", "callout"].includes(block.type)) await visit(block.id);
       }
       cursor = response.has_more ? response.next_cursor : null;
@@ -300,6 +305,90 @@ async function findDashboard(notion, id) {
   await visit(id);
   if (!METRICS.every(label => blocks[label])) throw new Error("The OfficeResume dashboard counters could not be found");
   return blocks;
+}
+
+export async function weeklyLaunchFunnel(db, now) {
+  const monday = new Date(now);
+  monday.setUTCHours(0, 0, 0, 0);
+  monday.setUTCDate(monday.getUTCDate() - (monday.getUTCDay() + 6) % 7);
+  const oldest = monday.getTime() - (FUNNEL_WEEKS - 1) * WEEK_MILLIS;
+  const { results } = await db.prepare(`
+    WITH RECURSIVE weeks(week) AS (
+      SELECT ?1 UNION ALL SELECT week + ?2 FROM weeks WHERE week < ?3
+    ), activity AS (
+      SELECT downloaded_at - ((downloaded_at - ?1) % ?2) AS week,
+        count(*) FILTER (WHERE source = 'website') AS website,
+        count(*) FILTER (WHERE source = 'website' AND installed_at <= ?4) AS installed,
+        count(*) FILTER (WHERE source = 'in_app') AS updater
+      FROM downloads WHERE downloaded_at BETWEEN ?1 AND ?4 GROUP BY 1
+    ), conversions AS (
+      SELECT d.downloaded_at - ((d.downloaded_at - ?1) % ?2) AS week,
+        count(*) AS trials,
+        count(*) FILTER (WHERE EXISTS (
+          SELECT 1 FROM checkouts c WHERE c.account_id = a.id AND c.state = 'paid'
+            AND c.paid_at BETWEEN a.trial_started_at AND ?4
+        )) AS paid
+      FROM downloads d JOIN accounts a ON a.id = d.account_id
+      WHERE d.source = 'website' AND d.downloaded_at BETWEEN ?1 AND ?4 AND d.activated_at <= ?4
+        AND a.email_verified_at <= ?4 AND a.trial_started_at BETWEEN d.downloaded_at AND ?4
+        AND NOT EXISTS (
+          SELECT 1 FROM downloads earlier
+          WHERE earlier.account_id = a.id AND earlier.source = 'website' AND earlier.activated_at <= ?4
+            AND (earlier.downloaded_at, earlier.id) < (d.downloaded_at, d.id)
+        )
+      GROUP BY 1
+    )
+    SELECT weeks.week, COALESCE(activity.website, 0) AS website, COALESCE(activity.installed, 0) AS installed,
+      COALESCE(conversions.trials, 0) AS trials, COALESCE(conversions.paid, 0) AS paid,
+      COALESCE(activity.updater, 0) AS updater
+    FROM weeks LEFT JOIN activity USING (week) LEFT JOIN conversions USING (week)
+    ORDER BY weeks.week DESC
+  `).bind(oldest, WEEK_MILLIS, monday.getTime(), now).all();
+  return results;
+}
+
+function funnelRow(values) {
+  return { type: "table_row", table_row: { cells: values.map(value => [richText(String(value))]) } };
+}
+
+async function updateFunnel(db, notion, page, funnel, anchor, now) {
+  const rows = await weeklyLaunchFunnel(db, now);
+  const children = [funnelRow(FUNNEL_COLUMNS), ...rows.map(row => funnelRow([
+    new Date(row.week).toISOString().slice(0, 10), row.website, row.installed, row.trials, row.paid, row.updater,
+  ]))];
+  if (!funnel) {
+    const result = await notion("PATCH", `/blocks/${page}/children`, {
+      ...(anchor && { after: anchor }),
+      children: [{ type: "toggle", toggle: { rich_text: [richText(FUNNEL_TITLE)], children: [
+        { type: "paragraph", paragraph: { rich_text: [richText(
+          "Website installs, verified trials and completed purchases count toward the original download week. Each verified account counts once. Updater downloads are counted separately.",
+        )] } },
+      ] } }],
+    });
+    funnel = result.results[0].id;
+  }
+  const { results: blocks } = await notion("GET", `/blocks/${funnel}/children`);
+  const table = blocks.find(block => block.type === "table");
+  if (!table) {
+    await notion("PATCH", `/blocks/${funnel}/children`, {
+      children: [{ type: "table", table: { table_width: FUNNEL_COLUMNS.length, has_column_header: true, children } }],
+    });
+    return;
+  }
+  if (table.table.table_width !== FUNNEL_COLUMNS.length) throw new Error("Weekly launch funnel table has a different width");
+  const path = `/blocks/${table.id}/children`;
+  const { results: existing } = await notion("GET", path);
+  for (const [index, child] of children.entries()) {
+    const row = existing[index];
+    if (!row) {
+      await notion("PATCH", path, { children: children.slice(index) });
+      break;
+    }
+    const cells = child.table_row.cells;
+    if (cells.some((cell, column) => plain(cell) !== plain(row.table_row.cells[column]))) {
+      await notion("PATCH", `/blocks/${row.id}`, { table_row: child.table_row });
+    }
+  }
 }
 
 async function updateDashboard(db, notion, page, now) {
@@ -332,6 +421,7 @@ async function updateDashboard(db, notion, page, now) {
   if (stamp !== content) {
     await notion("PATCH", `/blocks/${id}`, { [type]: { rich_text: [richText(stamp, { italic: true })] } });
   }
+  await updateFunnel(db, notion, page, blocks.funnel, blocks["Last synced"].parent === page ? id : null, now);
 }
 
 export async function syncNotion(env, { fetchImpl = fetch.bind(globalThis), now = Date.now } = {}) {

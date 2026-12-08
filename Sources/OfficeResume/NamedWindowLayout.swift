@@ -150,18 +150,32 @@ private func addExcelView(file: URL, observed: Int) throws {
     _ = try runSubprocess("/usr/bin/osascript", ["-e", script, canonical, String(observed)], timeout: .seconds(10))
 }
 
-func restoreNamedViews(app: Office, entry: PlannedHost, process captured: NSRunningApplication? = nil) async throws {
-    try await restoreNamedViews(app: app, windows: entry.windows, process: captured)
+private enum AdditionalViewCommand {
+    case workbookCommand
+    case windowMenu
 }
 
-func restoreNamedViews(app: Office, windows savedWindows: [Window], process captured: NSRunningApplication? = nil) async throws {
-    guard app != .outlook else { return }  // Outlook's adapter verifies mailbox views.
-    let groups = Dictionary(grouping: savedWindows.compactMap { view in
-        view.file.map { ($0.isFileURL ? $0.standardizedFileURL : $0, view) }
-    }, by: { $0.0 })
-    guard !groups.isEmpty else { return }
-    guard let process = captured ?? app.running, !process.isTerminated else { throw Failure("The editor closed before restoring its window layout.") }
+func beginNamedWindowLayout<T>(app: Office, savedWindows: [Window], process: NSRunningApplication,
+                               completed: @escaping () throws -> T) async throws -> HostOperation<T> {
+    guard app != .outlook else { return .finished(try completed()) } // Outlook verifies mailbox views.
+    var groups: [URL: [Window]] = [:]
+    for view in savedWindows {
+        guard let file = view.file else { continue }
+        groups[file.isFileURL ? file.standardizedFileURL : file, default: []].append(view)
+    }
+    guard !groups.isEmpty else { return .finished(try completed()) }
+    let command: AdditionalViewCommand = app == .excel ? .workbookCommand : .windowMenu
+    func finish() async throws -> T {
+        try await restoreNamedViews(app: app, groups: groups, process: process, command: command)
+        return try completed()
+    }
+    if command == .windowMenu, groups.values.contains(where: { $0.count > 1 }) { return .foreground(finish) }
+    return .finished(try await finish())
+}
 
+private func restoreNamedViews(app: Office, groups: [URL: [Window]], process: NSRunningApplication,
+                               command: AdditionalViewCommand) async throws {
+    guard !process.isTerminated else { throw Failure("The editor closed before restoring its window layout.") }
     let screens = await MainActor.run { screenBounds() }
     // Layout is optional once the documents have been recovered.
     try Task.checkCancellation()
@@ -170,10 +184,10 @@ func restoreNamedViews(app: Office, windows savedWindows: [Window], process capt
         guard let file = editorWindowURL(element) else { return nil }
         return record(element, file: file)
     }, by: { $0.file.map { $0.isFileURL ? $0.standardizedFileURL : $0 } })
-    for (file, group) in groups {
-        if group.count == 1, let views = live[file], views.count == 1,
-           namedFrameMatches(group[0].1, views[0], screens: screens) { continue }
-        do { try await restoreViews(of: file, saved: group.map { $0.1 }, app: app, process: process, screens: screens) }
+    for (file, saved) in groups {
+        if saved.count == 1, let views = live[file], views.count == 1,
+           namedFrameMatches(saved[0], views[0], screens: screens) { continue }
+        do { try await restoreViews(of: file, saved: saved, process: process, command: command, screens: screens) }
         catch is CancellationError { throw CancellationError() }
         catch {
             // Window layout placement is best-effort: keep restoring remaining views without failing.
@@ -236,7 +250,7 @@ private func addViewFromWindowMenu(file: URL, target: AXUIElement, process: NSRu
     }
 }
 
-private func restoreViews(of file: URL, saved: [Window], app: Office, process: NSRunningApplication,
+private func restoreViews(of file: URL, saved: [Window], process: NSRunningApplication, command: AdditionalViewCommand,
                           screens: [(display: CGRect, visible: CGRect)]) async throws {
     func views() throws -> [AXUIElement] {
         guard !process.isTerminated else { throw Failure("The editor restarted while restoring windows.") }
@@ -252,9 +266,10 @@ private func restoreViews(of file: URL, saved: [Window], app: Office, process: N
     guard !live.isEmpty else { throw Failure("No window exposes the captured file \(file.lastPathComponent).") }
     while live.count < saved.count {
         let previous = live.count
-        if app == .excel {
+        switch command {
+        case .workbookCommand:
             try addExcelView(file: file, observed: previous)
-        } else {
+        case .windowMenu:
             try await addViewFromWindowMenu(file: file, target: live[0], process: process, observed: previous)
         }
         live = try views()

@@ -11,6 +11,7 @@ struct PlannedHost: Codable {
     var skippedItems: Int?
     var quitIncomplete: Bool?
     var recoverWhenOpened: Bool?
+    var capturedAt: Date?
 
     func canMonitorOpenHost(_ process: NSRunningApplication?) -> Bool {
         quitIncomplete == true && process != nil
@@ -99,6 +100,41 @@ private func preparedInventory(_ host: PlannedHost, app: Office, in root: URL) -
 func hasPlannedSession(in root: URL = plannedSessionRoot) -> Bool {
     if FileManager.default.fileExists(atPath: root.appendingPathComponent("current.json").path) { return true }
     return Office.allCases.contains { app in (try? interruptedHost(app, in: root)) != nil }
+}
+
+func hasMonitoredSession(in directory: URL) -> Bool {
+    Office.allCases.contains { savedMonitoredHistory($0, in: directory)?.hasRecovery == true }
+}
+
+enum SessionRecoverySource: Equatable { case planned, monitored }
+
+private func checkpointDate(_ host: PlannedHost, app: Office, root: URL) -> Date? {
+    host.capturedAt ?? (try? preparedInventory(host, app: app, in: root)
+        .resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+}
+
+func monitorIsNewerThanPlan(_ monitored: History?, _ planned: PlannedHost, app: Office, root: URL) -> Bool {
+    guard let observed = monitored?.capturedAt, let prepared = checkpointDate(planned, app: app, root: root)
+    else { return false }
+    return observed > prepared
+}
+
+func latestRecoverySource(planned: PlannedHost?, monitored: History?,
+                          legacyPlannedDate: Date? = nil) -> SessionRecoverySource? {
+    guard let planned else { return monitored?.hasRecovery == true ? .monitored : nil }
+    if let monitored, let capture = monitored.capturedAt,
+       let plannedCapture = planned.capturedAt ?? legacyPlannedDate, capture > plannedCapture {
+        if monitored.hasRecovery { return .monitored }
+        // An intentionally empty recent workspace supersedes a consumed plan.
+        return planned.resumedLaunch == nil ? .planned : nil
+    }
+    // Old monitor files have no capture date and can be rewritten at exit
+    // or during replay. Keep an unconsumed plan when the ordering is unclear.
+    if planned.resumedLaunch != nil, monitored?.hasRecovery == true,
+       monitored?.capturedAt == nil || (planned.capturedAt ?? legacyPlannedDate) == nil {
+        return .monitored
+    }
+    return .planned
 }
 
 func interruptedHost(_ app: Office, in root: URL) throws -> PlannedHost? {
@@ -214,15 +250,9 @@ private struct OfficeHostAdapter {
                         try await resumeEditorSession(app, from: folder, capturedWithoutWindows: launchingWithoutWindows)
                         skipped = 0
                     } catch let partial as RecoveryItemsSkipped { skipped = partial.count }
-                    let paths = entry.windows.compactMap { $0.file?.standardizedFileURL }
-                    if app != .excel, Set(paths).count < paths.count {
-                        return .foreground {
-                            try await restoreNamedViews(app: app, entry: entry, process: process)
-                            return try completed(skipped)
-                        }
+                    return try await beginNamedWindowLayout(app: app, savedWindows: entry.windows, process: process) {
+                        try completed(skipped)
                     }
-                    try await restoreNamedViews(app: app, entry: entry, process: process)
-                    return .finished(try completed(skipped))
                 }
             )
         }
@@ -350,28 +380,15 @@ private func prepareHost(_ app: Office, process: NSRunningApplication, previous:
     }
 }
 
-func recoverPreparedHost(_ app: Office, entry: PlannedHost, process: NSRunningApplication,
-                         root: URL, session: PlannedSession) async throws -> Int {
+func beginPreparedHostRecovery(_ app: Office, entry: PlannedHost, process: NSRunningApplication,
+                               root: URL) async throws -> HostOperation<(Date, Int)> {
     guard let launch = process.launchDate else { throw Failure("The application launch is unidentified.") }
     let folder = entry.directory(app, in: root)
     _ = try profileDestination(folder.path)
     try await AutomationSetup().requireForCommand(app, capturedPID: process.processIdentifier)
     // Older Outlook generations belong to separate sessions. The explicit
     // Resume operation reconciles those in their original order.
-    let operation = try await OfficeHostAdapter.forApp(app).resume(process, launch, folder, entry, false, [])
-    let (restoredLaunch, skipped): (Date, Int)
-    switch operation {
-    case .finished(let result): (restoredLaunch, skipped) = result
-    case .foreground(let finish): (restoredLaunch, skipped) = try await finish()
-    }
-    var restored = entry
-    restored.resumedLaunch = restoredLaunch
-    restored.skippedItems = skipped > 0 ? skipped : nil
-    restored.quitIncomplete = nil
-    var updated = session
-    updated.hosts[app.rawValue] = restored
-    try updated.write(root)
-    return skipped
+    return try await OfficeHostAdapter.forApp(app).resume(process, launch, folder, entry, false, [])
 }
 
 func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.allCases, supportLog: SupportLog? = nil,
@@ -407,7 +424,8 @@ func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.a
                                      generation: generation, root: root, monitorDirectory: monitorDirectory)
     }) { app, outcome in
         switch outcome {
-        case .success(let entry):
+        case .success(var entry):
+            entry.capturedAt = Date()
             await supportLog?.record(.quitOffice, .prepare, .succeeded, app: app, started: preparationStarted)
             if app == .outlook, let prior = previousHosts[app.rawValue], prior.generation != entry.generation {
                 saved.outstandingOutlook = (saved.outstandingOutlook ?? []) + [prior]
@@ -489,59 +507,87 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
     let interrupted = try interruptedHosts(in: root)
     var saved = try PlannedSession.read(root) ?? PlannedSession(version: 1, hosts: [:])
     saved.hosts.merge(interrupted) { current, staged in current.resumedLaunch == nil ? current : staged }
+    let monitorDirectory = root.deletingLastPathComponent().appendingPathComponent("Monitor", isDirectory: true)
+    let monitored = Dictionary(uniqueKeysWithValues: Office.allCases.compactMap { app in
+        savedMonitoredHistory(app, in: monitorDirectory).map { (app, $0) }
+    })
     var errors: [String] = []
     let legacyAvailable = root == plannedSessionRoot && FileManager.default.fileExists(atPath: wordSessionRoot.appendingPathComponent("state.json").path)
+    let shouldResumeLegacyWord: Bool
     if legacyAvailable {
         do {
             let state = try wordMonitorState(wordSessionRoot)
             let completed = Office.word.running?.launchDate.flatMap { date in
                 state?.resumedLaunch.map { abs($0 - date.timeIntervalSince1970) < 0.001 }
             } ?? false
-            if state?.pending == true || (saved.hosts.isEmpty && !completed && (state?.skippedCount ?? 0) == 0) {
-                guard let wordLock = try WordCommandLock(wordSessionRoot) else { throw Failure("Word recovery is in progress.") }
-                defer { withExtendedLifetime(wordLock) {} }
-                try await authorize(.word)
-                try await resumeWordSession(root: wordSessionRoot)
-            }
-        } catch { errors.append("Word: " + error.localizedDescription) }
-    }
-    guard !saved.hosts.isEmpty || legacyAvailable else { throw Failure("No saved Office session.") }
+            shouldResumeLegacyWord = state?.pending == true ||
+                (saved.hosts.isEmpty && monitored[.word]?.hasRecovery != true && !completed && (state?.skippedCount ?? 0) == 0)
+        } catch {
+            shouldResumeLegacyWord = false
+            errors.append("Word: " + error.localizedDescription)
+        }
+    } else { shouldResumeLegacyWord = false }
     let outstandingOutlook = saved.outstandingOutlook ?? []
     let hosts = saved.hosts
-    let hasPending = hosts.values.contains { $0.resumedLaunch == nil } || !outstandingOutlook.isEmpty
-    let apps = Office.allCases.filter { app in
-        guard let entry = hosts[app.rawValue] else { return false }
-        return !hasPending || entry.resumedLaunch == nil
+    let sources = Dictionary(uniqueKeysWithValues: Office.allCases.compactMap { app -> (Office, SessionRecoverySource)? in
+        if app == .word && shouldResumeLegacyWord { return nil }
+        var entry = hosts[app.rawValue]
+        if let completed = entry, completed.resumedLaunch != nil,
+           !FileManager.default.fileExists(atPath: preparedInventory(completed, app: app, in: root).path) {
+            entry = nil
+        }
+        let legacyDate = entry.flatMap { checkpointDate($0, app: app, root: root) }
+        return latestRecoverySource(planned: entry, monitored: monitored[app], legacyPlannedDate: legacyDate).map { (app, $0) }
+    })
+    let apps = Office.allCases.filter { sources[$0] != nil || ($0 == .word && shouldResumeLegacyWord) }
+    guard !apps.isEmpty || !outstandingOutlook.isEmpty || legacyAvailable else {
+        throw Failure("No saved Office session.")
     }
     // Launch Services can start independent hosts in the background. Finish launching
     // before the first focus-sensitive restore. Each host still gets its own permission
     // check and receipt.
     let restoreStarted = ContinuousClock.now
     let coldHosts = apps.filter { app in
-        guard let entry = hosts[app.rawValue], app.running == nil,
+        guard sources[app] == .planned, let entry = hosts[app.rawValue], app.running == nil,
               (try? profileDestination(entry.directory(app, in: root).path)) != nil else { return false }
         return FileManager.default.fileExists(atPath: preparedInventory(entry, app: app, in: root).path)
     }
-    if customAuthorization == nil && coldHosts.count > 1 {
-        await withTaskGroup(of: Void.self) { group in
-            for app in coldHosts {
-                group.addTask { @MainActor in
-                    let setup = AutomationSetup()
-                    if app.running == nil, let url = setup.installed(app) { _ = try? await setup.open(url) }
-                }
+    try await runHostOperations(apps, perform: { app -> HostOperation<(Date, Int)?> in
+        if app == .word && shouldResumeLegacyWord {
+            return .foreground {
+                guard let wordLock = try WordCommandLock(wordSessionRoot) else { throw Failure("Word recovery is in progress.") }
+                defer { withExtendedLifetime(wordLock) {} }
+                try await authorize(.word)
+                try await resumeWordSession(root: wordSessionRoot)
+                return nil
             }
         }
-    }
-    try await runHostOperations(apps, perform: { app -> HostOperation<(Date, Int)> in
+        if sources[app] == .monitored, let history = monitored[app] {
+            if let customAuthorization { try await customAuthorization(app) }
+            let recoveryFile = monitorDirectory.appendingPathComponent(app.rawValue + "-before-restore.json")
+            if let outlook = history.outlook { try persist(outlook, to: recoveryFile) }
+            switch try await beginMonitoredRecovery(app, history: history, outlookFile: recoveryFile) {
+            case .finished: return .finished(nil)
+            case .foreground(let finish): return .foreground { try await finish(); return nil }
+            }
+        }
+        if sources[app] == nil { return .finished(nil) }
         guard let entry = hosts[app.rawValue] else { throw Failure("Missing host checkpoint.") }
         let folder = entry.directory(app, in: root)
         _ = try profileDestination(folder.path)
         let launchingWithoutWindows = entry.windows.isEmpty && (coldHosts.contains(app) || app.running == nil)
+        if customAuthorization == nil, coldHosts.count > 1, coldHosts.contains(app), app.running == nil {
+            let setup = await AutomationSetup()
+            if let url = await setup.installed(app) { _ = try? await setup.open(url) }
+        }
         try await authorize(app)
         let (process, launch) = try runningHost(app)
-        return try await OfficeHostAdapter.forApp(app).resume(
+        switch try await OfficeHostAdapter.forApp(app).resume(
             process, launch, folder, entry, launchingWithoutWindows, outstandingOutlook
-        )
+        ) {
+        case .finished(let result): return .finished(result)
+        case .foreground(let finish): return .foreground { try await finish() }
+        }
     }, beforeForeground: {
         for prior in outstandingOutlook {
             do {
@@ -556,23 +602,30 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
             } catch { errors.append("Outlook: " + error.localizedDescription) }
         }
     }) { app, result in
-        guard var entry = hosts[app.rawValue] else { return }
         do {
-            let (launch, skipped) = try result.get()
-            entry.resumedLaunch = launch
-            entry.skippedItems = skipped > 0 ? skipped : nil
-            entry.quitIncomplete = nil
-            var candidate = saved
-            candidate.hosts[app.rawValue] = entry
-            try saved.publish(candidate, to: root)
-            if interrupted[app.rawValue]?.generation == entry.generation {
-                try FileManager.default.removeItem(at: preparingFile(app, in: root))
+            if let (launch, skipped) = try result.get(), var entry = hosts[app.rawValue] {
+                entry.resumedLaunch = launch
+                entry.skippedItems = skipped > 0 ? skipped : nil
+                entry.quitIncomplete = nil
+                var candidate = saved
+                candidate.hosts[app.rawValue] = entry
+                try saved.publish(candidate, to: root)
+                if interrupted[app.rawValue]?.generation == entry.generation {
+                    try FileManager.default.removeItem(at: preparingFile(app, in: root))
+                }
+                if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
             }
-            if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
             await supportLog?.record(.resumeOffice, .restore, .succeeded, app: app, started: restoreStarted)
         } catch {
             await supportLog?.record(.resumeOffice, .restore, .failed, app: app, error: error, started: restoreStarted)
             errors.append("\(app): \(error.localizedDescription)")
+        }
+        if sources[app] == .monitored, let history = monitored[app], let launch = app.running?.launchDate {
+            do {
+                let resumed = history.recordingReplay(boot: try bootID(), originalLaunch: launch,
+                                                       originalExited: false, discoverLaunch: { nil })
+                try persist(JSONEncoder().encode(resumed), to: monitoredHistoryFile(app, in: monitorDirectory))
+            } catch { errors.append("\(app): \(error.localizedDescription)") }
         }
     }
     if !errors.isEmpty { throw Failure(errors.joined(separator: "\n")) }

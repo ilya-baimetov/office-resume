@@ -2,6 +2,34 @@ import XCTest
 @testable import OfficeResume
 
 final class RecoveryHarnessTests: XCTestCase {
+    func testSlowOutlookRecoveryDoesNotBlockTheEditorMonitorLanes() async throws {
+        let inbox = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let finishOutlook = AsyncStream<Void>.makeStream()
+        let outlookStarted = expectation(description: "Outlook is recovering")
+        let editorsFinished = expectation(description: "The three editors finish while Outlook is blocked")
+        editorsFinished.expectedFulfillmentCount = 3
+        let coordinator = MonitorRecoveryCoordinator()
+        let monitor = Task {
+            try await runMonitorLanes(inbox.stream, takePending: { Set(Office.allCases) }) { app, signals in
+                for await _ in signals {
+                    try await coordinator.recover { () async throws -> HostOperation<Void> in
+                        if app == .outlook {
+                            outlookStarted.fulfill()
+                            for await _ in finishOutlook.stream { break }
+                        }
+                        return .finished(())
+                    }
+                    if app != .outlook { editorsFinished.fulfill() }
+                }
+            }
+        }
+        inbox.continuation.yield()
+        await fulfillment(of: [outlookStarted, editorsFinished], timeout: 3)
+        finishOutlook.continuation.finish()
+        inbox.continuation.finish()
+        try await monitor.value
+    }
+
     func testPreparedCheckpointIsEligibleOnlyForANewUserLaunch() {
         let first = Date(timeIntervalSinceReferenceDate: 100)
         let later = first.addingTimeInterval(1)

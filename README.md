@@ -21,7 +21,7 @@ When Office Resume is running, quit and reopen an Office app the usual way. Word
 | Menu action | What it does |
 | --- | --- |
 | **Quit Office** | Saves edited named documents to their original files, captures editable untitled content where possible, and checks Outlook drafts in their account’s Drafts folder. Each eligible host quits after its checkpoint is published. |
-| **Resume Office** | Reopens the captured apps and documents. Outlook attempts to reopen the saved drafts for editing. A draft verified in Drafts can remain there if its compose window cannot yet be reopened. |
+| **Resume Office** | Restores each app from its latest usable checkpoint, captured during normal monitoring or by **Quit Office**. Outlook attempts to reopen saved drafts for editing. A verified draft can remain in Drafts if its compose window cannot be reopened. |
 | **Open at Login** | Registers the menu bar app using macOS Login Items when selected. A planned session waits for **Resume Office** after login. |
 
 A single Swift process owns the menu and the observers. It starts automation helpers for individual operations. The runtime uses Accessibility and Office automation. The app keeps session inventories and recovery packages in `~/.OfficeResume/Sessions/`, window history in `~/.OfficeResume/Monitor/`, and disposable files in `~/.OfficeResume/Temp/`. The original named files remain in their existing locations.
@@ -55,7 +55,7 @@ Run `uv run scripts/verify-excel-inventory.py .build/diagnostics/release/office-
 
 Each capture requires a new filename. File URLs identify supported locally accessible documents. Window titles alone cannot distinguish duplicate names, changed accounts or unrelated drafts. Restore reports partial coverage when a window has no usable identity. A window snapshot stores metadata and relies on separate checkpoints for unsaved content.
 
-To monitor saved-file windows in the foreground, run the following command. Stopping the monitor retains its checkpoints. The Swift monitor scans once at startup and refreshes the affected editor on launch, exit and supported Accessibility window notifications. It coalesces bursts, reconciles after wake and scans all three editors about once a minute to catch missed events. When the last window disappears, one delayed check confirms whether the editor stayed open for twenty seconds. A file intentionally closed immediately before quit can still be present in that interval's checkpoint.
+To monitor saved-file windows in the foreground, run the following command. Stopping the monitor retains its checkpoints. The Swift monitor refreshes each affected app independently at startup, after wake and on launch, exit and supported Accessibility window notifications. It coalesces bursts of events. When the last window disappears, one delayed check confirms whether the app stayed open for twenty seconds. A file intentionally closed immediately before quit can still be present in that interval's checkpoint.
 
 ```sh
 .build/diagnostics/release/office-resume watch

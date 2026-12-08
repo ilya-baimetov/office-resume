@@ -225,7 +225,7 @@ final class PlannedSessionTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: stage.path))
     }
 
-    func testPartialResumeRetrySkipsAlreadyResumedHostsAndPreservesReceipts() async throws {
+    func testResumeSkipsAnAlreadyResumedHostWhoseCheckpointIsGone() async throws {
         let priorLaunch = Date(timeIntervalSinceReferenceDate: 500)
         let resumedWord = PlannedHost(generation: UUID(), launch: priorLaunch, pid: 10, windows: [], resumedLaunch: priorLaunch)
         let pendingExcel = PlannedHost(generation: UUID(), launch: priorLaunch, pid: 11, windows: [], resumedLaunch: nil)
@@ -244,9 +244,47 @@ final class PlannedSessionTests: XCTestCase {
             XCTAssertTrue(error.localizedDescription.contains("Pending host failed"))
         }
         let checks = await checked.apps
-        XCTAssertEqual(checks, [.excel], "Already-resumed Word must not be re-run while Excel is pending")
+        XCTAssertEqual(checks, [.excel], "Already-resumed Word has no remaining recovery data")
         let disk = try XCTUnwrap(PlannedSession.read(root))
         XCTAssertEqual(disk.hosts[Office.word.rawValue]?.resumedLaunch, priorLaunch)
         XCTAssertNil(disk.hosts[Office.excel.rawValue]?.resumedLaunch)
+    }
+
+    func testResumeCombinesPlannedAndMonitoredCheckpointsAcrossFourApps() async throws {
+        let sessions = root.appendingPathComponent("Sessions")
+        let monitor = root.appendingPathComponent("Monitor")
+        try FileManager.default.createDirectory(at: sessions, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: monitor, withIntermediateDirectories: false)
+
+        let earlier = Date(timeIntervalSinceReferenceDate: 100)
+        let later = earlier.addingTimeInterval(20)
+        let olderPlan = PlannedHost(generation: UUID(), launch: earlier, pid: 1, windows: [], capturedAt: earlier)
+        let newerPlan = PlannedHost(generation: UUID(), launch: earlier, pid: 2, windows: [], capturedAt: later)
+        try PlannedSession(version: 1, hosts: [
+            Office.excel.rawValue: newerPlan,
+            Office.powerpoint.rawValue: olderPlan
+        ]).write(sessions)
+
+        let window = Window(file: URL(fileURLWithPath: "/fixture/recovery-document"))
+        for (app, capture) in [(Office.word, earlier), (.excel, earlier), (.powerpoint, later), (.outlook, later)] {
+            let history = History(boot: "fixture", launch: earlier, windows: app == .outlook ? [] : [window], running: false,
+                                  outlook: app == .outlook ? Data("{}".utf8) : nil, capturedAt: capture)
+            try JSONEncoder().encode(history).write(to: monitoredHistoryFile(app, in: monitor))
+        }
+        let authorizations = RecordedHosts()
+        do {
+            _ = try await resumePlannedOffice(root: sessions) { app in
+                await authorizations.append(app)
+                throw Failure("Headless authorization stop")
+            }
+            XCTFail("Expected fixture authorization to stop before crossing into Office")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("Headless authorization stop"))
+        }
+        let authorized = await authorizations.apps
+        XCTAssertEqual(Set(authorized), Set(Office.allCases))
+        XCTAssertEqual(latestRecoverySource(planned: newerPlan, monitored: savedMonitoredHistory(.excel, in: monitor)), .planned)
+        XCTAssertEqual(latestRecoverySource(planned: olderPlan, monitored: savedMonitoredHistory(.powerpoint, in: monitor)), .monitored)
+        XCTAssertTrue(monitorIsNewerThanPlan(savedMonitoredHistory(.powerpoint, in: monitor), olderPlan, app: .powerpoint, root: sessions))
     }
 }

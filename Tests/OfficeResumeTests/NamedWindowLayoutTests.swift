@@ -79,13 +79,14 @@ final class NamedWindowLayoutTests: XCTestCase {
             let bundle = try XCTUnwrap(NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.rawValue))
             let process = try await NSWorkspace.shared.open([file], withApplicationAt: bundle, configuration: .init())
             func views() throws -> [AXUIElement] { try windows(process).filter { documentURL($0) == file } }
-            for _ in 0..<50 where (try? views().count) != 1 { try await Task.sleep(nanoseconds: 100_000_000) }
-            let original = try XCTUnwrap(views().first)
+            let arrival = await EditorWindowArrival(process: process)
+            let initial = try await arrival.observe(views, until: { $0.count == 1 })
+            XCTAssertEqual(initial.count, 1)
+            let original = try XCTUnwrap(initial.first)
             let frame = OfficeResume.record(original)
-            let host = PlannedHost(generation: UUID(), launch: try XCTUnwrap(process.launchDate),
-                                   pid: process.processIdentifier, windows: [frame, frame])
             for _ in 0..<2 {
-                try await restoreNamedViews(app: app, entry: host)
+                let layout = try await beginNamedWindowLayout(app: app, savedWindows: [frame, frame], process: process) {}
+                if case .foreground(let finish) = layout { try await finish() }
                 XCTAssertEqual(try views().count, 2)
             }
             // Only close clean fixture windows whose AX document URL still matches.
@@ -97,7 +98,7 @@ final class NamedWindowLayoutTests: XCTestCase {
                       AXUIElementPerformAction(button as! AXUIElement, kAXPressAction as CFString) == .success else {
                     throw Failure("Could not close the disposable view.")
                 }
-                for _ in 0..<50 where (try? views().count) == current.count { try await Task.sleep(nanoseconds: 100_000_000) }
+                _ = try await arrival.observe(views, until: { $0.count < current.count })
             }
             guard try views().isEmpty else { throw Failure("The disposable view remains open.") }
             try FileManager.default.removeItem(at: file)
