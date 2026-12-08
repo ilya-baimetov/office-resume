@@ -3,7 +3,7 @@ const NOTION_VERSION = "2025-09-03";
 const BATCH_SIZE = 3;
 const FREE_YEAR_MS = 365 * 24 * 60 * 60 * 1000;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const METRICS = ["Downloads", "Version installs", "Free users", "Last synced"];
+const METRICS = ["Downloads", "Version installs", "Free users", "Launch discounts", "Last synced"];
 
 class NotionError extends Error {
   constructor(status) {
@@ -142,7 +142,7 @@ async function trashAccessPage(notion, page) {
 }
 
 function accessStatus(expiresAt, now) {
-  if (expiresAt === null) return "Confirmed by Cloudflare";
+  if (expiresAt === null) return "Perpetual · active until revoked";
   const day = new Date(expiresAt).toISOString().slice(0, 10);
   return expiresAt > now ? `Free until ${day} UTC` : `Expired ${day} UTC`;
 }
@@ -172,10 +172,11 @@ async function syncAccess(db, notion, source, now) {
     }
 
     const status = accessStatus(row.expires_at, now());
+    const term = row.expires_at === null ? "Perpetual" : "One year";
     if (!page.is_locked || plain(page.properties.Email?.title) !== row.email || page.properties.Request?.select ||
-        plain(page.properties["Sync status"]?.rich_text) !== status) {
+        plain(page.properties["Sync status"]?.rich_text) !== status || page.properties["Grant term"]?.select?.name !== term) {
       await updatePage(notion, page.id, {
-        Email: title(row.email), Request: { select: null }, "Sync status": { rich_text: [richText(status)] },
+        Email: title(row.email), Request: { select: null }, "Grant term": { select: { name: term } }, "Sync status": { rich_text: [richText(status)] },
       }, true);
     }
   }
@@ -202,20 +203,20 @@ async function syncAccess(db, notion, source, now) {
         expires_at = CASE WHEN enabled = 1 THEN expires_at ELSE excluded.expires_at END,
         notion_page_id = excluded.notion_page_id, notion_synced_at = excluded.changed_at
       WHERE notion_page_id IS NULL AND (enabled = 1 OR changed_at <= ?) RETURNING expires_at`)
-      .bind(email, stamp, page.id, stamp, stamp + FREE_YEAR_MS, Date.parse(page.created_time)).first();
+      .bind(email, stamp, page.id, stamp, latest.properties["Grant term"]?.select?.name === "One year" ? stamp + FREE_YEAR_MS : null, Date.parse(page.created_time)).first();
     if (!grant) {
       await setAccessStatus(notion, page, "This grant was revoked in Cloudflare. Add a new row to grant it again.");
       continue;
     }
     known.set(email, { notion_page_id: page.id });
-    await updatePage(notion, page.id, { Email: title(email), "Sync status": { rich_text: [richText(accessStatus(grant.expires_at, stamp))] } }, true);
+    await updatePage(notion, page.id, { Email: title(email), "Grant term": { select: { name: grant.expires_at === null ? "Perpetual" : "One year" } }, "Sync status": { rich_text: [richText(accessStatus(grant.expires_at, stamp))] } }, true);
   }
 
   for (const row of results) {
     if (!row.enabled || row.notion_page_id || known.get(row.email)?.notion_page_id) continue;
     const page = await notion("POST", "/pages", {
       parent: { type: "data_source_id", data_source_id: source },
-      properties: { Email: title(row.email), "Sync status": { rich_text: [richText(accessStatus(row.expires_at, now()))] } },
+      properties: { Email: title(row.email), "Grant term": { select: { name: row.expires_at === null ? "Perpetual" : "One year" } }, "Sync status": { rich_text: [richText(accessStatus(row.expires_at, now()))] } },
     });
     await notion("PATCH", `/pages/${page.id}`, { is_locked: true });
     await db.prepare(`UPDATE complimentary_access SET notion_page_id = ?, notion_synced_at = ?
@@ -224,16 +225,21 @@ async function syncAccess(db, notion, source, now) {
   }
 }
 
-async function syncUsers(db, notion, kv, source) {
+async function syncUsers(db, notion, kv, source, stamp, legacyFreeEmails) {
   const cursorKey = `notion:users:${source}:cursor`;
   const current = await kv.get(cursorKey) ?? "";
   const { results } = await db.prepare(`WITH users AS (
     SELECT email FROM trials WHERE email > ?1
     UNION SELECT email FROM downloads WHERE email > ?1
     UNION SELECT email FROM app_installations WHERE email > ?1
+    UNION SELECT email FROM subscriptions WHERE email > ?1
+    UNION SELECT email FROM launch_checkouts WHERE state = 'paid' AND email > ?1
     ORDER BY email LIMIT ?2
   )
-  SELECT email,
+  SELECT users.email, sub.plan AS subscription_plan, sub.status AS subscription_status, sub.valid_until,
+    ca.enabled AS free_grant, ca.expires_at AS free_expiry,
+    (SELECT MAX(updates_until) FROM launch_checkouts WHERE email = users.email AND plan = 'lifetime' AND state = 'paid') AS updates_until,
+    (SELECT plan FROM launch_checkouts WHERE email = users.email AND intro = 1 AND state = 'paid' LIMIT 1) AS discount,
     (SELECT started_at FROM trials WHERE trials.email = users.email) AS first_verified,
     (SELECT COUNT(*) FROM downloads WHERE downloads.email = users.email) AS downloads,
     (SELECT COUNT(*) FROM downloads WHERE downloads.email = users.email AND activated_at IS NOT NULL) AS activations,
@@ -243,9 +249,22 @@ async function syncUsers(db, notion, kv, source) {
     (SELECT MAX(build) FROM app_installations WHERE app_installations.email = users.email) AS latest_build,
     MAX(COALESCE((SELECT MAX(recorded_at) FROM app_installations WHERE app_installations.email = users.email), 0),
       COALESCE((SELECT MAX(installed_at) FROM downloads WHERE downloads.email = users.email), 0)) AS last_installed
-  FROM users ORDER BY email`).bind(current, BATCH_SIZE).all();
+  FROM users LEFT JOIN subscriptions sub ON sub.email = users.email
+  LEFT JOIN complimentary_access ca ON ca.email = users.email ORDER BY users.email`).bind(current, BATCH_SIZE).all();
   for (const row of results) {
+    const plans = { monthly: "Monthly", yearly: "Annual", lifetime: "Lifetime" };
+    const activeSub = ["active", "trialing"].includes(row.subscription_status) && Date.parse(row.valid_until) > stamp;
+    const paid = [activeSub && plans[row.subscription_plan], row.updates_until && "Lifetime"].filter(Boolean).join(" + ");
+    const free = row.free_grant == null ? legacyFreeEmails.has(row.email) :
+      row.free_grant === 1 && (row.free_expiry === null || row.free_expiry > stamp);
+    const trial = row.first_verified != null && stamp < row.first_verified + 30 * 86_400_000;
+    const access = free ? (row.free_expiry === null ? "Complimentary · perpetual" : "Complimentary · invitation") :
+      paid || (trial ? "Trial" : "Inactive");
     await upsertPage(notion, source, "Email", row.email, null, {
+      Access: { rich_text: [richText(access)] },
+      "Paid plan": { rich_text: paid ? [richText(paid)] : [] },
+      "Lifetime updates through": date(row.updates_until),
+      "Launch discount": { rich_text: row.discount ? [richText(plans[row.discount])] : [] },
       Email: title(row.email), Downloads: { number: row.downloads }, "Version installs": { number: row.installs },
       "Latest build": { number: row.latest_build }, "Last installed": date(row.last_installed || null),
       "First verified": date(row.first_verified),
@@ -278,16 +297,20 @@ async function updateDashboard(db, notion, kv, page, now) {
     count(CASE WHEN source = 'website' THEN 1 END) AS website,
     count(CASE WHEN source = 'in_app' THEN 1 END) AS in_app,
     (SELECT count(*) FROM app_installations) AS builds,
-    (SELECT count(*) FROM complimentary_access WHERE enabled = 1 AND (expires_at IS NULL OR expires_at > ?)) AS grants
+    (SELECT count(*) FROM complimentary_access WHERE enabled = 1 AND (expires_at IS NULL OR expires_at > ?)) AS grants,
+    (SELECT count(*) FROM launch_checkouts WHERE intro = 1 AND state = 'paid' AND plan = 'monthly') AS monthly,
+    (SELECT count(*) FROM launch_checkouts WHERE intro = 1 AND state = 'paid' AND plan = 'yearly') AS yearly,
+    (SELECT count(*) FROM launch_checkouts WHERE intro = 1 AND state = 'paid' AND plan = 'lifetime') AS lifetime
     FROM downloads`).bind(stamp).first();
   const cacheKey = `notion:dashboard:${page}`;
   const cache = await kv.get(cacheKey, "json");
   if (JSON.stringify(snapshot) === JSON.stringify(cache?.snapshot) && stamp - cache.updated < 15 * 60 * 1000) return;
-  const blocks = cache?.blocks ?? await findDashboard(notion, page);
+  const blocks = METRICS.every(label => cache?.blocks?.[label]) ? cache.blocks : await findDashboard(notion, page);
   const values = {
     Downloads: `${snapshot.downloads} total · ${snapshot.website} website · ${snapshot.in_app} in-app`,
     "Version installs": `${snapshot.builds} builds · ${snapshot.installed} downloads installed · ${snapshot.activated} activated`,
     "Free users": `${snapshot.grants} active`,
+    "Launch discounts": `Monthly ${snapshot.monthly}/100 · Annual ${snapshot.yearly}/100 · Lifetime ${snapshot.lifetime}/100`,
   };
   for (const [label, value] of Object.entries(values)) {
     const { id, type } = blocks[label];
@@ -307,7 +330,10 @@ export async function syncNotion(env, { fetchImpl = fetch.bind(globalThis), now 
   await syncAccess(db, notion, NOTION_FREE_USERS, now);
   await syncDownloads(db, notion, NOTION_DOWNLOADS);
   await syncInstalls(db, notion, NOTION_INSTALLS);
-  if (NOTION_USERS) await syncUsers(db, notion, kv, NOTION_USERS);
+  if (NOTION_USERS) {
+    const legacyFreeEmails = new Set((env.FREE_PASS_EMAILS || "").split(",").map(email => email.trim().toLowerCase()).filter(Boolean));
+    await syncUsers(db, notion, kv, NOTION_USERS, now(), legacyFreeEmails);
+  }
   await updateDashboard(db, notion, kv, NOTION_HOME_PAGE, now);
   if (NOTION_INCIDENTS) await syncIncidents(db, notion, NOTION_INCIDENTS);
 }

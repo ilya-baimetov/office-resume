@@ -48,7 +48,9 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
             await supportLog.record(.accessibility, .permission, initialPermission)
         }
         subscription.load()
-        updates.start(supportLog: supportLog) { [weak self] in self?.refresh() }
+        updates.start(supportLog: supportLog, coverage: { [subscription] in subscription.updateCoverage }) {
+            [weak self] in self?.refresh()
+        }
         let timer = Timer(timeInterval: 60, target: self, selector: #selector(recheckAccess), userInfo: nil, repeats: true)
         timer.tolerance = 3
         accessTimer = timer
@@ -204,14 +206,14 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         return row
     }
 
-    func accessRow(status: AccessStatus) -> NSMenuItem {
+    func accessRow(status: AccessStatus, canRefresh: Bool = true) -> NSMenuItem {
         let signedIn = status != .signedOut
         let description = "Access, " + status.title
         let label = NSTextField(labelWithString: "Access · " + status.title)
         let title = NSMutableAttributedString(string: label.stringValue, attributes: [.font: NSFont.menuFont(ofSize: 0)])
         let color: NSColor = switch status {
-        case .trial, .complimentary, .active: .systemGreen
-        case .inactive: .systemOrange
+        case .trial, .complimentary, .active, .lifetime(_, true): .systemGreen
+        case .inactive, .lifetime(_, false): .systemOrange
         case .signedOut: .secondaryLabelColor
         }
         title.addAttribute(.foregroundColor, value: color,
@@ -230,7 +232,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         controls.spacing = 8
         controls.edgeInsets = NSEdgeInsets(top: 4, left: 14, bottom: 4, right: 14)
         accessRefreshButton = nil
-        if signedIn {
+        if signedIn && canRefresh {
             let icon = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil) ?? NSImage()
             let refresh = NSButton(image: icon, target: self, action: #selector(refreshSubscription))
             refresh.controlSize = .small
@@ -274,7 +276,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
                                 accessibilityDescription: nil)
         }
         if subscription.required {
-            menu.addItem(accessRow(status: subscription.status))
+            menu.addItem(accessRow(status: subscription.status, canRefresh: subscription.signedIn))
             if subscription.signedIn {
                 let shortcut = NSMenuItem(title: "Refresh Access", action: #selector(refreshSubscription), keyEquivalent: "r")
                 shortcut.target = self
@@ -507,25 +509,34 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
     }
 
     private func presentAccount() {
-        guard subscription.signedIn else {
+        let status = subscription.status
+        guard status != .signedOut else {
             signIn()
             return
         }
 
         let alert = NSAlert()
         alert.messageText = "Office Resume Account"
-        alert.informativeText = subscription.status.title
+        alert.informativeText = subscription.accountDetails
         alert.addButton(withTitle: "Done")
         let signOutButton = alert.addButton(withTitle: "Sign Out")
         signOutButton.isEnabled = !working
-        let hasBilling = !subscription.hasComplimentaryAccess
-        if hasBilling {
-            alert.addButton(withTitle: subscription.status == .active ? "Manage Subscription…" : "Subscription Options…")
+        let hasBilling = switch status {
+        case .complimentary, .lifetime: false
+        default: true
+        }
+        if !subscription.signedIn {
+            alert.addButton(withTitle: "Sign In Again…")
+        } else if hasBilling {
+            alert.addButton(withTitle: status == .active ? "Manage Subscription…" : "Purchase Options…")
         }
         NSApp.activate(ignoringOtherApps: true)
         let response = alert.runModal()
         if response == .alertSecondButtonReturn, !working { signOut() }
-        if response == .alertThirdButtonReturn, hasBilling { openBilling() }
+        if response == .alertThirdButtonReturn {
+            if !subscription.signedIn { signIn() }
+            else if hasBilling { openBilling() }
+        }
     }
 
     private func signIn() {

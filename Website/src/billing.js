@@ -1,3 +1,4 @@
+import { LaunchCheckouts, launchCatalog, plans, subscriptionFields } from "./launch-checkouts.js";
 import { createDeviceRoutes, DeviceLoginStore, digest } from "./device-login.js";
 import { isDownloadID, markDownloadInstalled, recordInstallations } from "./downloads.js";
 import { createAdminRoutes, complimentaryAccess, isAdminPath } from "./admin.js";
@@ -9,10 +10,6 @@ const SESSION_TTL_SECONDS = 90 * 24 * 60 * 60;
 const MAGIC_LINK_TTL_SECONDS = 15 * 60;
 const BILLING_ENTRY_TTL_SECONDS = 15 * 60;
 const TRIAL_LENGTH_MILLIS = 30 * 24 * 60 * 60 * 1000;
-const INTRO_REDEMPTIONS = 100;
-const ANNUAL_PRICE_CENTS = 5000;
-const INTRO_PRICE_CENTS = 1000;
-
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -159,15 +156,6 @@ async function verifyStripeWebhook(request, payload, options) {
   return parsed.signatures.some((candidate) => timingSafeEqual(candidate, expected));
 }
 
-function inferPlanFromStripeObject(object) {
-  const intervalCandidate =
-    object.interval ??
-    object.items?.data?.[0]?.price?.recurring?.interval ??
-    object.plan?.interval;
-
-  return intervalCandidate === "year" ? "yearly" : "monthly";
-}
-
 function extractCustomerEmail(object) {
   return normalize(
     object.customer_email ??
@@ -177,21 +165,26 @@ function extractCustomerEmail(object) {
   );
 }
 
-function extractCustomerID(object) {
-  if (typeof object.customer === "string" && object.customer.trim()) {
-    return object.customer.trim();
-  }
-  if (typeof object.customer_id === "string" && object.customer_id.trim()) {
-    return object.customer_id.trim();
-  }
-  return null;
-}
-
 function isPaidSubscription(subscription) {
   if (!subscription) {
     return false;
   }
   return subscription.status === "active" || subscription.status === "trialing";
+}
+
+function hasOpenSubscription(subscription) {
+  return ["active", "trialing", "past_due", "unpaid", "paused", "incomplete"].includes(subscription?.status);
+}
+
+function lifetimeEntitlement(now, coverage, request) {
+  // CFNetwork includes CFBundleVersion in the native UA. Every direct build before 47
+  // was published before lifetime sales began, and understands only recurring access.
+  const build = /^Office%20Resume\/(\d+) CFNetwork\//.exec(request.headers.get("user-agent") || "");
+  const legacy = build && Number(build[1]) >= 1 && Number(build[1]) < 47;
+  return {
+    ...inactiveEntitlement(now), ...coverage, isActive: true, plan: legacy ? "yearly" : "lifetime",
+    ...(legacy ? { validUntil: new Date(now + 24 * 60 * 60 * 1000).toISOString(), freePass: false } : {}),
+  };
 }
 
 function inactiveEntitlement(nowMillis) {
@@ -361,92 +354,10 @@ function hasCheckoutConfiguration(options) {
     return true;
   }
 
-  const secret = String(options.stripeSecretKey ?? "").trim();
-  const monthly = String(options.stripePriceMonthly ?? "").trim();
-  const yearly = String(options.stripePriceYearly ?? "").trim();
-  return Boolean(secret && monthly && yearly);
+  return Boolean(options.stripeSecretKey && Object.values(options.catalog).every(offer => offer.price && offer.coupon));
 }
 
-async function annualIntroCoupon(options) {
-  const id = options.stripeAnnualIntroCoupon;
-  if (!id || !options.stripeSecretKey) return null;
-  const response = await options.fetchImpl(`https://api.stripe.com/v1/coupons/${encodeURIComponent(id)}`, {
-    headers: { authorization: `Bearer ${options.stripeSecretKey}` },
-    redirect: "manual", signal: AbortSignal.timeout(5000),
-  });
-  if (!response.ok) throw new Error(`Stripe intro coupon returned HTTP ${response.status}`);
-  const coupon = await response.json();
-  if (coupon.id !== id || coupon.duration !== "once" || coupon.currency !== "usd" ||
-      coupon.amount_off !== ANNUAL_PRICE_CENTS - INTRO_PRICE_CENTS || coupon.max_redemptions !== INTRO_REDEMPTIONS) {
-    throw new Error("The Stripe intro coupon does not match the annual launch offer");
-  }
-  return coupon.valid === true && coupon.times_redeemed < INTRO_REDEMPTIONS ? id : null;
-}
-
-async function availableIntroCoupon(options) {
-  try { return await annualIntroCoupon(options); }
-  catch (error) {
-    console.error(error.message);
-    return null;
-  }
-}
-
-function eligibleForIntro(subscription) {
-  return !subscription || ["incomplete", "incomplete_expired"].includes(subscription.status);
-}
-
-async function createStripeCheckoutSessionURL({ email, plan, coupon, entryToken, successURL, cancelURL, options }) {
-  if (typeof options.checkoutSessionFactory === "function") {
-    return options.checkoutSessionFactory({ email, plan, successURL, cancelURL });
-  }
-
-  const stripeSecretKey = String(options.stripeSecretKey ?? "").trim();
-  const priceID = plan === "yearly"
-    ? String(options.stripePriceYearly ?? "").trim()
-    : String(options.stripePriceMonthly ?? "").trim();
-
-  if (!stripeSecretKey || !priceID) {
-    return null;
-  }
-
-  const body = new URLSearchParams();
-  body.set("mode", "subscription");
-  body.set("success_url", successURL);
-  body.set("cancel_url", cancelURL);
-  body.set("customer_email", email);
-  body.set("client_reference_id", email);
-  body.set("line_items[0][price]", priceID);
-  body.set("line_items[0][quantity]", "1");
-  body.set("subscription_data[metadata][email]", email);
-  body.set("subscription_data[metadata][plan]", plan);
-  if (coupon) {
-    body.set("discounts[0][coupon]", coupon);
-    body.set("payment_method_types[0]", "card");
-    body.set("expires_at", String(Math.ceil(options.nowMillis() / 1000) + 35 * 60));
-  }
-
-  const response = await options.fetchImpl("https://api.stripe.com/v1/checkout/sessions", {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${stripeSecretKey}`,
-      "content-type": "application/x-www-form-urlencoded",
-      "idempotency-key": `office-resume-checkout-${entryToken}`,
-    },
-    body: body.toString(),
-    redirect: "manual",
-  });
-
-  if (!response.ok) {
-    throw new Error(`Stripe checkout session request failed with status ${response.status}`);
-  }
-
-  const payload = await response.json();
-  if (coupon && (payload.amount_subtotal !== ANNUAL_PRICE_CENTS || payload.amount_total !== INTRO_PRICE_CENTS ||
-      payload.currency !== "usd")) throw new Error("Stripe Checkout returned an unexpected introductory price");
-  return typeof payload.url === "string" ? payload.url : null;
-}
-
-function renderPricingPage({ entryToken, checkoutPath, intro = false, cancelled = false }) {
+function renderPricingPage({ entryToken, checkoutPath, offers, cancelled = false }) {
   const escapedEntry = escapeHTML(entryToken);
   const escapedCheckoutPath = escapeHTML(checkoutPath);
   const notice = cancelled
@@ -476,27 +387,20 @@ function renderPricingPage({ entryToken, checkoutPath, intro = false, cancelled 
   <body>
     <main>
       <h1>Choose a plan</h1>
-      <p>Subscribe when you are ready. Your 30-day trial requires no card and ends automatically.</p>
-      <p class="caption">A paid subscription begins when you complete Checkout. You can cancel from Manage Subscription.</p>
+      <p>Choose a plan when you are ready. Your 30-day trial requires no card and ends automatically.</p>
+      <p class="caption">Payment starts at Checkout. Each launch discount is limited to 100 paid purchases per plan and one plan per verified account.</p>
       ${notice}
       <section class="plans">
-        <form method="POST" action="${escapedCheckoutPath}">
-          <input type="hidden" name="entry" value="${escapedEntry}" />
-          <input type="hidden" name="plan" value="monthly" />
-          <div class="price">$5 USD<span class="caption">/month</span></div>
-          <div class="caption">Monthly subscription for Office Resume Direct.</div>
-          <button type="submit">Continue with Monthly</button>
-        </form>
-        <form method="POST" action="${escapedCheckoutPath}">
-          <input type="hidden" name="entry" value="${escapedEntry}" />
-          <input type="hidden" name="plan" value="yearly" />
-          ${intro ? `<input type="hidden" name="offer" value="intro" />
-          <div class="price">$10 USD <span class="caption">for the first year</span></div>
-          <div class="caption">Then $50 USD per year. Introductory pricing is limited to the first 100 new annual subscribers.</div>
-          <button type="submit">Continue with $10 First Year</button>` : `<div class="price">$50 USD<span class="caption">/year</span></div>
-          <div class="caption">Yearly subscription for Office Resume Direct.</div>
-          <button type="submit">Continue with Yearly</button>`}
-        </form>
+        ${Object.entries(plans).map(([key, plan]) => {
+          const intro = offers[key].remaining > 0;
+          return `<form method="POST" action="${escapedCheckoutPath}">
+            <input type="hidden" name="entry" value="${escapedEntry}" />
+            <input type="hidden" name="plan" value="${key}" />
+            ${intro ? '<input type="hidden" name="offer" value="intro" />' : ''}
+            <strong>${plan.label}</strong><div class="price">${intro ? plan.introductory : plan.regular}</div>
+            <div class="caption">${plan.terms}</div>
+            <button type="submit">Continue with ${plan.label}</button></form>`;
+        }).join("")}
       </section>
     </main>
   </body>
@@ -533,7 +437,7 @@ function renderCheckoutSuccessPage({ callbackURL }) {
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Office Resume Subscription Updated</title>
+    <title>Office Resume Checkout</title>
     <style>
       body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 0; padding: 32px 20px; background: #f6f3ec; color: #1d1d1f; }
       main { max-width: 620px; margin: 0 auto; background: white; border-radius: 18px; padding: 28px; box-shadow: 0 12px 40px rgba(0,0,0,0.08); }
@@ -542,7 +446,7 @@ function renderCheckoutSuccessPage({ callbackURL }) {
   </head>
   <body>
     <main>
-      <h1>Subscription updated</h1>
+      <h1>Checkout complete</h1>
       <p>Return to Office Resume to refresh your account status.</p>
       <p><a href="${escapedURL}">Open Office Resume</a></p>
     </main>
@@ -810,7 +714,7 @@ export class D1KVEntitlementStore {
     return null;
   }
 
-  async upsertSubscription(email, subscription) {
+  async upsertSubscription(email, subscription, stripeID) {
     const normalized = normalize(email);
     const payload = {
       status: subscription.status ?? "inactive",
@@ -820,17 +724,26 @@ export class D1KVEntitlementStore {
       customerID: subscription.customerID ?? null,
     };
 
-    if (this.kv) {
+    if (!this.d1 && this.kv) {
       await this.kv.put(`sub:${normalized}`, JSON.stringify(payload));
     }
 
     if (this.d1) {
       await this.ensureSchema();
+      const args = [normalized, payload.status, payload.plan, payload.validUntil, payload.trialEndsAt, payload.customerID];
+      // Evaluate the latest purchase in this write transaction. A newer checkout can
+      // finish between webhook validation and this statement.
+      let condition = "WHERE 1";
+      if (stripeID !== undefined) {
+        args.push(stripeID);
+        condition = `WHERE COALESCE((SELECT stripe_subscription_id FROM launch_checkouts
+          WHERE email=?1 AND plan!='lifetime' AND state='paid' ORDER BY paid_at DESC, rowid DESC LIMIT 1),?7)=?7`;
+      }
       await this.d1
         .prepare(
           `
           INSERT INTO subscriptions(email, status, plan, valid_until, trial_ends_at, customer_id)
-          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+          SELECT ?1, ?2, ?3, ?4, ?5, ?6 ${condition}
           ON CONFLICT(email) DO UPDATE SET
             status = excluded.status,
             plan = excluded.plan,
@@ -839,7 +752,7 @@ export class D1KVEntitlementStore {
             customer_id = excluded.customer_id
           `,
         )
-        .bind(normalized, payload.status, payload.plan, payload.validUntil, payload.trialEndsAt, payload.customerID)
+        .bind(...args)
         .run();
     }
   }
@@ -1049,7 +962,7 @@ export function createApp(store = null, options = {}) {
     stripeBillingReturnURL: options.stripeBillingReturnURL ?? options.env?.STRIPE_BILLING_RETURN_URL ?? "",
     stripePriceMonthly: options.stripePriceMonthly ?? options.env?.STRIPE_PRICE_MONTHLY ?? "",
     stripePriceYearly: options.stripePriceYearly ?? options.env?.STRIPE_PRICE_YEARLY ?? "",
-    stripeAnnualIntroCoupon: String(options.stripeAnnualIntroCoupon ?? options.env?.STRIPE_ANNUAL_INTRO_COUPON ?? "").trim(),
+    catalog: launchCatalog(options.env),
     apiBasePath: normalizeAPIBasePath(options.apiBasePath ?? options.env?.DIRECT_API_BASE_PATH ?? ""),
     emailSender: options.emailSender,
     billingPortalFactory: options.billingPortalFactory,
@@ -1057,6 +970,7 @@ export function createApp(store = null, options = {}) {
   };
 
   let resolvedStore = store;
+  let launch;
   let deviceRoutes;
   let deviceStore;
   let adminRoutes;
@@ -1082,6 +996,7 @@ export function createApp(store = null, options = {}) {
 
     const url = new URL(request.url);
     const path = url.pathname;
+    launch ??= new LaunchCheckouts(options.launchDB ?? resolvedStore.d1, resolvedOptions);
     if (isAdminPath(path)) {
       const settings = options.env ?? env;
       adminRoutes ??= createAdminRoutes({
@@ -1207,22 +1122,30 @@ export function createApp(store = null, options = {}) {
 
       const email = normalize(authResult.session.email);
       const now = nowMillis();
+      const lifetime = await launch.lifetime(email);
+      const coverage = lifetime ? { updatesUntil: lifetime.updates_until } : {};
       const grant = await complimentaryAccess(resolvedStore.d1, email, freePassEmails, now);
-      if (grant) {
-        return jsonResponse(activeFreePassEntitlement(now, grant), 200);
-      }
+      if (grant) return jsonResponse({ ...activeFreePassEntitlement(now, grant), ...coverage });
 
       const subscription = await resolvedStore.subscriptionByEmail(email);
-      const paid = subscriptionToEntitlement(subscription, nowMillis());
-      if (paid.isActive) return jsonResponse(paid);
+      const paid = subscriptionToEntitlement(subscription, now);
+      if (paid.isActive) return jsonResponse({ ...paid, ...coverage });
+      if (lifetime) return jsonResponse(lifetimeEntitlement(now, coverage, request));
 
       const trialStart = await resolvedStore.ensureTrialStart(email);
       return jsonResponse(activeTrialEntitlement(trialStart, nowMillis()), 200);
     }
 
     if (request.method === "GET" && path === "/billing/intro-offer") {
-      const available = Boolean(await availableIntroCoupon(resolvedOptions));
-      return Response.json({ available }, { headers: { "cache-control": "public, max-age=60" } });
+      // The previous annual offer has ended. Older website copies request this endpoint.
+      return jsonResponse({ available: false });
+    }
+    if (request.method === "GET" && path === "/billing/offers") {
+      try {
+        return Response.json({ offers: await launch.offers() }, { headers: { "cache-control": "public, max-age=30" } });
+      } catch {
+        return jsonResponse({ error: "Launch availability temporarily unavailable." }, 503);
+      }
     }
 
     if (request.method === "GET" && path === "/billing/entry") {
@@ -1233,7 +1156,7 @@ export function createApp(store = null, options = {}) {
 
       const email = normalize(authResult.session.email);
       const subscription = await resolvedStore.subscriptionByEmail(email);
-      if (isPaidSubscription(subscription)) {
+      if (hasOpenSubscription(subscription)) {
         if (subscription?.customerID) {
           try {
             const portalURL = await createStripeBillingPortalURL({
@@ -1254,7 +1177,7 @@ export function createApp(store = null, options = {}) {
         return new Response(null, { status: 204 });
       }
 
-      if (!hasCheckoutConfiguration(resolvedOptions)) {
+      if (await launch.lifetime(email) || !hasCheckoutConfiguration(resolvedOptions)) {
         return new Response(null, { status: 204 });
       }
 
@@ -1284,14 +1207,17 @@ export function createApp(store = null, options = {}) {
       }
 
       const cancelled = (url.searchParams.get("cancelled") ?? "") === "1";
-      const intro = resolvedOptions.stripeAnnualIntroCoupon &&
-        eligibleForIntro(await resolvedStore.subscriptionByEmail(entryRecord.email)) &&
-        Boolean(await availableIntroCoupon(resolvedOptions));
+      let offers;
+      try {
+        offers = await launch.offers(entryRecord.email);
+      } catch {
+        return renderFailurePage({ title: "Pricing unavailable", message: "Please try again shortly.", status: 503 });
+      }
       return htmlResponse(
         renderPricingPage({
           entryToken,
           checkoutPath: apiPath("/billing/checkout", resolvedOptions),
-          intro,
+          offers,
           cancelled,
         }),
         200,
@@ -1303,7 +1229,7 @@ export function createApp(store = null, options = {}) {
       const entryToken = String(body.entry ?? "").trim();
       const plan = normalize(body.plan);
       const wantsIntro = body.offer === "intro";
-      if (!entryToken || !["monthly", "yearly"].includes(plan) || (wantsIntro && plan !== "yearly")) {
+      if (!entryToken || !Object.hasOwn(plans, plan) || (body.offer && !wantsIntro)) {
         return renderFailurePage({
           title: "Checkout unavailable",
           message: "Return to Office Resume and choose a plan again.",
@@ -1330,21 +1256,16 @@ export function createApp(store = null, options = {}) {
       }
 
       const subscription = await resolvedStore.subscriptionByEmail(email);
-      if (isPaidSubscription(subscription)) {
+      if (hasOpenSubscription(subscription)) {
         return renderFailurePage({
-          title: "Subscription already active",
+          title: "Existing subscription",
           message: "Return to Office Resume and use Manage Subscription instead.",
           status: 409,
         });
       }
 
-      const coupon = wantsIntro && eligibleForIntro(subscription) ? await availableIntroCoupon(resolvedOptions) : null;
-      if (wantsIntro && !coupon) {
-        return renderFailurePage({
-          title: "Introductory offer unavailable",
-          message: "Return to Office Resume and choose a plan again to see current pricing.",
-          status: 409,
-        });
+      if (await launch.lifetime(email)) {
+        return renderFailurePage({ title: "Lifetime license already owned", message: "Return to Office Resume to see your update coverage.", status: 409 });
       }
 
       if (!(await resolvedStore.markBillingEntryUsed(entryToken))) {
@@ -1360,15 +1281,20 @@ export function createApp(store = null, options = {}) {
 
       let checkoutURL;
       try {
-        checkoutURL = await createStripeCheckoutSessionURL({
-          email,
-          plan,
-          coupon,
-          entryToken,
-          successURL: successURL.toString(),
-          cancelURL: cancelURL.toString(),
-          options: { ...resolvedOptions, fetchImpl },
-        });
+        if (resolvedOptions.checkoutSessionFactory) {
+          checkoutURL = await resolvedOptions.checkoutSessionFactory({ email, plan, successURL: successURL.toString(), cancelURL: cancelURL.toString() });
+        } else {
+          const hold = await launch.reserve(entryToken, email, plan, wantsIntro);
+          if (!hold) return renderFailurePage({ title: "Checkout unavailable",
+            message: "An existing checkout or a change in availability prevents this purchase. Finish or cancel any open checkout, then check pricing again.", status: 409 });
+          try {
+            checkoutURL = await launch.createSession(hold, successURL.toString(), cancelURL.toString());
+          } catch (error) {
+            // No Checkout URL has been sent to the buyer.
+            await launch.release(entryToken);
+            throw error;
+          }
+        }
       } catch (error) {
         return renderFailurePage({
           title: "Checkout unavailable",
@@ -1405,15 +1331,23 @@ export function createApp(store = null, options = {}) {
       }
 
       const entryRecord = await resolvedStore.billingEntryByToken(entryToken, { allowUsed: true });
-      if (!entryRecord) {
-        return renderFailurePage({
-          title: "Checkout canceled",
-          message: "Return to Office Resume and choose a plan again.",
-          status: 200,
-        });
+      const reservation = launch.db && await launch.byEntry(entryToken);
+      let email = entryRecord?.email;
+      if (reservation?.state === "reserved") {
+        try {
+          const closed = await launch.cancel(reservation);
+          // The original handoff expires before Stripe Checkout. Its cancel link can
+          // replace the entry only after the still-current bound Checkout is closed.
+          if (closed && reservation.expires_at > nowMillis()) email = reservation.email;
+          if (!closed) email = null;
+        } catch {
+          return renderFailurePage({ title: "Checkout could not be closed", message: "Return to your Checkout tab or try again shortly.", status: 503 });
+        }
       }
-
-      const replacementEntry = await resolvedStore.createBillingEntry(entryRecord.email);
+      if (!email || reservation?.state === "paid") {
+        return renderFailurePage({ title: "Return to Office Resume", message: "Open Account to check your access or choose a plan again.", status: 200 });
+      }
+      const replacementEntry = await resolvedStore.createBillingEntry(email);
       const pricingURL = apiURL("/billing/pricing", url.origin, resolvedOptions);
       pricingURL.searchParams.set("entry", replacementEntry);
       pricingURL.searchParams.set("cancelled", "1");
@@ -1441,40 +1375,45 @@ export function createApp(store = null, options = {}) {
         return jsonResponse({ error: "invalid webhook payload" }, 400);
       }
 
+      if (["checkout.session.completed", "checkout.session.expired"].includes(event.type)) {
+        try {
+          await launch.webhook(event);
+        } catch {
+          console.error("Could not verify or record Office Resume Checkout.");
+          return jsonResponse({ error: "Checkout verification temporarily unavailable." }, 503);
+        }
+      }
+
       if (event.type.startsWith("customer.subscription.")) {
         let object = event.data?.object ?? {};
-        const priceIDs = [resolvedOptions.stripePriceMonthly, resolvedOptions.stripePriceYearly].filter(Boolean);
-        if (priceIDs.length && !object.items?.data?.some(item => priceIDs.includes(item.price?.id))) {
-          return jsonResponse({ received: true });
+        const legacy = { monthly: resolvedOptions.stripePriceMonthly, yearly: resolvedOptions.stripePriceYearly };
+        const prices = Object.fromEntries(Object.entries(legacy).filter(([, id]) => id).map(([plan, id]) => [id, plan]));
+        for (const plan of ["monthly", "yearly"]) {
+          const id = resolvedOptions.catalog[plan].price;
+          if (id) prices[id] = plan;
         }
-        if (resolvedOptions.stripeSecretKey && /^sub_[A-Za-z0-9]+$/.test(object.id ?? "")) {
-          // Read Stripe's current state so a delayed event does not reverse a recent cancellation.
+        const matchingPrice = sub => sub.items?.data?.map(item => item.price?.id).find(id => Object.hasOwn(prices, id));
+        if (!matchingPrice(object)) return jsonResponse({ received: true });
+        if (resolvedOptions.stripeSecretKey && /^sub_[A-Za-z0-9_]+$/.test(object.id ?? "")) {
           const current = await fetchImpl(`https://api.stripe.com/v1/subscriptions/${object.id}`, {
             headers: { authorization: `Bearer ${resolvedOptions.stripeSecretKey}` },
           });
           if (!current.ok) return jsonResponse({ error: "Subscription status temporarily unavailable." }, 503);
           object = await current.json();
-          if (priceIDs.length && !object.items?.data?.some(item => priceIDs.includes(item.price?.id))) {
-            return jsonResponse({ received: true });
-          }
         }
-        const email = extractCustomerEmail(object);
-
+        const price = matchingPrice(object);
+        if (!price) return jsonResponse({ received: true });
+        const plan = prices[price];
+        let email = extractCustomerEmail(object);
+        if (price === resolvedOptions.catalog[plan].price) {
+          const token = object.metadata?.office_resume_checkout;
+          const purchase = token && launch.db && await launch.byEntry(token);
+          if (!purchase || purchase.state !== "paid" || purchase.stripe_subscription_id !== object.id ||
+              purchase.price_id !== price) return jsonResponse({ received: true });
+          email = purchase.email;
+        }
         if (email) {
-          const interval = inferPlanFromStripeObject(object);
-          const trialEndsAt = object.trial_end
-            ? new Date(object.trial_end * 1000).toISOString()
-            : null;
-          const periodEnd = object.items?.data?.[0]?.current_period_end ?? object.current_period_end;
-          const validUntil = Number.isFinite(periodEnd) ? new Date(periodEnd * 1000).toISOString() : null;
-
-          await resolvedStore.upsertSubscription(email, {
-            status: object.status ?? "inactive",
-            plan: interval,
-            validUntil,
-            trialEndsAt,
-            customerID: extractCustomerID(object),
-          });
+          await resolvedStore.upsertSubscription(email, subscriptionFields(plan, price, object), object.id || "");
         }
       }
 

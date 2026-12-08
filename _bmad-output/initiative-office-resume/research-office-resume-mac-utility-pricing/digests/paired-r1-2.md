@@ -1,0 +1,7 @@
+# Paired storefronts and adjacent productivity
+All undated storefronts retrieved 2026-12-07. Exact displayed prices are seller facts; sales volumes unknown.
+- Paste Team ApS https://pasteapp.io/pricing and US Apple https://apps.apple.com/us/app/paste-limitless-clipboard/id967805235?platform=mac match for new personal customers at $3.99/month, $29.99/year or $89.99 lifetime. Direct paid shop; Apple has other legacy/family SKUs. Cross-device clipboard sync, direct seven-day no-card Mac trial.
+- Eternal Storms https://eternalstorms.at/yoink/mac/ and US Apple https://apps.apple.com/us/app/yoink-better-drag-and-drop/id457622435?mt=12 — Yoink for Mac, $8.99 upfront both. 28-day direct trial. Apple optional tips.
+- Maccy https://maccy.app/ and direct checkout https://p0deje.gumroad.com/l/Apsra show $4.99+ through Gumroad; developer also distributes open source. US Apple https://apps.apple.com/us/app/maccy/id1527619437?mt=12 shows $9.99.
+- Aptonic https://aptonic.com/ — Dropzone 5 direct $35 lifetime list with temporary $24.50 displayed. US Apple https://apps.apple.com/us/app/dropzone-5-drag-drop-magic/id6757682547?mt=12 — $4.99/month, $19.99/year, $34.99 lifetime. Direct recurring prices unverified. 14-day developer trial.
+- St. Clair Software https://www.stclairsoft.com/DefaultFolderX/ — Default Folder X $39.95 single-user direct, 30-day trial. Assists save/open dialogs and recent-document workflows. Apple equivalent not verified. Coverage stop.

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Office Resume · pricing model</title>
+<style>
+:root{font:16px/1.5 system-ui,sans-serif;color:#222e39;background:#f4f6f8}body{max-width:980px;margin:auto;padding:clamp(18px,4vw,52px)}h1{margin-bottom:0;line-height:1.15}h2{font-size:1.2rem;margin-top:0}article,section{background:white;padding:20px;margin:18px 0;border:1px solid #d4dde4;border-radius:12px}fieldset{border:0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:16px}label{font-size:.9rem}input{display:block;width:90%;font:inherit;border:1px solid #99a7b7;border-radius:4px;padding:.35rem}table{border-collapse:collapse;width:100%;white-space:nowrap}th,td{text-align:right;padding:.5rem;border-bottom:1px solid #dadfe5}th:first-child,td:first-child{text-align:left}td input{max-width:72px;min-width:50px;margin-left:auto;text-align:right}.scroll{overflow:auto}small{color:#435365}a{color:#234e80}caption{text-align:left;font-weight:650;margin-bottom:.55rem}
+</style>
+<main><h1>Office Resume pricing model</h1><p>Compare receipts from the same group of trial starters over 24 months. Edit the assumptions for each offer. The starting values illustrate the arithmetic.</p>
+<section><h2>Shared assumptions</h2><fieldset>
+<label>Trial starters<input id="trials" type="number" value="100" min="1" step="1"></label>
+<label>Card fee (%)<input id="card" type="number" value="2.9" min="0" max="100" step=".1"></label>
+<label>Per charge ($)<input id="fixed" type="number" value=".30" min="0" step=".01"></label>
+<label>Billing fee on subscriptions (%)<input id="billing" type="number" value=".7" min="0" max="100" step=".1"></label>
+</fieldset></section>
+<article><div class="scroll"><table><caption>Editable offers and estimated receipts (USD)</caption><thead><tr><th>Offer</th><th>Price</th><th>Conversion %</th><th>Paid months¹</th><th>Renewal %²</th><th>Net / buyer</th><th>Net / trial</th><th>Cohort total</th></tr></thead><tbody id="offers"></tbody></table></div>
+<p><small>¹ Average billed months per monthly buyer in the first two years (1–24). ² Share of annual buyers who pay again in year two. Enter the regular annual price separately for introductory offers. Upfront licenses include no later upgrade revenue here.</small></p>
+<label>Year-two price for introductory annual offer ($)<input type="number" id="renewPrice" min=".01" step=".01" value="50"></label>
+</article><section><h2>How to use the result</h2><p>Each row is an alternative offer to the whole cohort. Compare rows individually. For a menu of plans, enter the share of all trials buying each plan and sum those rows. Keep invited free accounts and updater downloads out of trial starts.</p><p>Net receipts subtract only the fees entered above. One-time purchases incur the card fee. Subscription charges incur both fees. Actual per-transaction rounding, taxes, refunds, international cards, support costs and the time value of money are excluded. Change inputs to reflect your contract.</p><p><a href="https://stripe.com/pricing">US Stripe payments</a> · <a href="https://stripe.com/billing/pricing">Stripe Billing</a></p></section></main>
+<script>
+const offers = [
+  ['Monthly A','monthly',1.99],['Monthly B','monthly',2.99],['Monthly C','monthly',3.99],['Current monthly','monthly',5],
+  ['Annual A','annual',19.99],['Annual B','annual',24.99],['Annual C','annual',29.99],['Current annual','annual',50],
+  ['Intro annual','intro',10],['Major-version license','once',29]
+];
+const tbody = document.querySelector('#offers');
+const usd = new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'});
+function field(value, label, key, min, max, step) {
+  return '<input type="number" data-key="'+key+'" aria-label="'+label+'" value="'+value+'" min="'+min+'" max="'+max+'" step="'+step+'">';
+}
+for (const [name,kind,price] of offers) {
+  const row=tbody.insertRow();
+  row.dataset.kind=kind;
+  const values=[name,field(price,name+' price','price',.01,10000,.01),field(10,name+' conversion','conversion',0,100,.1),
+    kind==='monthly'?field(6,name+' billed months','months',1,24,.1):'—',
+    kind==='annual'||kind==='intro'?field(50,name+' renewing','renewal',0,100,.1):'—'];
+  for(const value of values) row.insertCell().innerHTML=value;
+  for (let i=0;i<3;i++) row.insertCell();
+}
+function receipts(kind, price, months, renewal, nextPrice, card, billing, fixed) {
+  const charge = p => p*(1-card/100-(kind==='once'?0:billing/100))-fixed;
+  if(kind==='monthly') return charge(price)*months;
+  if(kind==='once') return charge(price);
+  return charge(price)+renewal/100*charge(kind==='intro'?nextPrice:price);
+}
+function render() {
+  const all=[...document.querySelectorAll('input')];
+  const valid=all.every(input=>input.value!==''&&input.validity.valid);
+  const get=id=>Number(document.getElementById(id).value);
+  for(const row of tbody.rows) {
+    const read=key=>Number(row.querySelector('[data-key="'+key+'"]')?.value??0);
+    const buyer=receipts(row.dataset.kind,read('price'),read('months'),read('renewal'),get('renewPrice'),get('card'),get('billing'),get('fixed'));
+    const trial=buyer*read('conversion')/100;
+    [buyer,trial,trial*get('trials')].forEach((v,i)=>row.cells[5+i].textContent=valid?usd.format(v):'—');
+  }
+}
+document.addEventListener('input',render);
+render();
+</script></html>

@@ -47,6 +47,10 @@ if [ "$mode" = release ]; then
     "$sparkle/generate_appcast" --ed-key-file "$OFFICE_RESUME_UPDATE_KEY_FILE" \
         --download-url-prefix 'https://officeresume.com/updates/' --link 'https://officeresume.com/' \
         --maximum-deltas 0 "$stage/updates"
+    curl --fail --silent --show-error --location --retry 2 https://officeresume.com/updates/appcast.xml -o "$stage/published.xml"
+    "$sparkle/sign_update" --ed-key-file "$OFFICE_RESUME_UPDATE_KEY_FILE" --verify "$stage/published.xml"
+    python3 scripts/prepare-appcast.py "$stage/updates/appcast.xml" "$payload/Contents/Info.plist" "$stage/published.xml"
+    "$sparkle/sign_update" --ed-key-file "$OFFICE_RESUME_UPDATE_KEY_FILE" "$stage/updates/appcast.xml"
     "$sparkle/sign_update" --ed-key-file "$OFFICE_RESUME_UPDATE_KEY_FILE" --verify "$stage/updates/appcast.xml"
 fi
 cp App/OfficeResume.icns "$setup/Contents/Resources/"

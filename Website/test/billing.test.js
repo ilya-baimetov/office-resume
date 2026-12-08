@@ -252,7 +252,7 @@ test("billing entry returns no action for free-pass users", async () => {
   assert.equal(response.status, 204);
 });
 
-test("pricing page requires a valid entry token and renders both plans", async () => {
+test("pricing page requires a valid entry token and renders all three plans", async () => {
   const store = new InMemoryEntitlementStore();
   const entryToken = await store.createBillingEntry("pricing@example.com");
   const app = createApp(store, {
@@ -264,6 +264,7 @@ test("pricing page requires a valid entry token and renders both plans", async (
   const body = await response.text();
   assert.match(body, /Continue with Monthly/);
   assert.match(body, /Continue with Yearly/);
+  assert.match(body, /Continue with Lifetime/);
 
   const invalidResponse = await app(new Request("https://example.com/billing/pricing?entry=bad-token"));
   assert.equal(invalidResponse.status, 401);
@@ -365,52 +366,6 @@ test("checkout success page deep-links back into the app", async () => {
   assert.match(body, /office-resume:\/\/account\/complete\?action=billingRefresh/);
 });
 
-test("the capped annual offer uses the regular renewal price and cannot fall through to a full-price charge", async () => {
-  const now = () => Date.UTC(2026, 11, 7);
-  const store = new InMemoryEntitlementStore(now);
-  const email = "new-buyer@example.test";
-  const origin = "https://example.test";
-  const coupon = { id: "launch", amount_off: 4000, currency: "usd", duration: "once",
-    max_redemptions: 100, times_redeemed: 99, valid: true };
-  const posted = [];
-  let stripeRejects = false;
-  const app = createApp(store, { now, stripeSecretKey: "fixture-only", stripePriceMonthly: "price_monthly",
-    stripePriceYearly: "price_yearly", stripeAnnualIntroCoupon: "launch",
-    fetchImpl: async (url, init) => {
-      if (url.endsWith("/coupons/launch")) return Response.json(coupon);
-      assert.equal(url, "https://api.stripe.com/v1/checkout/sessions");
-      posted.push(new URLSearchParams(init.body));
-      if (stripeRejects) return Response.json({}, { status: 400 });
-      return Response.json({ url: "https://checkout.stripe.com/pay/cs_test", amount_subtotal: 5000,
-        amount_total: 1000, currency: "usd" });
-    },
-  });
-  const post = (entry, plan = "yearly") => app(new Request(origin + "/billing/checkout", {
-    method: "POST", body: new URLSearchParams({ entry, plan, offer: "intro" }),
-  }));
-  const pricing = entry => app(new Request(`${origin}/billing/pricing?entry=${entry}`));
-  const first = await store.createBillingEntry(email);
-  assert.match(await (await pricing(first)).text(), /\$10 USD.*first year/s);
-  assert.equal((await post(first, "monthly")).status, 400);
-  assert.equal((await post(first)).status, 303);
-  assert.equal(posted[0].get("line_items[0][price]"), "price_yearly");
-  assert.equal(posted[0].get("discounts[0][coupon]"), "launch");
-  assert.equal(posted[0].has("subscription_data[trial_period_days]"), false);
-
-  const second = await store.createBillingEntry(email);
-  stripeRejects = true;
-  assert.equal((await post(second)).status, 503);
-  assert.equal(posted.length, 2);
-  assert.equal(posted[1].get("discounts[0][coupon]"), "launch");
-
-  coupon.times_redeemed = 100;
-  const third = await store.createBillingEntry(email);
-  assert.doesNotMatch(await (await pricing(third)).text(), /\$10 USD/);
-  assert.equal((await post(third)).status, 409);
-  assert.equal(posted.length, 2);
-  assert.deepEqual(await (await app(new Request(origin + "/billing/intro-offer"))).json(), { available: false });
-});
-
 test("checkout cancel route redirects back to pricing with a fresh token and cancel state", async () => {
   const store = new InMemoryEntitlementStore();
   const app = createApp(store, {
@@ -477,6 +432,7 @@ test("stripe webhook accepts valid signatures and updates entitlement", async ()
   const webhookSecret = "whsec_test_valid";
   const { app, sent } = createMagicLinkApp(store, {
     stripeWebhookSecret: webhookSecret,
+    stripePriceYearly: "price_legacy_year",
     now: () => fixedNow,
   });
 
@@ -494,6 +450,7 @@ test("stripe webhook accepts valid signatures and updates entitlement", async ()
           data: [
             {
               price: {
+                id: "price_legacy_year",
                 recurring: {
                   interval: "year",
                 },
@@ -599,6 +556,7 @@ test("device sign-in requires both email approval and the original device verifi
     assert.equal((await app(new Request(link))).status, 200);
     assert.equal((await post("/auth/device/exchange", { code, verifier })).status, 401, "Email scanner only followed the link");
     assert.equal((await post(link.pathname, { code })).status, 200);
+    now += 3 * 60_000; // A delayed return to the Mac does not extend the verified-email trial.
     assert.equal((await post("/auth/device/exchange", { code, verifier: "2".repeat(64) })).status, 401);
     const approved = await post("/auth/device/exchange", { code, verifier });
     assert.equal(approved.status, 200);
@@ -614,35 +572,6 @@ test("device sign-in requires both email approval and the original device verifi
   const later = await signIn();
   assert.equal((await trial(later)).isActive, false);
   assert.equal((await trial(later)).trialEndsAt, new Date(expires).toISOString());
-});
-
-test("paid checkout form sends no Stripe trial fields and picks the server's selected USD price", async () => {
-  const now = Date.UTC(2026, 8, 1);
-  const store = new InMemoryEntitlementStore(() => now);
-  let StripeBody;
-  const { app, sent } = createMagicLinkApp(store, {
-    now: () => now,
-    stripeSecretKey: "test-fixture",
-    stripePriceMonthly: "price_monthly",
-    stripePriceYearly: "price_yearly",
-    fetchImpl: async (url, request) => {
-      assert.equal(url, "https://api.stripe.com/v1/checkout/sessions");
-      StripeBody = new URLSearchParams(request.body);
-      return Response.json({ url: "https://checkout.stripe.com/pay/cs_test" });
-    },
-  });
-  const { verifyBody } = await signInWithMagicLink(app, sent, "person@example.test");
-  const entry = await store.createBillingEntry("person@example.test");
-  const response = await app(new Request("https://example.com/billing/checkout", {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded", authorization: "Bearer " + verifyBody.sessionToken },
-    body: new URLSearchParams({ entry, plan: "yearly" }),
-  }));
-  assert.equal(response.status, 303);
-  assert.equal(StripeBody.get("mode"), "subscription");
-  assert.equal(StripeBody.get("line_items[0][price]"), "price_yearly");
-  assert.equal(StripeBody.get("customer_email"), "person@example.test");
-  assert.equal(Array.from(StripeBody.keys()).some(k => k.includes("trial")), false);
 });
 
 test("a signed cancellation ends paid access after the free trial", async () => {
@@ -707,7 +636,7 @@ test("D1 SQL consumes approved sign-in codes once and preserves the original tri
   const verifier = "f".repeat(64);
   const email = "trial@example.test";
   await login.put(token, email, await digest(verifier));
-  assert.equal(await login.approve(token), true);
+  assert.equal(await login.approve(token), email);
   const results = await Promise.all([login.redeem(token, verifier), login.redeem(token, verifier)]);
   assert.deepEqual(results.filter(Boolean), [email]);
   assert.equal(await store.ensureTrialStart(email), start);

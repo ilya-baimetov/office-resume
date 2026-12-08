@@ -13,7 +13,17 @@ final class OfficeUpdates: NSObject, SPUUpdaterDelegate {
     private var updater: SPUUpdater?
     private var onChange: (() -> Void)?
     private var supportLog: SupportLog?
-    private var availableBuild: String?
+    private var coverage: () -> UpdateCoverage = { .unavailable }
+    private var offeredItem: SUAppcastItem?
+    private var availableBuild: String? {
+        guard let item = offeredItem, coverage().includes(item.date),
+              !item.isInformationOnlyUpdate, !item.isMajorUpgrade else { return nil }
+        return item.versionString
+    }
+    fileprivate var offeredItemIsCovered: Bool {
+        guard let offeredItem else { return false }
+        return coverage().includes(offeredItem.date)
+    }
     private var request: Request?
     private var approvedBuilds: UpdateBuilds?
     private(set) var approvedInstall = false
@@ -36,7 +46,7 @@ final class OfficeUpdates: NSObject, SPUUpdaterDelegate {
     var configured: Bool { updater != nil }
     var canCheck: Bool { updater?.canCheckForUpdates == true && updater?.sessionInProgress == false }
 
-    func start(supportLog: SupportLog? = nil, onChange: @escaping () -> Void) {
+    func start(supportLog: SupportLog? = nil, coverage: @escaping () -> UpdateCoverage, onChange: @escaping () -> Void) {
         let bundle = Bundle.main
         let bundleURL = bundle.bundleURL
         let files = FileManager.default
@@ -46,6 +56,7 @@ final class OfficeUpdates: NSObject, SPUUpdaterDelegate {
         let driver = OfficeUpdateDriver(hostBundle: bundle, delegate: nil)
         driver.updates = self
         self.supportLog = supportLog
+        self.coverage = coverage
         let updater = SPUUpdater(hostBundle: bundle, applicationBundle: bundle, userDriver: driver, delegate: self)
         do {
             try updater.start()
@@ -55,6 +66,24 @@ final class OfficeUpdates: NSObject, SPUUpdaterDelegate {
             Task { await supportLog?.record(.update, .start, .failed, error: error) }
             NSLog("Office Resume could not start its updater: %@", error.localizedDescription)
         }
+    }
+
+    static func bestUpdate(in items: [SUAppcastItem], coverage: UpdateCoverage) -> SUAppcastItem? {
+        // nil lets Sparkle choose normally. Its empty sentinel explicitly excludes every item.
+        if coverage == .unrestricted { return nil }
+        var best: SUAppcastItem?
+        var highestBuild = 0
+        for item in items where coverage.includes(item.date) {
+            if let build = Int(item.versionString), build > highestBuild {
+                best = item
+                highestBuild = build
+            }
+        }
+        return best ?? SUAppcastItem.empty()
+    }
+
+    func bestValidUpdate(in appcast: SUAppcast, for updater: SPUUpdater) -> SUAppcastItem? {
+        Self.bestUpdate(in: appcast.items, coverage: coverage())
     }
 
     func updater(_ updater: SPUUpdater, willDownloadUpdate item: SUAppcastItem, with request: NSMutableURLRequest) {
@@ -79,8 +108,9 @@ final class OfficeUpdates: NSObject, SPUUpdaterDelegate {
     }
 
     fileprivate func choice(for item: SUAppcastItem, userInitiated: Bool) -> SPUUserUpdateChoice? {
+        offeredItem = item
+        guard offeredItemIsCovered else { return .skip }
         let canInstall = !item.isInformationOnlyUpdate && !item.isMajorUpgrade
-        availableBuild = canInstall ? item.versionString : nil
         if userInitiated, canInstall, request != nil {
             let build = item.versionString
             // A click on Download Update already authorizes the build that was offered.
@@ -93,6 +123,7 @@ final class OfficeUpdates: NSObject, SPUUpdaterDelegate {
                 alert.addButton(withTitle: "Later").keyEquivalent = "\u{1b}"
                 NSApp.activate(ignoringOtherApps: true)
                 guard alert.runModal() == .alertFirstButtonReturn else { return .dismiss }
+                guard offeredItemIsCovered else { return .skip }
             }
             request = .install(build: build)
             approvedInstall = true
@@ -118,7 +149,7 @@ final class OfficeUpdates: NSObject, SPUUpdaterDelegate {
         let failure = error as NSError?
         let noUpdate = failure?.domain == SUSparkleErrorDomain && failure?.code == Int(SUError.noUpdateError.rawValue)
         if noUpdate {
-            availableBuild = nil
+            offeredItem = nil
         }
         if approvedInstall {
             if let error {
@@ -180,7 +211,9 @@ private final class OfficeUpdateDriver: SPUStandardUserDriver {
     }
 
     override func showReadyToInstallAndRelaunch() async -> SPUUserUpdateChoice {
+        guard updates?.offeredItemIsCovered == true else { return .skip }
         if updates?.approvedInstall == true { return .install }
-        return await super.showReadyToInstallAndRelaunch()
+        let choice = await super.showReadyToInstallAndRelaunch()
+        return updates?.offeredItemIsCovered == true ? choice : .skip
     }
 }

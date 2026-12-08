@@ -53,14 +53,15 @@ export class DeviceLoginStore {
         const key = await digest(token);
         const now = this.now();
         if (this.db) {
-            return Boolean(await this.db.prepare(
-                "UPDATE device_logins SET approved = 1 WHERE token_hash = ? AND expires_at > ? RETURNING token_hash"
-            ).bind(key, now).first());
+            const approved = await this.db.prepare(
+                "UPDATE device_logins SET approved = 1 WHERE token_hash = ? AND expires_at > ? RETURNING email"
+            ).bind(key, now).first();
+            return approved?.email;
         }
         const row = this.memory.links.get(key);
-        if (!row || row.expiry <= now) return false;
+        if (!row || row.expiry <= now) return undefined;
         row.approved = true;
-        return true;
+        return row.email;
     }
 
     async redeem(token, verifier) {
@@ -113,7 +114,9 @@ export function createDeviceRoutes({ store, options, devices, helpers }) {
 <form method="post" action="${action}"><input type="hidden" name="code" value="${code}">
 <button type="submit">Confirm email</button></form>`);
             }
-            if (!(await devices.approve(code))) return html("<p>This sign-in link has expired. Open Office Resume and request a new one.</p>", 401);
+            const email = await devices.approve(code);
+            if (!email) return html("<p>This sign-in link has expired. Open Office Resume and request a new one.</p>", 401);
+            await store().ensureTrialStart(email);
             return html(`<!doctype html><meta charset="utf-8"><title>Open Office Resume</title>
 <p>Email confirmed. Finish signing in on the Mac where you started.</p>
 <p><a href="office-resume://account/complete?code=${code}">Open Office Resume</a></p>`);

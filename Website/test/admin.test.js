@@ -10,7 +10,7 @@ function database(t) {
   const sql = new DatabaseSync(":memory:");
   t.after(() => sql.close());
   for (const name of ["0001_downloads.sql", "0002_admin_and_complimentary_access.sql", "0003_installations.sql",
-    "0004_download_sources.sql", "0007_incidents.sql", "0008_complimentary_expiry.sql"]) {
+    "0004_download_sources.sql", "0007_incidents.sql", "0008_complimentary_expiry.sql", "0009_launch_checkouts.sql"]) {
     sql.exec(readFileSync(new URL(`../migrations/${name}`, import.meta.url), "utf8"));
   }
   const prepare = (query, args = []) => ({

@@ -28,7 +28,11 @@
     ]
   },
   "keep_vars": true,
-  "triggers": { "crons": ["*/2 * * * *"] },
+  "triggers": {
+    "crons": [
+      "*/2 * * * *"
+    ]
+  },
   "vars": {
     "NOTION_HOME_PAGE": "42fb73b9-298a-8149-b33d-ef58b8dc410d",
     "NOTION_DOWNLOADS": "42fb73b9-298a-812d-aaac-000b19615f59",
@@ -38,6 +42,12 @@
     "NOTION_INCIDENTS": "42fb73b9-298a-81f9-8961-000b389ac343",
     "RESEND_FROM_EMAIL": "Office Resume <no-reply@notify.officeresume.com>",
     "STRIPE_ANNUAL_INTRO_COUPON": "office-resume-launch-2026",
-    "STRIPE_BILLING_RETURN_URL": "https://officeresume.com/"
+    "STRIPE_BILLING_RETURN_URL": "https://officeresume.com/",
+    "STRIPE_LAUNCH_PRICE_MONTHLY": "price_1UkDljJJ8IKXbjFWk1S1GZrt",
+    "STRIPE_LAUNCH_COUPON_MONTHLY": "or-launch-v2-monthly",
+    "STRIPE_LAUNCH_PRICE_YEARLY": "price_1UkDlnJJ8IKXbjFWeVUSieLW",
+    "STRIPE_LAUNCH_COUPON_YEARLY": "or-launch-v2-yearly",
+    "STRIPE_LAUNCH_PRICE_LIFETIME": "price_1UkDlrJJ8IKXbjFWeC9x03vw",
+    "STRIPE_LAUNCH_COUPON_LIFETIME": "or-launch-v2-lifetime"
   }
 }

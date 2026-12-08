@@ -439,7 +439,7 @@ section + section::before {
 /* ═══ Pricing Card ═══ */
 
 .pricing-section {
-  max-width: 720px;
+  max-width: 1080px;
 }
 
 .pricing-section .section-desc {
@@ -448,7 +448,7 @@ section + section::before {
 
 .pricing-grid {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr));
   gap: 12px;
 }
 
@@ -456,6 +456,30 @@ section + section::before {
   border: 1px solid var(--border);
   border-radius: 14px;
   padding: 24px;
+}
+
+.plan-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.plan-card h3 {
+  font-size: 1.2rem;
+}
+
+.plan-coverage {
+  padding: 16px 0;
+  flex-grow: 1;
+}
+
+.plan-card .plan-availability {
+  border-top: 1px solid var(--border-hover);
+  padding-top: 12px;
+  font-weight: 600;
+}
+
+.plan-card .launch-price .plan-price {
+  color: #ff8293;
 }
 
 .plan-price {

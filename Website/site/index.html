@@ -22,8 +22,9 @@
   "description": "Automatically reopen saved Office files and supported Outlook windows when you relaunch the app.",
   "operatingSystem": "macOS 13 or later",
   "offers": [
-    { "@type": "Offer", "name": "Monthly subscription", "price": "5.00", "priceCurrency": "USD" },
-    { "@type": "Offer", "name": "Annual subscription", "price": "50.00", "priceCurrency": "USD" }
+    { "@type": "Offer", "name": "Monthly subscription", "price": "2.99", "priceCurrency": "USD" },
+    { "@type": "Offer", "name": "Annual subscription", "price": "19.99", "priceCurrency": "USD" },
+    { "@type": "Offer", "name": "Lifetime license", "price": "29.99", "priceCurrency": "USD" }
   ]
 }
 </script>
@@ -57,11 +58,11 @@
 
 <main>
   <section class="hero">
-    <h1>Pick up where you left off <span class="gradient">after a restart</span></h1>
-    <p class="hero-sub">Quit and reopen Word, Excel, PowerPoint, or Outlook as usual. Office Resume brings back saved files and supported Outlook windows, including drafts saved in Outlook.</p>
+    <h1>Reopen Office. <span class="gradient">Get your work back.</span></h1>
+    <p class="hero-sub">After a restart, return to your Word documents, Excel workbooks, PowerPoint decks and saved Outlook drafts. Office Resume reopens supported windows and restores their positions on your Mac.</p>
     <div class="hero-actions">
-      <a href="#download" class="btn btn-primary">Download for macOS</a>
-      <a href="#how-it-works" class="btn btn-secondary">How it works</a>
+      <a href="/downloads/Office-Resume.dmg" download class="btn btn-primary">Try free for 30 days</a>
+      <a href="#pricing" class="btn btn-secondary">Compare plans</a>
     </div>
   </section>
 
@@ -87,20 +88,41 @@
 
   <section id="pricing">
     <div class="section-inner pricing-section">
-      <h2 class="section-title">30 days free</h2>
-      <p class="section-desc">Start with your email. No card required. Your trial ends automatically and you’re charged only if you choose to subscribe.</p>
+      <h2 class="section-title">Plans and pricing</h2>
+      <p class="section-desc">Verify your email in Office Resume to start a 30-day free trial. No card required. When the trial ends, you decide whether to buy.</p>
       <div class="pricing-grid">
-        <div class="grid-card">
+        <article class="grid-card plan-card" data-plan="monthly">
           <h3>Monthly</h3>
-          <p><strong class="plan-price">$5</strong> USD per month</p>
-        </div>
-        <div class="grid-card">
+          <div class="standard-price"><p><strong class="plan-price">$2.99</strong> / month</p></div>
+          <div class="launch-price" hidden>
+            <p><strong class="plan-price">$0.99</strong> / month</p>
+            <p>First 12 months, then $2.99/month.</p>
+          </div>
+          <p class="plan-coverage">Includes updates while subscribed. Renews monthly until canceled.</p>
+          <p class="plan-availability" hidden></p>
+        </article>
+        <article class="grid-card plan-card" data-plan="yearly">
           <h3>Annual</h3>
-          <p><strong class="plan-price">$50</strong> USD per year</p>
-          <p id="annual-intro-offer" hidden><strong>$10 for the first year</strong> for the first 100 new annual subscribers. Then $50/year.</p>
-        </div>
+          <div class="standard-price"><p><strong class="plan-price">$19.99</strong> / year</p></div>
+          <div class="launch-price" hidden>
+            <p><strong class="plan-price">$9.99</strong> / first year</p>
+            <p>Then $19.99/year.</p>
+          </div>
+          <p class="plan-coverage">Includes updates while subscribed. Renews annually until canceled.</p>
+          <p class="plan-availability" hidden></p>
+        </article>
+        <article class="grid-card plan-card" data-plan="lifetime">
+          <h3>Lifetime</h3>
+          <div class="standard-price"><p><strong class="plan-price">$29.99</strong> once</p></div>
+          <div class="launch-price" hidden>
+            <p><strong class="plan-price">$19.99</strong> once</p>
+            <p>Regular price $29.99.</p>
+          </div>
+          <p class="plan-coverage">Keep using releases published through your first year. Update coverage ends after one year with no automatic charge.</p>
+          <p class="plan-availability" hidden></p>
+        </article>
       </div>
-      <p class="pricing-note">Both plans include the same features. <a href="/terms">Subscription terms</a></p>
+      <p class="pricing-note">Prices in USD. Each plan has 100 launch discounts, with one per person across all plans. Open <strong>Account</strong> in the app to see your price and buy. <a href="/terms">Purchase terms</a></p>
     </div>
   </section>
 
@@ -129,10 +151,10 @@
   <div class="footer-links">
     <a href="#support">Support</a>
     <a href="/privacy">Privacy</a>
-    <a href="/terms">Subscription terms</a>
+    <a href="/terms">Purchase terms</a>
   </div>
   <p>&copy; 2026 Office Resume</p>
 </footer>
-<script src="/annual-offer.js" defer></script>
+<script src="/launch-offers.js" defer></script>
 </body>
 </html>

@@ -10,6 +10,7 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
   const directory = new URL("../migrations/", import.meta.url);
   for (const name of readdirSync(directory).sort()) sql.exec(readFileSync(new URL(name, directory), "utf8"));
   sql.exec("CREATE TABLE trials (email TEXT PRIMARY KEY, started_at INTEGER NOT NULL)");
+  sql.exec("CREATE TABLE subscriptions (email TEXT PRIMARY KEY, plan TEXT, status TEXT, valid_until TEXT)");
   const prepare = (query, args = []) => ({
     bind: (...values) => prepare(query, values),
     first: async () => sql.prepare(query).get(...args) ?? null,
@@ -18,7 +19,7 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
   });
   const kv = new Map();
   const env = {
-    NOTION_SYNC_TOKEN: "fixture-token", NOTION_HOME_PAGE: "home", NOTION_DOWNLOADS: "downloads",
+    FREE_PASS_EMAILS: "verified-only@example.test", NOTION_SYNC_TOKEN: "fixture-token", NOTION_HOME_PAGE: "home", NOTION_DOWNLOADS: "downloads",
     NOTION_INSTALLS: "installs", NOTION_FREE_USERS: "free", NOTION_USERS: "users", NOTION_INCIDENTS: "incidents", ENTITLEMENTS_DB: { prepare },
     ENTITLEMENTS_KV: {
       get: async (key, type) => kv.has(key) ? (type === "json" ? JSON.parse(kv.get(key)) : kv.get(key)) : null,
@@ -26,7 +27,7 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
     },
   };
 
-  const labels = ["Downloads", "Version installs", "Free users", "Last synced"];
+  const labels = ["Downloads", "Version installs", "Free users", "Last synced", "Launch discounts"];
   const blocks = labels.map((label, index) => {
     const type = index === 3 ? "paragraph" : "callout";
     return { id: `metric-${index}`, type, [type]: { rich_text: [{ plain_text: `${label} · Waiting for Cloudflare` }] } };
@@ -78,8 +79,11 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
   const incidentID = crypto.randomUUID();
   sql.prepare("INSERT INTO incidents (id, received_at, account_email, app_version, build, log_json) VALUES (?, ?, ?, ?, ?, ?)")
     .run(incidentID, time, "user@example.test", "0.5.0", 42, '{"test":"D1-private-log"}');
+  const updatesUntil = new Date(time + 365 * 86_400_000).toISOString();
+  sql.prepare("INSERT INTO launch_checkouts(entry_token,email,plan,intro,state,price_id,amount_due,expires_at,paid_at,updates_until) VALUES (?,?,'lifetime',1,'paid','fixture',1999,?,?,?)")
+    .run("purchased", "user@example.test", time, time, updatesUntil);
   const request = newPage({ data_source_id: "free" }, {
-    Email: { title: [{ text: { content: " USER@example.test " } }] },
+    Email: { title: [{ text: { content: " USER@example.test " } }] }, "Grant term": { select: { name: "One year" } },
   });
   await sync();
   const grant = sql.prepare("SELECT enabled, expires_at FROM complimentary_access WHERE email = ?").get("user@example.test");
@@ -107,8 +111,14 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
   assert.equal(summary.properties.Activations.number, 1);
   assert.equal(summary.properties.Downloads.number, 1);
   assert.equal(summary.is_locked, true);
+  assert.equal(summary.properties.Access.rich_text[0].text.content, "Complimentary · invitation");
+  assert.equal(summary.properties["Paid plan"].rich_text[0].text.content, "Lifetime");
+  assert.equal(summary.properties["Launch discount"].rich_text[0].text.content, "Lifetime");
+  assert.equal(summary.properties["Lifetime updates through"].date.start, updatesUntil);
+  assert.match(blocks[4].callout.rich_text[1].text.content, /Monthly 0\/100 · Annual 0\/100 · Lifetime 1\/100/);
   const verifiedOnly = [...pages.values()].find(page => page.parent.data_source_id === "users" && page.id !== summary.id);
   assert.equal(verifiedOnly.properties.Downloads.number, 0);
+  assert.equal(verifiedOnly.properties.Access.rich_text[0].text.content, "Complimentary · perpetual");
   assert.equal(verifiedOnly.properties["First verified"].date.start, new Date(time).toISOString());
   assert.equal(verifiedOnly.properties["Latest build"].number, null);
 
@@ -138,10 +148,12 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
   assert.equal(sql.prepare("SELECT enabled FROM complimentary_access WHERE email = ?").get("user@example.test").enabled, 0);
   assert.match(blocks[2].callout.rich_text[1].text.content, /0 active/);
 
+  assert.equal(summary.properties.Access.rich_text[0].text.content, "Lifetime");
   time += 120_000;
   const renewed = newPage({ data_source_id: "free" }, { Email: request.properties.Email });
   await sync();
   assert.equal(sql.prepare("SELECT enabled FROM complimentary_access WHERE email = ?").get("user@example.test").enabled, 1);
+  assert.equal(sql.prepare("SELECT expires_at FROM complimentary_access WHERE email = ?").get("user@example.test").expires_at, null);
   sql.prepare("UPDATE complimentary_access SET enabled = 0, changed_at = ? WHERE email = ?").run(time, "user@example.test");
   await sync();
   assert.equal(renewed.in_trash, true);
@@ -149,6 +161,6 @@ test("Notion mirrors Cloudflare reporting and grants or revokes access as rows a
   sql.prepare("INSERT INTO complimentary_access (email, enabled, changed_at) VALUES (?, 1, ?)").run("legacy@example.test", time);
   await sync();
   const legacy = [...pages.values()].find(page => page.properties.Email?.title[0].text.content === "legacy@example.test");
-  assert.equal(legacy.properties["Sync status"].rich_text[0].text.content, "Confirmed by Cloudflare");
+  assert.equal(legacy.properties["Sync status"].rich_text[0].text.content, "Perpetual · active until revoked");
   assert.equal(sql.prepare("SELECT expires_at FROM complimentary_access WHERE email = ?").get("legacy@example.test").expires_at, null);
 });

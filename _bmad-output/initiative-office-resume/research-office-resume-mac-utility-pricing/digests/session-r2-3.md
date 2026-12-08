@@ -1,0 +1,2 @@
+# Direct monthly counterexample
+Nodusly, AURONX L.L.C., undated official pages, accessed December 7, 2026. Direct/Paddle $2.99/month, $9.99/year or $32.99 lifetime. Two Macs on all plans. Seven-day card-required trial on monthly; 14-day refund guarantee separately. https://nodusly.com/pricing . Workspaces capture apps, files, URLs and window positions on supported configurations, https://nodusly.com/mac-workspaces . Also sells clipboard and window management. Status single seller; no purchase volume. This is directly relevant evidence for the proposed $2.99 price.

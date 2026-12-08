@@ -3,7 +3,7 @@ import CryptoKit
 import Security
 
 enum AccessStatus: Equatable {
-    case signedOut, trial(Date?), complimentary, active, inactive
+    case signedOut, trial(Date?), complimentary, active, lifetime(updatesUntil: Date, includesBuild: Bool), inactive
 
     var title: String {
         switch self {
@@ -11,7 +11,26 @@ enum AccessStatus: Equatable {
         case .trial(let end): end.map { "Trial until " + $0.formatted(.dateTime.month().day()) } ?? "Trial"
         case .complimentary: "Complimentary"
         case .active: "Active"
+        case .lifetime(_, let includesBuild): includesBuild ? "Lifetime" : "Lifetime · build outside coverage"
         case .inactive: "Inactive"
+        }
+    }
+
+    var accountDetails: String {
+        guard case let .lifetime(end, includesBuild) = self else { return title }
+        let coverage = "Your lifetime license includes releases published through " + end.formatted() + ". Covered versions stay usable indefinitely. Updates do not renew automatically."
+        return includesBuild ? coverage : coverage + "\n\nThis installed build is outside your lifetime license’s update coverage."
+    }
+}
+
+enum UpdateCoverage: Equatable {
+    case unrestricted, through(Date), unavailable
+
+    func includes(_ releasedAt: Date?) -> Bool {
+        switch self {
+        case .unrestricted: true
+        case .through(let end): releasedAt.map { $0 <= end } ?? false
+        case .unavailable: false
         }
     }
 }
@@ -23,17 +42,38 @@ struct SubscriptionAccess: Codable {
     let trialEndsAt: Date?
     let lastValidatedAt: Date
     let freePass: Bool?
+    var updatesUntil: Date? = nil
 
-    func permitsUse(at now: Date) -> Bool {
-        guard isActive, ["trial", "monthly", "yearly"].contains(plan), let validUntil else { return false }
-        return now < validUntil && now >= lastValidatedAt.addingTimeInterval(-300)
-            && now < lastValidatedAt.addingTimeInterval(24 * 60 * 60)
+    func updateCoverage(at now: Date) -> UpdateCoverage {
+        guard isActive else { return .unavailable }
+        if freePass == true || ["trial", "monthly", "yearly"].contains(plan) {
+            if let validUntil, now < validUntil, now >= lastValidatedAt.addingTimeInterval(-300),
+               now < lastValidatedAt.addingTimeInterval(24 * 60 * 60) { return .unrestricted }
+        } else if plan != "lifetime" { return .unavailable }
+        // A complimentary grant or subscription can temporarily supplement a purchased license.
+        return updatesUntil.map(UpdateCoverage.through) ?? .unavailable
     }
 
-    func status(at now: Date) -> AccessStatus {
-        guard permitsUse(at: now) else { return .inactive }
-        if freePass == true { return .complimentary }
-        return plan == "trial" ? .trial(trialEndsAt) : .active
+    func permitsUse(at now: Date, releasedAt: Date? = nil) -> Bool {
+        updateCoverage(at: now).includes(releasedAt)
+    }
+
+    var earnedLicense: SubscriptionAccess? {
+        guard isActive, let updatesUntil,
+              freePass == true || ["trial", "monthly", "yearly", "lifetime"].contains(plan) else { return nil }
+        return SubscriptionAccess(isActive: true, plan: "lifetime", validUntil: nil, trialEndsAt: nil,
+                                  lastValidatedAt: lastValidatedAt, freePass: nil, updatesUntil: updatesUntil)
+    }
+
+    func status(at now: Date, releasedAt: Date? = nil) -> AccessStatus {
+        let coverage = updateCoverage(at: now)
+        switch coverage {
+        case .unrestricted:
+            if freePass == true { return .complimentary }
+            return plan == "trial" ? .trial(trialEndsAt) : .active
+        case .through(let end): return .lifetime(updatesUntil: end, includesBuild: coverage.includes(releasedAt))
+        case .unavailable: return .inactive
+        }
     }
 }
 
@@ -43,7 +83,7 @@ final class Subscription {
     private nonisolated static let service = "local.office-resume.subscription"
     private let origin = URL(string: "https://officeresume.com")!
     private struct Credential: Codable {
-        let token: String
+        let token: String?
         let access: SubscriptionAccess?
     }
 
@@ -53,6 +93,7 @@ final class Subscription {
     private var recordingInstallation = false
     private let installationReceipt = officeSupportDirectory.appendingPathComponent("installation-receipt.json")
     private let installedBuild = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String).flatMap(Int.init)
+    private let releaseDate = Bundle.main.object(forInfoDictionaryKey: "OfficeResumeReleaseDate") as? Date
 
     private var installedUpdate: DownloadAttribution.Update? {
         guard let installedBuild else { return nil }
@@ -61,14 +102,25 @@ final class Subscription {
     private var lastCheck = Date.distantPast
     private var pendingRefresh: (token: String, task: Task<Void, Error>)?
 
-    var enabled: Bool { !required || (token != nil && access?.permitsUse(at: Date()) == true) }
+    var updateCoverage: UpdateCoverage {
+        guard required else { return .unrestricted }
+        return access?.updateCoverage(at: Date()) ?? .unavailable
+    }
+    var enabled: Bool { !required || access?.permitsUse(at: Date(), releasedAt: releaseDate) == true }
     var signedIn: Bool { token != nil }
     var waitingForEmail: Bool { verifier != nil }
     var status: AccessStatus {
-        guard signedIn else { return .signedOut }
-        return access?.status(at: Date()) ?? .inactive
+        guard signedIn || access != nil else { return .signedOut }
+        return access?.status(at: Date(), releasedAt: releaseDate) ?? .inactive
     }
-    var hasComplimentaryAccess: Bool { access?.freePass == true }
+    var accountDetails: String {
+        let currentStatus = status
+        if currentStatus == .active || currentStatus == .complimentary,
+           let earned = access?.earnedLicense {
+            return currentStatus.title + "\n\n" + earned.status(at: Date(), releasedAt: releaseDate).accountDetails
+        }
+        return currentStatus.accountDetails
+    }
 
     private nonisolated static var keychainQuery: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
@@ -105,7 +157,7 @@ final class Subscription {
         }
     }
 
-    private func store(token: String, access: SubscriptionAccess?) throws {
+    private func store(token: String?, access: SubscriptionAccess?) throws {
         let data = try JSONEncoder().encode(Credential(token: token, access: access))
         var insert = Self.keychainQuery
         insert[kSecValueData as String] = data
@@ -222,8 +274,14 @@ final class Subscription {
         let (data, status) = try await request("entitlements/current", authorization: token)
         guard self.token == token else { return }
         if status == 401 {
-            access = nil
-            try signOut()
+            // Device sign-in expires independently of the license for previously purchased builds.
+            if let earned = access?.earnedLicense {
+                try store(token: nil, access: earned)
+                self.token = nil
+                access = earned
+            } else {
+                try signOut()
+            }
             return
         }
         guard status == 200 else { throw Failure("Subscription status is temporarily unavailable.") }

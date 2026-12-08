@@ -1,3 +1,4 @@
+import { LaunchCheckouts, launchCatalog } from "./src/launch-checkouts.js";
 import { createApp } from "./src/billing.js";
 import { serveDownload, downloadSource } from "./src/downloads.js";
 import { syncNotion } from "./src/notion.js";
@@ -15,6 +16,13 @@ function rewriteRequestForBackend(request) {
 export default {
   async scheduled(_controller, env) {
     if (env.ENTITLEMENTS_DB) {
+      if (env.STRIPE_LAUNCH_PRICE_LIFETIME) {
+        try {
+          const checkouts = new LaunchCheckouts(env.ENTITLEMENTS_DB, { nowMillis: Date.now, fetchImpl: fetch.bind(globalThis),
+            stripeSecretKey: env.STRIPE_SECRET_KEY, catalog: launchCatalog(env) });
+          await checkouts.reconcileExpired();
+        } catch { console.error("Office Resume checkout reconciliation failed."); }
+      }
       try { await expireIncidentLogs(env.ENTITLEMENTS_DB); }
       catch { console.error("Office Resume incident log expiration failed."); }
     }
