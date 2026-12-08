@@ -143,8 +143,10 @@ test("Notion mirrors D1 records and applies only deliberate Free Users row addit
   assert.equal(lookup("new@example.test").notion_grant_page_id, invite.id);
   assert.equal(invite.is_locked, false);
   invite.properties.Email.title[0].text.content = "different@example.test";
+  invite.properties["Sync status"].rich_text[0].text.content = "Edited in Notion";
   await sync();
   assert.equal(invite.properties.Email.title[0].text.content, "new@example.test");
+  assert.equal(invite.properties["Sync status"].rich_text[0].text.content, "Perpetual · active until revoked");
   assert.equal(lookup("different@example.test"), undefined);
   invite.in_trash = true;
   await sync();

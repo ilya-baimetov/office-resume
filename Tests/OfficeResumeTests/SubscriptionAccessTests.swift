@@ -23,9 +23,23 @@ final class SubscriptionAccessTests: XCTestCase {
                                       trialEndsAt: nil, lastValidatedAt: checked, freePass: nil)
         XCTAssertTrue(paid.permitsUse(at: checked.addingTimeInterval(86_399)))
         XCTAssertEqual(paid.unrestrictedExpiry, checked.addingTimeInterval(86_400))
+        XCTAssertFalse(paid.endsAtPaidBillingBoundary)
         XCTAssertEqual(paid.status(at: checked), .active)
         XCTAssertFalse(paid.permitsUse(at: checked.addingTimeInterval(86_400)))
         XCTAssertFalse(paid.permitsUse(at: checked.addingTimeInterval(-3600)))
+    }
+
+    func testOnlyActualPaidPeriodEndUsesTheBillingBoundaryRefresh() {
+        let checked = Date(timeIntervalSince1970: 1_000_000)
+        let periodEnd = checked.addingTimeInterval(600)
+        func access(_ plan: String, complimentary: Bool = false) -> SubscriptionAccess {
+            SubscriptionAccess(isActive: true, plan: plan, validUntil: periodEnd,
+                               trialEndsAt: nil, lastValidatedAt: checked, freePass: complimentary)
+        }
+        XCTAssertTrue(access("monthly").endsAtPaidBillingBoundary)
+        XCTAssertTrue(access("yearly").endsAtPaidBillingBoundary)
+        XCTAssertFalse(access("trial").endsAtPaidBillingBoundary)
+        XCTAssertFalse(access("yearly", complimentary: true).endsAtPaidBillingBoundary)
     }
 
     func testComplimentaryAccessHasItsOwnStatus() {

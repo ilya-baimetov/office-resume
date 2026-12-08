@@ -2,6 +2,7 @@ const NOTION_ORIGIN = "https://api.notion.com/v1";
 const NOTION_VERSION = "2025-09-03";
 const BATCH_SIZE = 3;
 const RETRY_MILLIS = 10 * 60_000;
+const ACTIVE_GRANT = "Perpetual · active until revoked";
 const METRICS = ["Downloads", "Version installs", "Free users", "Launch discounts", "Last synced"];
 
 class NotionError extends Error {
@@ -137,7 +138,7 @@ async function syncAccess(db, notion, source, now, roster = false) {
           pageID = null;
         }
       }
-      const status = row.complimentary_enabled ? "Perpetual · active until revoked" : "Revoked";
+      const status = row.complimentary_enabled ? ACTIVE_GRANT : "Revoked";
       const page = await upsertPage(notion, source, "Email", row.email, pageID, {
         Email: title(row.email), "Grant term": { select: { name: "Perpetual" } }, Request: { select: null },
         "Sync status": { rich_text: [richText(status)] },
@@ -189,11 +190,12 @@ async function syncFreeUsers(db, notion, source, now, acceptAfter) {
     if (!row.notion_grant_page_id || row.notion_grant_version !== row.complimentary_version ||
         row.notion_grant_retry_at > now) continue;
     const page = pages.get(row.notion_grant_page_id);
-    if (page && row.complimentary_enabled && (page.is_locked || grantEmail(page) !== row.email)) {
+    if (page && row.complimentary_enabled && (page.is_locked || plain(page.properties?.Email?.title) !== row.email ||
+        plain(page.properties?.["Sync status"]?.rich_text) !== ACTIVE_GRANT)) {
       actions++;
       // Notion disables Move to Trash for locked rows. Keep the roster
       // removable and repair an edited email from D1's canonical identity.
-      await updatePage(notion, page.id, { Email: title(row.email) }, false);
+      await updatePage(notion, page.id, { Email: title(row.email), "Sync status": { rich_text: [richText(ACTIVE_GRANT)] } }, false);
     } else if (!page && row.complimentary_enabled) {
       actions++;
       let missing = null;

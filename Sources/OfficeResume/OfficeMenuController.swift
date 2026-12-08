@@ -485,10 +485,11 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         guard subscription.signedIn, let deadline = subscription.accessDeadline else { return }
         let remaining = deadline.timeIntervalSinceNow
         guard remaining > 0 else { return }
+        let billingBoundary = subscription.endsAtPaidBillingBoundary
         entitlementDeadline = Task { [weak self] in
-            // Renew just before cached access expires. If that yields no new
-            // deadline, still apply the current one without a retry timer.
-            if remaining > 60 {
+            // Renew an expiring cache in advance. A paid period needs the
+            // post-renewal state, which is only available at its boundary.
+            if remaining > 60 && !billingBoundary {
                 do { try await Task.sleep(for: .seconds(remaining - 60)) }
                 catch { return }
                 guard let self, self.subscription.accessDeadline == deadline else { return }
@@ -503,8 +504,29 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
             }
             do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) }
             catch { return }
-            self?.reconcileSubscription()
+            guard let self, self.subscription.accessDeadline == deadline else { return }
+            self.reconcileSubscription()
+            if billingBoundary { await self.refreshAfterBillingBoundary() }
         }
+    }
+
+    private func refreshAfterBillingBoundary() async {
+        do {
+            try await subscription.refresh(force: true)
+            if !subscription.enabled && subscription.signedIn {
+                // Let a delayed billing webhook or the Worker reconciliation
+                // finish. This is one follow-up for this billing boundary.
+                try await Task.sleep(for: .seconds(125))
+                try await subscription.refresh(force: true)
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            await supportLog.record(.access, .refresh, .failed, error: error)
+        }
+        guard !Task.isCancelled else { return }
+        reconcileSubscription()
+        scheduleEntitlementDeadline()
     }
 
     private func updateSubscription(force: Bool = false) {

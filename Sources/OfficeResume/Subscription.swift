@@ -60,6 +60,11 @@ struct SubscriptionAccess: Codable {
         return min(validUntil, lastValidatedAt.addingTimeInterval(24 * 60 * 60))
     }
 
+    var endsAtPaidBillingBoundary: Bool {
+        guard freePass != true, ["monthly", "yearly"].contains(plan), let validUntil else { return false }
+        return validUntil == unrestrictedExpiry
+    }
+
     func permitsUse(at now: Date, releasedAt: Date? = nil) -> Bool {
         updateCoverage(at: now).includes(releasedAt)
     }
@@ -115,6 +120,7 @@ final class Subscription {
     var enabled: Bool { !required || access?.permitsUse(at: Date(), releasedAt: releaseDate) == true }
     var signedIn: Bool { token != nil }
     var accessDeadline: Date? { access?.unrestrictedExpiry }
+    var endsAtPaidBillingBoundary: Bool { access?.endsAtPaidBillingBoundary == true }
     var waitingForEmail: Bool { verifier != nil }
     var status: AccessStatus {
         guard signedIn || access != nil else { return .signedOut }
