@@ -337,7 +337,14 @@ private func inspectOutlook(_ process: NSRunningApplication, file: URL, save: Bo
     guard matched.count == enriched.count else { throw Failure("An Outlook window closed during inventory.") }
     guard enriched.allSatisfy({ ["mainWindow", "draft", "message", "draftText"].contains($0["kind"] as? String ?? "") })
     else { throw Failure("An Outlook window could not be protected and remains open.") }
+    try verifyUnchangedOutlookWindows(initial: liveViews.map(\.view), current: try windows(process))
     return enriched
+}
+
+func verifyUnchangedOutlookWindows<View: Hashable>(initial: [View], current: [View]) throws {
+    guard initial.count == current.count, Set(initial) == Set(current) else {
+        throw Failure("An Outlook window opened or closed during inventory.")
+    }
 }
 
 struct OutlookAutomaticCache {
@@ -679,17 +686,49 @@ func outlookFolderWindow(for entry: OutlookEntry, saved: [OutlookEntry], live: [
     return window
 }
 
+func canReuseOutlookMainWindows(liveMainWindows: [OutlookEntry], liveWindowKeys: [OutlookWindowKey?],
+                                composeKeys: Set<OutlookWindowKey>, outlineCount: Int,
+                                targetKey: OutlookWindowKey) -> Bool {
+    guard outlineCount == 1 else { return false }
+    let knownMainKeys = Set(liveMainWindows.compactMap(OutlookWindowKey.init))
+    guard knownMainKeys.count == liveMainWindows.count, knownMainKeys.contains(targetKey) else { return false }
+    for key in liveWindowKeys {
+        guard let key else { return false }
+        if key == targetKey || knownMainKeys.contains(key) || composeKeys.contains(key) { continue }
+        return false
+    }
+    return true
+}
+
 private func restoreOutlookFolders(_ saved: [OutlookEntry], file: URL, process: NSRunningApplication,
                                    liveMainWindows: [OutlookEntry]? = nil) throws {
     let folders = saved.filter { $0["folderPath"] is [String] }
     guard !folders.isEmpty else { return }
-    func apply(using live: [OutlookEntry]) throws {
+    func apply(using live: [OutlookEntry], verifySingleMailWindow: Bool) throws {
         for entry in folders {
             guard let path = entry["folderPath"] as? [String], !path.isEmpty else {
                 throw Failure("The original Outlook folder's window is ambiguous.")
             }
             let main = try outlookFolderWindow(for: entry, saved: saved, live: live)
             let window = try composeEntryWindow(main, process)
+            if verifySingleMailWindow {
+                let allLive = try windows(process)
+                let outlineWindows = allLive.filter { (try? folderOutline(in: $0)) != nil }
+                guard outlineWindows.count == 1, CFEqual(outlineWindows[0], window),
+                      let targetKey = OutlookWindowKey(window) else {
+                    throw Failure("Outlook mail windows changed during draft recovery.")
+                }
+                let liveWindowKeys = allLive.map(OutlookWindowKey.init)
+                let composeKeys = Set(allLive.compactMap { view -> OutlookWindowKey? in
+                    guard !CFEqual(view, window), composeText(in: view) != nil else { return nil }
+                    return OutlookWindowKey(view)
+                })
+                guard canReuseOutlookMainWindows(liveMainWindows: live, liveWindowKeys: liveWindowKeys,
+                                                 composeKeys: composeKeys, outlineCount: outlineWindows.count,
+                                                 targetKey: targetKey) else {
+                    throw Failure("Outlook mail windows changed during draft recovery.")
+                }
+            }
             let controls = try checkMailSurface(window)
             guard let outline = folderOutline(in: controls) else { throw Failure("The Outlook folder list is unavailable.") }
             if let current = axList(outline, kAXSelectedRowsAttribute).only, try folderPath(current) == path { continue }
@@ -706,13 +745,18 @@ private func restoreOutlookFolders(_ saved: [OutlookEntry], file: URL, process: 
                     guard AXUIElementSetAttributeValue(row, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success else {
                         throw Failure("The original Outlook folder could not be selected.")
                     }
+                    let _: Bool = try waitForOutlook(2, "Outlook did not confirm selecting the original folder.") {
+                        let currentOutline = ((try? folderOutline(in: window)) ?? nil) ?? outline
+                        guard let current = axList(currentOutline, kAXSelectedRowsAttribute).only else { return nil }
+                        return (try? folderPath(current)) == path ? true : nil
+                    }
                 }
             }
         }
     }
     if let liveMainWindows {
         do {
-            try apply(using: liveMainWindows)
+            try apply(using: liveMainWindows, verifySingleMailWindow: true)
             return
         } catch is CancellationError {
             throw CancellationError()
@@ -721,7 +765,7 @@ private func restoreOutlookFolders(_ saved: [OutlookEntry], file: URL, process: 
         }
     }
     let live = try outlookScript("capture", file: file)["windows"] as? [OutlookEntry] ?? []
-    try apply(using: live)
+    try apply(using: live, verifySingleMailWindow: false)
 }
 
 struct OutlookFolderSelection {
@@ -1059,7 +1103,7 @@ private func comparableEntries(_ entries: [OutlookEntry]) throws -> [Data] {
     }.sorted { $0.lexicographicallyPrecedes($1) }
 }
 
-func verifyOutlookDraftsBeforeQuit(_ saved: [OutlookEntry], verifyMailbox: (OutlookEntry) throws -> Void = { _ in }) throws {
+func verifyOutlookDraftsBeforeQuit(_ saved: [OutlookEntry], verifyMailbox: (OutlookEntry) throws -> Void) throws {
     for entry in saved where entry["kind"] as? String == "draftText" {
         try Task.checkCancellation()
         guard entry["verifiedInDrafts"] as? Bool == true,
@@ -1070,17 +1114,40 @@ func verifyOutlookDraftsBeforeQuit(_ saved: [OutlookEntry], verifyMailbox: (Outl
     }
 }
 
-func validateOutlookBeforeQuit(at file: URL) throws {
-    let process = try requireOutlook(), saved = try checkpointEntries(Data(contentsOf: file))
-    // finishOutlookCapture just verified Drafts membership under checkpointLock; check receipt
-    // identity, live window equality, and draftSaved status without re-navigating Drafts.
-    try verifyOutlookDraftsBeforeQuit(saved)
-    let live = try inspectOutlook(process, file: file, save: false)
+func validateOutlookBeforeQuit(saved: [OutlookEntry],
+                               preserveSelection: (() throws -> Void) throws -> Void = { try $0() },
+                               verifyMailbox: (OutlookEntry) throws -> Void,
+                               inspectLive: () throws -> [OutlookEntry],
+                               isDraftSaved: (OutlookEntry) throws -> Bool,
+                               writeFinal: ([OutlookEntry]) throws -> Void) throws {
+    if saved.contains(where: { $0["kind"] as? String == "draftText" }) {
+        try withoutActuallyEscaping(verifyMailbox) { check in
+            try preserveSelection {
+                try verifyOutlookDraftsBeforeQuit(saved, verifyMailbox: check)
+            }
+        }
+    }
+    let live = try inspectLive()
     let final = try finalOutlookEntries(saved: saved, live: live)
     for entry in live where entry["kind"] as? String == "draftText" {
-        guard try draftSaved(composeEntryWindow(entry, process)) else { throw Failure("Outlook is still saving a draft.") }
+        guard try isDraftSaved(entry) else { throw Failure("Outlook is still saving a draft.") }
     }
-    try persist(JSONSerialization.data(withJSONObject: ["version": 1, "windows": final], options: [.sortedKeys]), to: file)
+    try writeFinal(final)
+}
+
+func validateOutlookBeforeQuit(at file: URL) throws {
+    let process = try requireOutlook(), saved = try checkpointEntries(Data(contentsOf: file))
+    let navigation = DraftNavigation(process)
+    try validateOutlookBeforeQuit(
+        saved: saved,
+        preserveSelection: { try navigation.preservingSelection($0) },
+        verifyMailbox: { _ = try verifyMailboxBody($0, navigation: navigation) },
+        inspectLive: { try inspectOutlook(process, file: file, save: false) },
+        isDraftSaved: { try draftSaved(composeEntryWindow($0, process)) },
+        writeFinal: { final in
+            try persist(JSONSerialization.data(withJSONObject: ["version": 1, "windows": final], options: [.sortedKeys]), to: file)
+        }
+    )
 }
 
 // Keep verified draft receipts and their indices. Main windows carry the latest

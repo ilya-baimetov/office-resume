@@ -304,18 +304,61 @@ final class OutlookSessionTests: XCTestCase {
             guard folders[try accountForDraft(entry)] == "Drafts" else { throw Failure("Draft moved") }
         }
         XCTAssertEqual(try saveOutlookDrafts(&entries) { entry, _ in try verify(entry) }, 0)
-        try verifyOutlookDraftsBeforeQuit(entries, verifyMailbox: verify)
+        var finalized: [OutlookEntry]?
+        try validateOutlookBeforeQuit(
+            saved: entries,
+            verifyMailbox: verify,
+            inspectLive: { [["kind": "draftText", "subject": "Proposal", "title": "Proposal • Work"]] },
+            isDraftSaved: { _ in true },
+            writeFinal: { finalized = $0 }
+        )
+        XCTAssertEqual(finalized?.count, 1)
+
+        // Issue 2: once moved out of Drafts after capture, production quit validation must abort and keep Outlook open.
         folders["Work"] = "Archive"
-        XCTAssertThrowsError(try verifyOutlookDraftsBeforeQuit(entries, verifyMailbox: verify))
+        finalized = nil
+        XCTAssertThrowsError(try validateOutlookBeforeQuit(
+            saved: entries,
+            verifyMailbox: verify,
+            inspectLive: { [["kind": "draftText", "subject": "Proposal", "title": "Proposal • Work"]] },
+            isDraftSaved: { _ in true },
+            writeFinal: { finalized = $0 }
+        ))
+        XCTAssertNil(finalized)
+    }
+
+    func testFinalQuitRejectsOutlookWindowOpenedDuringInventory() throws {
+        try verifyUnchangedOutlookWindows(initial: [1, 2], current: [2, 1])
+        XCTAssertThrowsError(try verifyUnchangedOutlookWindows(initial: [1, 2], current: [1, 2, 3]))
+        XCTAssertThrowsError(try verifyUnchangedOutlookWindows(initial: [1, 2], current: [1]))
+        XCTAssertThrowsError(try verifyUnchangedOutlookWindows(initial: [1, 2], current: [1, 3]))
     }
 
     func testFolderRestoreRequiresUniqueLiveAndSavedMailView() throws {
-        let mail: OutlookEntry = ["kind": "mainWindow", "view": "mail view", "title": "Inbox"]
-        let calendar: OutlookEntry = ["kind": "mainWindow", "view": "calendar view", "title": "Calendar"]
+        let mail: OutlookEntry = ["kind": "mainWindow", "view": "mail view", "title": "Inbox", "bounds": bounds]
+        let calendar: OutlookEntry = ["kind": "mainWindow", "view": "calendar view", "title": "Calendar", "bounds": ["x": 20.0, "y": 30.0, "width": 700.0, "height": 500.0]]
+        let compose: OutlookEntry = ["kind": "draftText", "title": "Draft", "bounds": ["x": 30.0, "y": 40.0, "width": 600.0, "height": 400.0]]
         XCTAssertThrowsError(try outlookFolderWindow(for: mail, saved: [mail], live: [calendar]))
         XCTAssertThrowsError(try outlookFolderWindow(for: mail, saved: [mail], live: [mail, mail]))
         XCTAssertThrowsError(try outlookFolderWindow(for: mail, saved: [mail, mail], live: [mail]))
         XCTAssertEqual(try outlookFolderWindow(for: mail, saved: [mail], live: [calendar, mail])["title"] as? String, "Inbox")
+
+        let mailKey = try XCTUnwrap(OutlookWindowKey(mail))
+        let calKey = try XCTUnwrap(OutlookWindowKey(calendar))
+        let composeKey = try XCTUnwrap(OutlookWindowKey(compose))
+        let extraKey = OutlookWindowKey(["title": "Extra", "bounds": ["x": 50.0, "y": 50.0, "width": 500.0, "height": 400.0]])!
+        XCTAssertTrue(canReuseOutlookMainWindows(liveMainWindows: [mail, calendar],
+                                                 liveWindowKeys: [mailKey, calKey, composeKey],
+                                                 composeKeys: [composeKey], outlineCount: 1, targetKey: mailKey))
+        XCTAssertFalse(canReuseOutlookMainWindows(liveMainWindows: [mail, calendar],
+                                                  liveWindowKeys: [mailKey, calKey],
+                                                  composeKeys: [], outlineCount: 2, targetKey: mailKey))
+        XCTAssertFalse(canReuseOutlookMainWindows(liveMainWindows: [mail, calendar],
+                                                  liveWindowKeys: [mailKey, calKey, nil],
+                                                  composeKeys: [], outlineCount: 1, targetKey: mailKey))
+        XCTAssertFalse(canReuseOutlookMainWindows(liveMainWindows: [mail, calendar],
+                                                  liveWindowKeys: [mailKey, calKey, extraKey],
+                                                  composeKeys: [], outlineCount: 1, targetKey: mailKey))
     }
 
     func testBatchFolderNavigationPreservesMostRecentUserSelection() {
@@ -408,6 +451,14 @@ final class OutlookSessionTests: XCTestCase {
             return nil
         }
         XCTAssertEqual(duplicates[0]["kind"] as? String, "unresolved")
+
+        // Issue 4: nil live confirmation must NOT fall back to the cached pre-read windowKey.
+        let unconfirmed = enrichOutlookDrafts([raw], views: [0], windowKey: { _ in OutlookWindowKey(raw) },
+                                            confirmKey: { _ in nil }) { _ in
+            ["subject": "Proposal", "bodyText": "Should not pass when live confirmation is nil"]
+        }
+        XCTAssertEqual(unconfirmed[0]["kind"] as? String, "unresolved")
+        XCTAssertNil(unconfirmed[0]["bodyText"])
     }
 
     func testWindowIndexRejectsAmbiguousNamedAndBoundsOnlyMatches() throws {

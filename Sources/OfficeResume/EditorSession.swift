@@ -603,15 +603,31 @@ func editorWindowURL(_ view: AXUIElement) -> URL? {
     return editorDocumentURL(path)
 }
 
+private func editorAllowedExtensions(for app: Office) -> [String] {
+    switch app {
+    case .word: return ["doc", "docx", "docm", "dot", "dotx", "dotm", "rtf", "odt", "txt"]
+    case .excel: return ["xls", "xlsx", "xlsm", "xlsb", "xlt", "xltm", "xltx", "ods", "csv", "tsv"]
+    case .powerpoint: return ["ppt", "pptx", "pptm", "pps", "ppsx", "ppsm", "pot", "potx", "potm", "odp"]
+    case .outlook: return []
+    }
+}
+
+private func isSingleFilenameComponent(_ raw: String) -> Bool {
+    !raw.isEmpty && raw != "." && raw != ".." && !raw.contains("/") && !raw.contains(":") && !raw.contains("\\") && !raw.contains("\0")
+}
+
+private func editorDocumentFilenameMatches(_ name: String, url: URL, app: Office) -> Bool {
+    let last = url.lastPathComponent
+    if last == name { return true }
+    let filename = last as NSString
+    return editorAllowedExtensions(for: app).contains(filename.pathExtension.lowercased())
+        && filename.deletingPathExtension == name
+}
+
 private func editorCaptionMatches(_ caption: String?, name: String, app: Office) -> Bool {
     guard let caption else { return false }
-    let allowedExtensions: [String]
-    switch app {
-    case .word: allowedExtensions = ["doc", "docx", "docm", "dot", "dotx", "dotm", "rtf", "odt", "txt"]
-    case .excel: allowedExtensions = ["xls", "xlsx", "xlsm", "xlsb", "xlt", "xltm", "xltx", "ods", "csv", "tsv"]
-    case .powerpoint: allowedExtensions = ["ppt", "pptx", "pptm", "pps", "ppsx", "ppsm", "pot", "potx", "potm", "odp"]
-    case .outlook: return false
-    }
+    let allowedExtensions = editorAllowedExtensions(for: app)
+    guard !allowedExtensions.isEmpty else { return false }
     let filename = name as NSString
     let base = allowedExtensions.contains(filename.pathExtension.lowercased()) ? filename.deletingPathExtension : name
     func matches(_ text: String) -> Bool {
@@ -650,7 +666,7 @@ struct EditorWindowDocument {
 
 // Bulk document properties resolve all local POSIX/HFS, cloud, and untitled paths in constant IPCs
 // regardless of hidden file extensions or duplicate basenames in different directories.
-func editorWindowDocuments(names: [String], parentPaths: [String], fullNames: [String],
+func editorWindowDocuments(_ app: Office, names: [String], parentPaths: [String], fullNames: [String],
                            confirmedNames: [String]) throws -> [EditorWindowDocument] {
     guard names == confirmedNames, names.count == parentPaths.count, names.count == fullNames.count,
           !names.contains("") else { throw Failure("Editor document list changed during read") }
@@ -660,9 +676,10 @@ func editorWindowDocuments(names: [String], parentPaths: [String], fullNames: [S
         if parent.isEmpty {
             location = .untitled
         } else if let url = editorDocumentURL(raw) {
-            location = .named(url)
-        } else if parent.hasPrefix("/"), let url = editorDocumentURL(parent + "/" + raw) {
-            location = .named(url)
+            location = editorDocumentFilenameMatches(name, url: url, app: app) ? .named(url) : .unresolved
+        } else if parent.hasPrefix("/"), isSingleFilenameComponent(raw),
+                  let url = editorDocumentURL(parent + "/" + raw) {
+            location = editorDocumentFilenameMatches(name, url: url, app: app) ? .named(url) : .unresolved
         } else {
             location = .unresolved
         }
@@ -707,7 +724,7 @@ private func directEditorDocuments(_ app: Office, process: NSRunningApplication)
     let parentPaths = try strings(parentPath)
     let fullNames = try strings(fullName)
     let confirmed = try strings(pName)
-    return try editorWindowDocuments(names: names, parentPaths: parentPaths, fullNames: fullNames, confirmedNames: confirmed)
+    return try editorWindowDocuments(app, names: names, parentPaths: parentPaths, fullNames: fullNames, confirmedNames: confirmed)
 }
 
 struct EditorWindowCapture {
@@ -1311,7 +1328,7 @@ func resumeEditorSession(_ app: Office, from directory: URL, capturedWithoutWind
 }
 
 // Successful items can precede a skipped item or cancellation. Flush their receipts on either exit,
-// without masking a CancellationError or primary failure if flushing throws.
+// preserving both skipped-item counts and journal write failures without masking CancellationError.
 func finishEditorJournal(flush: () throws -> Void, operation: () async throws -> Void) async throws {
     do {
         try await operation()
@@ -1319,7 +1336,11 @@ func finishEditorJournal(flush: () throws -> Void, operation: () async throws ->
         try? flush()
         throw CancellationError()
     } catch {
-        try? flush()
+        do {
+            try flush()
+        } catch let flushError {
+            throw Failure("\(error.localizedDescription) (journal write failed: \(flushError.localizedDescription))")
+        }
         throw error
     }
     try flush()

@@ -139,15 +139,20 @@ function resume(app, state, mode) {
             else skipped++;
         } catch (_) { skipped++; }
     }
+    const needsFolders = state.windows.some(entry => Array.isArray(entry.folderPath) && entry.folderPath.length > 0);
+    if (!needsFolders) return {restored, skipped};
     const mainWindows = [];
-    for (const w of app.windows()) {
-        try {
+    try {
+        for (const w of app.windows()) {
             if (w.class() === "mainWindow") {
                 mainWindows.push({kind: "mainWindow", bounds: w.bounds(), view: w.view(), title: w.name()});
             }
-        } catch (_) {}
+        }
+        return {restored, skipped, mainWindows};
+    } catch (_) {
+        // Return only complete main-window snapshots; fallback in Swift re-queries if needed.
+        return {restored, skipped};
     }
-    return {restored, skipped, mainWindows};
 }
 
 function run(args) {

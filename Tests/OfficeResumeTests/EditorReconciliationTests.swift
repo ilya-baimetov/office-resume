@@ -5,24 +5,43 @@ final class EditorReconciliationTests: XCTestCase {
     func testEqualCountReplacementCannotAttachAnotherFilesURLToAnOldCaption() throws {
         let a = "First.docx", b = "Second.docx"
         let path = "/fixtures/" + b
-        XCTAssertThrowsError(try editorWindowDocuments(names: [a], parentPaths: ["/fixtures"], fullNames: [path], confirmedNames: [b]))
-        let unresolved = try editorWindowDocuments(names: [a], parentPaths: ["cloud"], fullNames: ["relative"], confirmedNames: [a])
-        let capture = resolveEditorWindows(.word, observations: [(Window(), a)], documents: unresolved)
+        XCTAssertThrowsError(try editorWindowDocuments(.word, names: [a], parentPaths: ["/fixtures"], fullNames: [path], confirmedNames: [b]))
+        // Issue 1: equal-count replacement or index skew must never associate Second.docx with First.docx.
+        let mismatched = try editorWindowDocuments(.word, names: [a], parentPaths: ["/fixtures"], fullNames: [path], confirmedNames: [a])
+        XCTAssertEqual(mismatched.map(\.location), [.unresolved])
+        let capture = resolveEditorWindows(.word, observations: [(Window(), a)], documents: mismatched)
         XCTAssertTrue(capture.incomplete)
         XCTAssertTrue(capture.windows.isEmpty)
 
-        // Duplicate basenames across directories and hidden file extensions must resolve cleanly in bulk.
-        let dup = try editorWindowDocuments(
-            names: ["Notes.docx", "Notes.docx", "Budget", "Draft"],
-            parentPaths: ["/a", "/b", "/fixtures", ""],
-            fullNames: ["/a/Notes.docx", "/b/Notes.docx", "/fixtures/Budget.xlsx", "Draft"],
-            confirmedNames: ["Notes.docx", "Notes.docx", "Budget", "Draft"]
+        // Duplicate basenames across directories and valid hidden-extension relative names resolve cleanly,
+        // while empty, traversal, nested, and malformed entries remain unresolved (Issues 1 & 5).
+        let docs = try editorWindowDocuments(
+            .excel,
+            names: ["Notes.xlsx", "Notes.xlsx", "Budget", "RelBudget", "Draft", "Empty", "DotDot", "Nested", "BadCloud"],
+            parentPaths: ["/a", "/b", "/fixtures", "/fixtures", "", "/fixtures", "/fixtures", "/fixtures", "/fixtures"],
+            fullNames: [
+                "/a/Notes.xlsx",
+                "/b/Notes.xlsx",
+                "/fixtures/Budget.xlsx",
+                "RelBudget.xlsx",
+                "Draft",
+                "",
+                "../RelBudget.xlsx",
+                "sub/Nested.xlsx",
+                "https://example.test/doc%7c.xlsx",
+            ],
+            confirmedNames: ["Notes.xlsx", "Notes.xlsx", "Budget", "RelBudget", "Draft", "Empty", "DotDot", "Nested", "BadCloud"]
         )
-        XCTAssertEqual(dup.map(\.location), [
-            .named(URL(fileURLWithPath: "/a/Notes.docx")),
-            .named(URL(fileURLWithPath: "/b/Notes.docx")),
+        XCTAssertEqual(docs.map(\.location), [
+            .named(URL(fileURLWithPath: "/a/Notes.xlsx")),
+            .named(URL(fileURLWithPath: "/b/Notes.xlsx")),
             .named(URL(fileURLWithPath: "/fixtures/Budget.xlsx")),
-            .untitled
+            .named(URL(fileURLWithPath: "/fixtures/RelBudget.xlsx")),
+            .untitled,
+            .unresolved,
+            .unresolved,
+            .unresolved,
+            .unresolved,
         ])
     }
 
@@ -115,6 +134,17 @@ final class EditorReconciliationTests: XCTestCase {
             // Expected.
         }
         XCTAssertEqual(flushes, 4)
+        do {
+            try await finishEditorJournal(flush: { flushes += 1; throw Failure("flush failed") }) {
+                throw RecoveryItemsSkipped(count: 2)
+            }
+            XCTFail("Simultaneous skip and journal write failure must fail")
+        } catch {
+            XCTAssertFalse(error is RecoveryItemsSkipped)
+            XCTAssertTrue(error.localizedDescription.contains("2 recovery item(s)"))
+            XCTAssertTrue(error.localizedDescription.contains("flush failed"))
+        }
+        XCTAssertEqual(flushes, 5)
     }
 
     func testReturnedObjectSelectsOnlyItsNewPathlessDocument() throws {

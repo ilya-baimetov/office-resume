@@ -202,7 +202,9 @@ func enrichOutlookDrafts<View>(_ entries: [OutlookEntry], views: [View], windowK
         guard entry["kind"] as? String == "unresolved", let key, counts[key] == 1,
               let matches = viewsByKey[key], matches.count == 1 else { return entry }
         let view = matches[0].1
-        guard let fields = fields(view), (confirmKey?(view) ?? windowKey(view)) == key else { return entry }
+        guard let fields = fields(view) else { return entry }
+        let confirmed = confirmKey != nil ? confirmKey!(view) : windowKey(view)
+        guard confirmed == key else { return entry }
         var result = entry
         result["kind"] = "draftText"
         result.merge(fields) { _, value in value }
