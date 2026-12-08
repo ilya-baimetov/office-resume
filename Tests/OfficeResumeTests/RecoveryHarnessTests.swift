@@ -125,6 +125,76 @@ final class RecoveryHarnessTests: XCTestCase {
         }
     }
 
+    func testLayoutReusesOpenConfirmationInventoryForSmallAndLargeRestores() async throws {
+        for count in [3, 50] {
+            let saved = (0..<count).map { index in
+                Window(file: URL(fileURLWithPath: "/fixture/layout-\(index).docx"), position: CGPoint(x: 60, y: 80))
+            }
+            let paths = saved.compactMap(\.file)
+            var opened = Set<URL>()
+            var current: [ObservedNamedView<Int>] = []
+            var inventoryReads = 0
+            var moved = Set<Int>()
+            func inventory() -> Set<URL> {
+                inventoryReads += 1
+                current = paths.enumerated().compactMap { index, file in
+                    guard opened.contains(file) else { return nil }
+                    return ObservedNamedView(handle: index, frame: Window(file: file, position: .zero))
+                }
+                return opened
+            }
+            _ = try await replayNamedEditorFiles(paths, inventory: inventory,
+                openLocal: { opened.formUnion($0) }, openCloud: { _ in XCTFail("Only local files were requested") },
+                confirm: { _ in inventory() }, retry: { _ in XCTFail("Every file was confirmed") })
+            let layout = Dictionary(uniqueKeysWithValues: zip(paths, saved.map { [$0] }))
+            try await restoreNamedWindowGroups(layout, initial: current, screens: [], refresh: { _ in
+                _ = inventory()
+                return current.map(\.handle)
+            }, measure: { _ in
+                XCTFail("File confirmation already read the frame")
+                return Window()
+            }, observe: { _, _ in
+                XCTFail("Every saved view is already visible")
+                return []
+            }, add: { _, _, _ in XCTFail("No more views are needed") }, move: { handle, file, frame in
+                XCTAssertEqual(file, paths[handle])
+                XCTAssertEqual(frame, saved[handle])
+                XCTAssertTrue(moved.insert(handle).inserted)
+            }, onSkip: { _, error in XCTFail("Unexpected skipped layout: \(error)") })
+            XCTAssertEqual(inventoryReads, 2, "One initial read and one open confirmation, independent of the number of files")
+            XCTAssertEqual(moved, Set(0..<count))
+        }
+    }
+
+    func testLayoutRefreshesOnlyAfterCreatingAMissingView() async throws {
+        let first = URL(fileURLWithPath: "/fixture/multiple.docx")
+        let other = URL(fileURLWithPath: "/fixture/unchanged.docx")
+        let primary = ObservedNamedView(handle: 1, frame: Window(file: first, position: .zero))
+        let second = ObservedNamedView(handle: 2, frame: Window(file: first, position: CGPoint(x: 80, y: 100)))
+        let unchanged = ObservedNamedView(handle: 3, frame: Window(file: other, position: .zero))
+        var calls: [String] = []
+        try await restoreNamedWindowGroups([first: [primary.frame, second.frame], other: [unchanged.frame]],
+            initial: [primary, unchanged], screens: [], refresh: { file in
+                XCTAssertEqual(file, first)
+                calls.append("refresh")
+                return [primary.handle, second.handle]
+            }, measure: { handle in
+                XCTAssertNotEqual(handle, unchanged.handle)
+                calls.append("measure")
+                return handle == primary.handle ? primary.frame : second.frame
+            }, observe: { _, _ in
+                XCTFail("The new view is immediately visible")
+                return []
+            }, add: { file, source, observed in
+                XCTAssertEqual(file, first)
+                XCTAssertEqual(source, primary.handle)
+                XCTAssertEqual(observed, 1)
+                calls.append("create")
+            }, move: { _, _, _ in XCTFail("All frames already match") },
+            onSkip: { _, error in XCTFail("Unexpected skipped layout: \(error)") })
+        XCTAssertEqual(calls, ["create", "refresh", "measure", "measure"])
+    }
+
     func testReuseRequiresMatchingWindowsAndEveryNamedOriginalToBeSaved() {
         let file = URL(fileURLWithPath: "/fixture/a.docx")
         let view = Window(file: file, position: CGPoint(x: 10, y: 20))

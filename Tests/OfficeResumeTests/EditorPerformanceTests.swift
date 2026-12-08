@@ -108,11 +108,13 @@ final class EditorPerformanceTests: XCTestCase {
                 XCTAssertTrue(String(decoding: xml, as: UTF8.self).contains("Performance fixture edit"))
             }
             let resumeStart = now()
-            try await resumeEditorSession(.word, from: dir)
+            let firstRestore = try await beginEditorSessionRestore(.word, from: dir)
+            guard case .finished(0) = firstRestore else { throw Failure("The benchmark restore did not complete.") }
             let resumed = now()
             try check(expected)
             let repeatStart = now()
-            try await resumeEditorSession(.word, from: dir)
+            let repeatRestore = try await beginEditorSessionRestore(.word, from: dir)
+            guard case .finished(0) = repeatRestore else { throw Failure("The repeat benchmark restore did not complete.") }
             let repeated = now()
             try check(expected)
             print(String(format: "Word %d files: prepare %.2f close %.2f reopen %.2f repeat %.2f seconds",

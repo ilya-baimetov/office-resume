@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 
 struct History: Codable {
@@ -50,8 +51,7 @@ func bootID() throws -> String {
 }
 
 func currentMonitoredHistory(for app: Office, launch: Date, in directory: URL) -> History? {
-    let file = directory.appendingPathComponent(app.rawValue + ".json")
-    guard let data = try? Data(contentsOf: file), let history = try? JSONDecoder().decode(History.self, from: data),
+    guard let history = try? MonitoredCheckpoint(app, in: directory).history,
           history.running, history.setupOnly != true, history.launch == launch, history.boot == (try? bootID()) else { return nil }
     return history
 }
@@ -66,11 +66,44 @@ func monitoredHistoryFile(_ app: Office, in directory: URL) -> URL {
 }
 
 func savedMonitoredHistory(_ app: Office, in directory: URL) -> History? {
-    let file = monitoredHistoryFile(app, in: directory)
-    guard let data = try? Data(contentsOf: file), var history = try? JSONDecoder().decode(History.self, from: data),
+    guard var history = try? MonitoredCheckpoint(app, in: directory).history,
           history.setupOnly != true else { return nil }
     history.removeUnusableItems(for: app)
     return history
+}
+
+struct MonitoredCheckpoint {
+    let file: URL
+    let data: Data?
+    let history: History?
+
+    var damaged: Bool { data != nil && history == nil }
+
+    init(_ app: Office, in directory: URL) throws {
+        file = monitoredHistoryFile(app, in: directory)
+        do { data = try Data(contentsOf: file) }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile { data = nil }
+        if let data, let decoded = try? JSONDecoder().decode(History.self, from: data) {
+            if app == .outlook, let outlook = decoded.outlook, (try? checkpointEntries(outlook)) == nil {
+                history = nil
+            } else { history = decoded }
+        } else { history = nil }
+    }
+
+    func publish(_ replacement: Data, confirmed: Bool) throws {
+        if damaged, let data {
+            guard confirmed else { return }
+            guard try Data(contentsOf: file) == data else { throw Failure("The damaged checkpoint changed during capture.") }
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let preserved = file.deletingPathExtension().appendingPathExtension("damaged-\(digest).json")
+            if FileManager.default.fileExists(atPath: preserved.path) {
+                guard try Data(contentsOf: preserved) == data else { throw Failure("The damaged checkpoint backup could not be verified.") }
+            } else {
+                try persist(data, to: preserved)
+            }
+        }
+        try replacement.write(to: file, options: .atomic)
+    }
 }
 
 private extension History {
@@ -85,8 +118,7 @@ private extension History {
 
 func beginMonitoredRecovery(_ app: Office, history: History, outlookFile: URL) async throws -> HostOperation<Void> {
     if app == .outlook {
-        let finish = try await beginOutlookRestore(from: outlookFile, authorizeOnLaunch: true)
-        return .foreground { try finish() }
+        return try await beginOutlookRestore(from: outlookFile, authorizeOnLaunch: true)
     }
     return try await beginNamedEditorCheckpoint(app, views: history.windows)
 }
@@ -110,8 +142,8 @@ func runMonitorLanes(_ stream: AsyncStream<Void>, takePending: @escaping () asyn
     }
 }
 
-/// Independent window opens may overlap. Window-menu and Drafts operations
-/// need exclusive focus, so admit those only after in-flight opens complete.
+/// Independent window opens may overlap. Word's Window menu and Outlook's
+/// native draft operations use exclusive focus after in-flight opens complete.
 actor MonitorRecoveryCoordinator {
     private var opening = 0
     private var usingForeground = false
@@ -205,8 +237,9 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                 let plannedHost = session?.hosts[app.rawValue]
                 let planned = app == .word ? try wordMonitorState(wordRoot) : nil
                 if planned?.pending == true { continue }
-                let oldData = FileManager.default.fileExists(atPath: file.path) ? try Data(contentsOf: file) : nil
-                var old = try oldData.map { try JSONDecoder().decode(History.self, from: $0) }
+                let checkpoint = try MonitoredCheckpoint(app, in: directory)
+                let oldData = checkpoint.data
+                var old = checkpoint.history
                 old?.removeUnusableItems(for: app)
                 let monitorIsNewer = plannedHost.map { host in
                     old?.hasRecovery == true && monitorIsNewerThanPlan(old, host, app: app, root: sessionsRoot)
@@ -223,7 +256,7 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                 // authorize replay of a captured editor after a crash or another boot.
                 let holdReplay = staged != nil || (!monitorIsNewer && pendingSession && (host != nil || newBoot))
                 let openedForSetup = launch.map { date in
-                    old?.openedForSetup(launch: date, observedSetupLaunch: setupLaunches[app]) ?? false
+                    old?.openedForSetup(launch: date, observedSetupLaunch: setupLaunches[app]) ?? (setupLaunches[app] == date)
                 } ?? false
                 if let session, let host, let process, let launch, staged == nil,
                    shouldRecoverPreparedHost(host, launch: launch, openedForSetup: openedForSetup),
@@ -235,7 +268,7 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     let recipient = History(boot: boot, launch: launch, windows: app == .outlook ? [] : host.windows,
                                             running: true, outlook: old?.outlook,
                                             capturedAt: app == .outlook ? old?.capturedAt : host.capturedAt)
-                    try encoder.encode(recipient).write(to: file, options: .atomic)
+                    try checkpoint.publish(encoder.encode(recipient), confirmed: false)
                     let started = ContinuousClock.now
                     do {
                         let (restoredLaunch, skipped) = try await coordinator.recover {
@@ -317,7 +350,8 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     let captured = try await captureMonitoredOutlook(windows: currentWindows, openedForSetup: openedForSetup) {
                         await events.update(app, windows: $0)
                     } capture: {
-                        try await captureAutomaticOutlook(process, file: file, views: currentWindows, cache: outlookCache)
+                        try await captureAutomaticOutlook(process, file: file, views: currentWindows, cache: outlookCache,
+                                                          requireAllViews: checkpoint.damaged)
                     }
                     outlook = captured.data
                     outlookCache = captured.cache
@@ -332,6 +366,7 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                 try Task.checkCancellation()
                 var latest = History(boot: boot, launch: launch, windows: entries, running: true, outlook: outlook,
                                      capturedAt: old?.capturedAt)
+                let confirmed = !captureIncomplete && !openedForSetup && !process.isTerminated && latest.hasRecovery
                 // Opening an editor only to review permission must not replay or clear its prior files.
                 if openedForSetup, !latest.hasRecovery, let prior = old, prior.hasRecovery {
                     let held = prior.holdingSetupLaunch(boot: boot, launch: launch)
@@ -349,7 +384,7 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                 } else { emptySince = nil }
                 if try encoder.encode(latest) != oldData || (latest.capturedAt == nil && latest.hasRecovery && !captureIncomplete && !openedForSetup) {
                     if !captureIncomplete && !openedForSetup { latest.capturedAt = Date() }
-                    try encoder.encode(latest).write(to: file, options: .atomic)
+                    try checkpoint.publish(encoder.encode(latest), confirmed: confirmed)
                 }
                 if !openedForSetup, !currentWindows.isEmpty, timedCapture != launch {
                     timedCapture = launch

@@ -409,7 +409,8 @@ func captureAutomaticOutlook(_ process: NSRunningApplication, file: URL) async t
 }
 
 func captureAutomaticOutlook(_ process: NSRunningApplication, file: URL, views: [AXUIElement]? = nil,
-                             cache: OutlookAutomaticCache? = nil) async throws -> (data: Data?, cache: OutlookAutomaticCache?) {
+                             cache: OutlookAutomaticCache? = nil,
+                             requireAllViews: Bool = false) async throws -> (data: Data?, cache: OutlookAutomaticCache?) {
     let access = await MainActor.run { AutomationSetup().probe }(process.processIdentifier, false)
     guard access == .allowed else { throw Failure("Outlook Automation: \(access.label)") }
     if let cache {
@@ -455,7 +456,8 @@ func captureAutomaticOutlook(_ process: NSRunningApplication, file: URL, views: 
     guard !process.isTerminated, let initial = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
         throw Failure("Outlook closed during background capture")
     }
-    let entries = try inspectOutlook(process, file: file, save: false, initial: initial, automatic: true)
+    let entries = try inspectOutlook(process, file: file, save: false, initial: initial, automatic: true,
+                                     requireAllViews: requireAllViews)
     let nextCache = try? OutlookAutomaticCache(pid: process.processIdentifier, launch: process.launchDate,
                                                initial: initial, captured: entries) {
         try windows(process).map(OutlookWindowKey.init)
@@ -1093,7 +1095,7 @@ func sameCompose(_ entry: [String: Any], _ fields: [String: String]) -> Bool {
     return (composeFields + capturedObservations).allSatisfy { entry[$0] as? String == fields[$0] }
 }
 
-private func checkpointEntries(_ data: Data) throws -> [OutlookEntry] {
+func checkpointEntries(_ data: Data) throws -> [OutlookEntry] {
     guard let state = try JSONSerialization.jsonObject(with: data) as? [String: Any],
           state["version"] as? Int == 1, let entries = state["windows"] as? [OutlookEntry] else {
         throw Failure("The saved Outlook session could not be read.")
@@ -1429,12 +1431,12 @@ private func reopenMailboxDraft(_ entry: OutlookEntry, navigation: DraftNavigati
 
 func restoreOutlookSession(from file: URL, authorizeOnLaunch: Bool = false,
                            onDraftSkip: @escaping (Int, Error) -> Void = { _, _ in }) async throws {
-    let finish = try await beginOutlookRestore(from: file, authorizeOnLaunch: authorizeOnLaunch, onDraftSkip: onDraftSkip)
-    try finish()
+    let restore = try await beginOutlookRestore(from: file, authorizeOnLaunch: authorizeOnLaunch, onDraftSkip: onDraftSkip)
+    if case .foreground(let finish) = restore { try await finish() }
 }
 
 func beginOutlookRestore(from file: URL, authorizeOnLaunch: Bool = false,
-                         onDraftSkip: @escaping (Int, Error) -> Void = { _, _ in }) async throws -> () throws -> Void {
+                         onDraftSkip: @escaping (Int, Error) -> Void = { _, _ in }) async throws -> HostOperation<Void> {
     let checkpoint = try Data(contentsOf: file)
     let entries = try checkpointEntries(checkpoint)
     if Office.outlook.running == nil {
@@ -1452,11 +1454,16 @@ func beginOutlookRestore(from file: URL, authorizeOnLaunch: Bool = false,
     }
     let result = try outlookScript("planned-restore", file: file)
     let liveMainWindows = result["mainWindows"] as? [OutlookEntry]
-    return {
+    func finish() throws {
         try finishOutlookRestore(from: file, process: process, checkpoint: checkpoint, entries: entries,
                                  skippedViews: result["skipped"] as? Int ?? 1, liveMainWindows: liveMainWindows,
                                  onDraftSkip: onDraftSkip)
     }
+    if entries.contains(where: { $0["kind"] as? String == "draftText" }) {
+        return .foreground { try finish() }
+    }
+    try finish()
+    return .finished(())
 }
 
 // Publish each verified window immediately for interruption recovery, then

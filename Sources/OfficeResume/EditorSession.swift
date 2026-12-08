@@ -843,10 +843,10 @@ func beginNamedEditorCheckpoint(_ app: Office, views: [Window]) async throws -> 
     }
     let host = try EditorAdapter(app, retryInventory: false)
     let process = try await runningEditor(app)
-    let opened = try await restoreNamedEditorFiles(host, process: process, views: views, preauthorized: false)
+    let (opened, inventory) = try await restoreNamedEditorFiles(host, process: process, views: views, preauthorized: false)
     let restored = views.filter { $0.file.map(opened.contains) == true }
     let skipped = paths.subtracting(opened).count + views.filter { $0.file == nil }.count
-    return try await beginNamedWindowLayout(app: app, savedWindows: restored, process: process) {
+    return try await beginNamedWindowLayout(app: app, savedWindows: restored, process: process, inventory: inventory) {
         if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
     }
 }
@@ -862,9 +862,10 @@ private func runningEditor(_ app: Office) async throws -> NSRunningApplication {
 }
 
 private func restoreNamedEditorFiles(_ host: EditorAdapter, process: NSRunningApplication,
-                                     views: [Window], preauthorized: Bool = true) async throws -> Set<URL> {
+                                     views: [Window], preauthorized: Bool = true) async throws
+-> (opened: Set<URL>, inventory: [ObservedNamedView<AXUIElement>]) {
     let files = views.compactMap(\.file)
-    guard !files.isEmpty else { return [] }
+    guard !files.isEmpty else { return ([], []) }
     var captured: [(view: AXUIElement, window: Window, caption: String?)] = []
     var native: [EditorDocument] = []
     var arrival: EditorWindowArrival?
@@ -922,9 +923,12 @@ private func restoreNamedEditorFiles(_ host: EditorAdapter, process: NSRunningAp
                 (candidate.window.file == nil && doc.count == 1 &&
                  editorCaptionMatches(candidate.caption, name: doc[0].name, app: host.app))
         }
-        if matches.count == 1, !exactFrameMatches(frame, matches[0].window) { try? place(matches[0].view, frame) }
+        // Keep the native caption fallback for cloud windows whose AXDocument is empty.
+        // Directly identified views are positioned by the common layout pass.
+        if matches.count == 1, matches[0].window.file == nil,
+           !exactFrameMatches(frame, matches[0].window) { try? place(matches[0].view, frame) }
     }
-    return opened
+    return (opened, captured.map { ObservedNamedView(handle: $0.view, frame: $0.window) })
 }
 
 func reusableEditorCheckpoint(_ checkpoint: [Window]?, live: [Window], documents: [EditorDocument]) -> [Window]? {
@@ -1272,10 +1276,13 @@ func clearEditorMarker(owner: String, previouslyVerified: Bool, find: () throws 
     guard try clear() == owner else { throw Failure("Could not confirm removal of the presentation marker") }
 }
 
-func resumeEditorSession(_ app: Office, from directory: URL, capturedWithoutWindows: Bool = false) async throws {
+func beginEditorSessionRestore(_ app: Office, from directory: URL, process captured: NSRunningApplication? = nil,
+                               savedWindows: [Window] = [], capturedWithoutWindows: Bool = false) async throws -> HostOperation<Int> {
     var state = try EditorInventory.load(directory, app)
     let host = try EditorAdapter(app, retryInventory: false)
-    let process = try await runningEditor(app)
+    let process: NSRunningApplication
+    if let captured { process = captured }
+    else { process = try await runningEditor(app) }
     let instance = try EditorInstance(app)
     if capturedWithoutWindows && state.items.isEmpty { try await dismissStartupGallery(process, host: host) }
     let namedViews = state.items.compactMap { item -> Window? in
@@ -1284,7 +1291,7 @@ func resumeEditorSession(_ app: Office, from directory: URL, capturedWithoutWind
         frame.file = url
         return frame
     }
-    let restoredNamed = try await restoreNamedEditorFiles(host, process: process, views: namedViews)
+    let (restoredNamed, namedInventory) = try await restoreNamedEditorFiles(host, process: process, views: namedViews)
     let temp = try officeTemporaryDirectory()
     func restoreItem(_ i: Int) async throws {
         let item = state.items[i]
@@ -1406,8 +1413,7 @@ func resumeEditorSession(_ app: Office, from directory: URL, capturedWithoutWind
                 try host.list().first { $0.path == transfer.path }
             }, closeSource: { try host.act("close-seed", $0) })
         }
-        if !item.path.isEmpty || (item.untitledViewCount ?? 1) == 1,
-           let frame = item.frame, let view, !exactFrameMatches(frame, record(view)) {
+        if (item.untitledViewCount ?? 1) == 1, let frame = item.frame, let view, !exactFrameMatches(frame, record(view)) {
             try? place(view, frame)
         }
         if item.restored != instance {
@@ -1417,11 +1423,23 @@ func resumeEditorSession(_ app: Office, from directory: URL, capturedWithoutWind
             state = completed
         }
     }
-    try await finishEditorJournal(flush: { try state.write(directory, durable: true) }) {
-        try await restoreEditorItems(state.items.indices, restore: restoreItem) { index, error in
-            print("\(app): skipped restoring \(state.items[index].name) (\(error.localizedDescription))")
+    let skipped: Int
+    do {
+        try await finishEditorJournal(flush: { try state.write(directory, durable: true) }) {
+            try await restoreEditorItems(state.items.indices, restore: restoreItem) { index, error in
+                print("\(app): skipped restoring \(state.items[index].name) (\(error.localizedDescription))")
+            }
         }
+        skipped = 0
+    } catch let partial as RecoveryItemsSkipped { skipped = partial.count }
+
+    let savedPaths = Set(savedWindows.compactMap { $0.file.map(namedLayoutURL) })
+    let layout = savedWindows + namedViews.filter { view in
+        view.file.map { restoredNamed.contains($0) && !savedPaths.contains(namedLayoutURL($0)) } == true
     }
+    // Untitled recovery can rebuild Office windows after the named-file confirmation.
+    let inventory = namedViews.isEmpty || state.items.contains { $0.path.isEmpty } ? nil : namedInventory
+    return try await beginNamedWindowLayout(app: app, savedWindows: layout, process: process, inventory: inventory) { skipped }
 }
 
 // Successful items can precede a skipped item or cancellation. Flush their receipts on either exit,

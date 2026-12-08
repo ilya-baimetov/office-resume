@@ -215,11 +215,18 @@ private struct OfficeHostAdapter {
                             return try completed(0)
                         }
                     }
-                    let finish = try await beginOutlookRestore(from: file)
-                    return .foreground {
-                        do { try finish() }
-                        catch let partial as RecoveryItemsSkipped { return try completed(partial.count) }
-                        return try completed(0)
+                    do {
+                        switch try await beginOutlookRestore(from: file) {
+                        case .finished: return .finished(try completed(0))
+                        case .foreground(let finish):
+                            return .foreground {
+                                do { try await finish() }
+                                catch let partial as RecoveryItemsSkipped { return try completed(partial.count) }
+                                return try completed(0)
+                            }
+                        }
+                    } catch let partial as RecoveryItemsSkipped {
+                        return .finished(try completed(partial.count))
                     }
                 }
             )
@@ -245,13 +252,10 @@ private struct OfficeHostAdapter {
                         guard !process.isTerminated else { throw Failure("The application closed during recovery.") }
                         return (launch, skipped)
                     }
-                    let skipped: Int
-                    do {
-                        try await resumeEditorSession(app, from: folder, capturedWithoutWindows: launchingWithoutWindows)
-                        skipped = 0
-                    } catch let partial as RecoveryItemsSkipped { skipped = partial.count }
-                    return try await beginNamedWindowLayout(app: app, savedWindows: entry.windows, process: process) {
-                        try completed(skipped)
+                    switch try await beginEditorSessionRestore(app, from: folder, process: process, savedWindows: entry.windows,
+                                                               capturedWithoutWindows: launchingWithoutWindows) {
+                    case .finished(let skipped): return .finished(try completed(skipped))
+                    case .foreground(let finish): return .foreground { try completed(await finish()) }
                     }
                 }
             )
@@ -566,6 +570,12 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
             if let customAuthorization { try await customAuthorization(app) }
             let recoveryFile = monitorDirectory.appendingPathComponent(app.rawValue + "-before-restore.json")
             if let outlook = history.outlook { try persist(outlook, to: recoveryFile) }
+            if app == .outlook, !outstandingOutlook.isEmpty {
+                return .foreground {
+                    try await restoreOutlookSession(from: recoveryFile, authorizeOnLaunch: true)
+                    return nil
+                }
+            }
             switch try await beginMonitoredRecovery(app, history: history, outlookFile: recoveryFile) {
             case .finished: return .finished(nil)
             case .foreground(let finish): return .foreground { try await finish(); return nil }

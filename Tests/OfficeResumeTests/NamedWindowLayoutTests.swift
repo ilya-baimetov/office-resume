@@ -66,6 +66,17 @@ final class NamedWindowLayoutTests: XCTestCase {
         XCTAssertFalse(namedFrameMatches(offscreen, offscreen, screens: [left]))
     }
 
+    func testOnlyWordFilesMissingAnAdditionalViewNeedTheFocusGate() throws {
+        let single = view(0, "/one.docx")
+        let missing = [view(0, "/two.docx"), view(500, "/two.docx")]
+        let complete = [view(0, "/three.docx"), view(500, "/three.docx")]
+        let singlePath = try XCTUnwrap(single.file)
+        let missingPath = try XCTUnwrap(missing[0].file)
+        let completePath = try XCTUnwrap(complete[0].file)
+        let groups = [singlePath: [single], missingPath: missing, completePath: complete]
+        XCTAssertEqual(wordLayoutFilesNeedingFocus(groups, observed: [single, missing[0]] + complete), [missingPath])
+    }
+
     func testNativeSecondViewsReturnOnce() async throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["OFFICE_RESUME_TEST_SECOND_VIEWS"] == "1",
                           "Requires the interactive Office fixture run")

@@ -183,9 +183,11 @@ final class EditorSessionTests: XCTestCase {
         XCTAssertTrue(process.isTerminated)
         // Simulate an external update while the host is closed.
         try Data(contentsOf: edited).write(to: clean, options: .atomic)
-        try await resumeEditorSession(app, from: state)
+        let firstRestore = try await beginEditorSessionRestore(app, from: state)
+        guard case .finished(0) = firstRestore else { return XCTFail("The fixture restore did not complete") }
         try liveEdit(app, file: edited, value: 42)
-        try await resumeEditorSession(app, from: state)
+        let repeatRestore = try await beginEditorSessionRestore(app, from: state)
+        guard case .finished(0) = repeatRestore else { return XCTFail("The repeat fixture restore did not complete") }
     }
 
     func testFallbackPackagesPreserveEditableContent() throws {

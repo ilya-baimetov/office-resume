@@ -2,7 +2,8 @@ import AppKit
 
 /// The capture contains the document URL and window layout. It does not contain a sheet,
 /// scroll position or durable per-view ID. Match the saved arrangement as a set per file.
-func namedViewAssignments(saved: [Window], live: [Window]) throws -> [(saved: Int, live: Int)] {
+func namedViewAssignments(saved: [Window], live: [Window],
+                          screens: [(display: CGRect, visible: CGRect)]? = nil) throws -> [(saved: Int, live: Int)] {
     guard !saved.isEmpty, let file = saved.first?.file?.standardizedFileURL,
           saved.allSatisfy({ $0.file?.standardizedFileURL == file }),
           live.allSatisfy({ $0.file?.standardizedFileURL == file }) else {
@@ -19,7 +20,7 @@ func namedViewAssignments(saved: [Window], live: [Window]) throws -> [(saved: In
     }
     let ordered = saved.indices.sorted { specificity(saved[$0]) > specificity(saved[$1]) }
     for index in ordered {
-        if let match = unused.firstIndex(where: { namedFrameMatches(saved[index], live[$0]) }) {
+        if let match = unused.firstIndex(where: { namedFrameMatches(saved[index], live[$0], screens: screens) }) {
             result.append((index, unused.remove(at: match)))
         } else {
             missing.append(index)
@@ -152,48 +153,89 @@ private func addExcelView(file: URL, observed: Int) throws {
 
 private enum AdditionalViewCommand {
     case workbookCommand
-    case windowMenu
+    case windowMenu(requiresActivation: Bool)
+}
+
+struct ObservedNamedView<Handle> {
+    let handle: Handle
+    let frame: Window
+}
+
+func namedLayoutURL(_ file: URL) -> URL {
+    file.isFileURL ? file.standardizedFileURL : file
+}
+
+func wordLayoutFilesNeedingFocus(_ groups: [URL: [Window]], observed: [Window]) -> Set<URL> {
+    var counts: [URL: Int] = [:]
+    for view in observed {
+        if let file = view.file { counts[namedLayoutURL(file), default: 0] += 1 }
+    }
+    return Set(groups.compactMap { file, saved in
+        saved.count > 1 && counts[file, default: 0] < saved.count ? file : nil
+    })
 }
 
 func beginNamedWindowLayout<T>(app: Office, savedWindows: [Window], process: NSRunningApplication,
+                               inventory: [ObservedNamedView<AXUIElement>]? = nil,
                                completed: @escaping () throws -> T) async throws -> HostOperation<T> {
     guard app != .outlook else { return .finished(try completed()) } // Outlook verifies mailbox views.
     var groups: [URL: [Window]] = [:]
     for view in savedWindows {
         guard let file = view.file else { continue }
-        groups[file.isFileURL ? file.standardizedFileURL : file, default: []].append(view)
+        groups[namedLayoutURL(file), default: []].append(view)
     }
     guard !groups.isEmpty else { return .finished(try completed()) }
-    let command: AdditionalViewCommand = app == .excel ? .workbookCommand : .windowMenu
-    func finish() async throws -> T {
-        try await restoreNamedViews(app: app, groups: groups, process: process, command: command)
+    guard !process.isTerminated else { throw Failure("The editor closed before restoring its window layout.") }
+    try Task.checkCancellation()
+    guard let initial = inventory ?? (try? windows(process).map {
+        ObservedNamedView(handle: $0, frame: recordEditorWindow($0))
+    }) else { return .finished(try completed()) }
+    let screens = await MainActor.run { screenBounds() }
+    let command: AdditionalViewCommand = app == .excel ? .workbookCommand : .windowMenu(requiresActivation: app == .word)
+    let focusFiles = app == .word ? wordLayoutFilesNeedingFocus(groups, observed: initial.map(\.frame)) : []
+    let background = groups.filter { !focusFiles.contains($0.key) }
+    if !background.isEmpty {
+        try await restoreNamedViews(app: app, groups: background, process: process, command: command,
+                                    initial: initial, screens: screens)
+    }
+    if focusFiles.isEmpty { return .finished(try completed()) }
+    let foreground = groups.filter { focusFiles.contains($0.key) }
+    return .foreground {
+        try await restoreNamedViews(app: app, groups: foreground, process: process, command: command,
+                                    initial: initial, screens: screens)
         return try completed()
     }
-    if command == .windowMenu, groups.values.contains(where: { $0.count > 1 }) { return .foreground(finish) }
-    return .finished(try await finish())
 }
 
 private func restoreNamedViews(app: Office, groups: [URL: [Window]], process: NSRunningApplication,
-                               command: AdditionalViewCommand) async throws {
+                               command: AdditionalViewCommand, initial: [ObservedNamedView<AXUIElement>],
+                               screens: [(display: CGRect, visible: CGRect)]) async throws {
     guard !process.isTerminated else { throw Failure("The editor closed before restoring its window layout.") }
-    let screens = await MainActor.run { screenBounds() }
-    // Layout is optional once the documents have been recovered.
-    try Task.checkCancellation()
-    guard let visibleWindows = try? windows(process) else { return }
-    let live = Dictionary(grouping: visibleWindows.compactMap { element -> Window? in
-        guard let file = editorWindowURL(element) else { return nil }
-        return record(element, file: file)
-    }, by: { $0.file.map { $0.isFileURL ? $0.standardizedFileURL : $0 } })
-    for (file, saved) in groups {
-        if saved.count == 1, let views = live[file], views.count == 1,
-           namedFrameMatches(saved[0], views[0], screens: screens) { continue }
-        do { try await restoreViews(of: file, saved: saved, process: process, command: command, screens: screens) }
-        catch is CancellationError { throw CancellationError() }
-        catch {
-            // Window layout placement is best-effort: keep restoring remaining views without failing.
-            print("\(app): skipped layout for \(file.lastPathComponent) (\(error.localizedDescription))")
+    var arrival: EditorWindowArrival?
+    try await restoreNamedWindowGroups(groups, initial: initial, screens: screens, refresh: { file in
+        guard !process.isTerminated else { throw Failure("The editor restarted while restoring windows.") }
+        return try windows(process).filter { editorWindowURL($0).map(namedLayoutURL) == file }
+    }, measure: recordEditorWindow, observe: { read, ready in
+        if arrival == nil { arrival = await EditorWindowArrival(process: process) }
+        guard let arrival else { return [] }
+        return try await arrival.observe(read, until: ready)
+    }, add: { file, target, previous in
+        switch command {
+        case .workbookCommand:
+            guard !process.isTerminated else { throw Failure("The editor restarted while restoring windows.") }
+            try addExcelView(file: file, observed: previous)
+        case .windowMenu(let requiresActivation):
+            try await addViewFromWindowMenu(file: file, target: target, process: process, observed: previous,
+                                           requiresActivation: requiresActivation)
         }
-    }
+    }, move: { target, file, frame in
+        guard !process.isTerminated else { return }
+        let current = recordEditorWindow(target)
+        guard current.file.map(namedLayoutURL) == file, !exactFrameMatches(frame, current) else { return }
+        try place(target, frame)
+    }, onSkip: { file, error in
+        print("\(app): skipped layout for \(file.lastPathComponent) (\(error.localizedDescription))")
+    })
 }
 
 private func localizedMenuTitles(for key: String, fallback: String, in process: NSRunningApplication) -> Set<String> {
@@ -206,7 +248,7 @@ private func localizedMenuTitles(for key: String, fallback: String, in process: 
 }
 
 private func addViewFromWindowMenu(file: URL, target: AXUIElement, process: NSRunningApplication,
-                                   observed: Int) async throws {
+                                   observed: Int, requiresActivation: Bool) async throws {
     let host = AXUIElementCreateApplication(process.processIdentifier)
     func focusedFile() -> URL? {
         guard let focused = attribute(host, kAXFocusedWindowAttribute),
@@ -222,7 +264,10 @@ private func addViewFromWindowMenu(file: URL, target: AXUIElement, process: NSRu
             throw Failure("Could not unminimize the source window.")
         }
     }
-    _ = process.activate(options: [])
+    // Word can target the previously active document if called from the background,
+    // even when AX reports that the requested window is focused. PowerPoint uses
+    // the raised window in its own process and does not need app activation.
+    if requiresActivation { _ = process.activate(options: []) }
     guard AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success else {
         throw Failure("Could not raise the source window.")
     }
@@ -244,52 +289,58 @@ private func addViewFromWindowMenu(file: URL, target: AXUIElement, process: NSRu
         throw Failure("The editor's New Window command is unavailable.")
     }
     guard try windows(process).filter({ editorWindowURL($0) == file }).count == observed,
-          process.isActive, focusedFile() == file else { throw Failure("The active document changed before adding a view.") }
+          !requiresActivation || process.isActive, focusedFile() == file else { throw Failure("The active document changed before adding a view.") }
     guard AXUIElementPerformAction(newWindow, kAXPressAction as CFString) == .success else {
         throw Failure("The editor declined to create a view.")
     }
 }
 
-private func restoreViews(of file: URL, saved: [Window], process: NSRunningApplication, command: AdditionalViewCommand,
-                          screens: [(display: CGRect, visible: CGRect)]) async throws {
-    func views() throws -> [AXUIElement] {
-        guard !process.isTerminated else { throw Failure("The editor restarted while restoring windows.") }
-        return try windows(process).filter { editorWindowURL($0) == file }
+func restoreNamedWindowGroups<Handle>(_ groups: [URL: [Window]], initial: [ObservedNamedView<Handle>],
+                                    screens: [(display: CGRect, visible: CGRect)],
+                                    refresh: @escaping (URL) throws -> [Handle], measure: (Handle) -> Window,
+                                    observe: (() throws -> [Handle], ([Handle]) -> Bool) async throws -> [Handle],
+                                    add: (URL, Handle, Int) async throws -> Void,
+                                    move: (Handle, URL, Window) throws -> Void, onSkip: (URL, Error) -> Void) async throws {
+    var liveByFile: [URL: [ObservedNamedView<Handle>]] = [:]
+    for view in initial {
+        if let file = view.frame.file { liveByFile[namedLayoutURL(file), default: []].append(view) }
     }
-
-    var live = try views()
-    var arrival: EditorWindowArrival?
-    if live.isEmpty {
-        arrival = await EditorWindowArrival(process: process)
-        if let arrival { live = try await arrival.observe(views, until: { !$0.isEmpty }) }
-    }
-    guard !live.isEmpty else { throw Failure("No window exposes the captured file \(file.lastPathComponent).") }
-    while live.count < saved.count {
-        let previous = live.count
-        switch command {
-        case .workbookCommand:
-            try addExcelView(file: file, observed: previous)
-        case .windowMenu:
-            try await addViewFromWindowMenu(file: file, target: live[0], process: process, observed: previous)
+    for (file, saved) in groups {
+        try Task.checkCancellation()
+        do {
+            func read() throws -> [Handle] { try refresh(file) }
+            let previousViews = liveByFile[file] ?? []
+            var handles = previousViews.map(\.handle)
+            if handles.isEmpty {
+                handles = try read()
+                if handles.isEmpty { handles = try await observe(read, { !$0.isEmpty }) }
+            }
+            guard !handles.isEmpty else { throw Failure("No window exposes the captured file \(file.lastPathComponent).") }
+            let inventoryChanged = previousViews.isEmpty || handles.count < saved.count
+            while handles.count < saved.count {
+                let previous = handles.count
+                try await add(file, handles[0], previous)
+                handles = try read()
+                if handles.count == previous {
+                    handles = try await observe(read, { $0.count != previous })
+                }
+                guard handles.count == previous + 1 else { break }
+            }
+            let frames = inventoryChanged ? handles.map(measure) : previousViews.map(\.frame)
+            guard let assignments = try? namedViewAssignments(saved: saved, live: frames, screens: screens) else { continue }
+            for pair in assignments {
+                var frame = saved[pair.saved]
+                if let origin = frame.position, let size = frame.size,
+                   let projected = projectedWindowFrame(CGRect(origin: origin, size: size), screens: screens) {
+                    frame.position = projected.origin
+                    frame.size = projected.size
+                }
+                if !exactFrameMatches(frame, frames[pair.live]) { try? move(handles[pair.live], file, frame) }
+            }
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            // Window layout placement is best-effort: keep restoring remaining views without failing.
+            onSkip(file, error)
         }
-        live = try views()
-        if live.count == previous {
-            if arrival == nil { arrival = await EditorWindowArrival(process: process) }
-            if let arrival { live = try await arrival.observe(views, until: { $0.count != previous }) }
-        }
-        guard live.count == previous + 1 else { break }
-    }
-    let liveRecords = live.map { record($0, file: file) }
-    guard let assignments = try? namedViewAssignments(saved: saved, live: liveRecords) else { return }
-    for pair in assignments {
-        let target = live[pair.live]
-        guard editorWindowURL(target) == file else { continue }
-        var frame = saved[pair.saved]
-        if let origin = frame.position, let size = frame.size,
-           let projected = projectedWindowFrame(CGRect(origin: origin, size: size), screens: screens) {
-            frame.position = projected.origin
-            frame.size = projected.size
-        }
-        if !exactFrameMatches(frame, record(target, file: file)) { try? place(target, frame) }
     }
 }

@@ -195,6 +195,57 @@ final class WordMonitorTests: XCTestCase {
         try await checkMonitor(state: Data("broken".utf8))
     }
 
+    func testDamagedMonitorCheckpointsArePreservedBeforeAConfirmedRebuild() throws {
+        let launch = Date(timeIntervalSinceReferenceDate: 42)
+        let editor = History(boot: "test-boot", launch: launch,
+                             windows: [Window(file: URL(fileURLWithPath: "/fixture/confirmed.docx"))], running: true)
+        let mail = History(boot: "test-boot", launch: launch, windows: [], running: true,
+                           outlook: Data(#"{"version":1,"windows":[{"kind":"mainWindow"}]}"#.utf8))
+        let brokenMail = History(boot: "test-boot", launch: launch, windows: [], running: true, outlook: Data("bad".utf8))
+        let encoder = JSONEncoder()
+        for (app, broken, recovered) in [
+            (Office.word, Data("damaged JSON".utf8), editor),
+            (.outlook, try encoder.encode(brokenMail), mail)
+        ] {
+            let file = monitoredHistoryFile(app, in: sandbox)
+            try broken.write(to: file)
+            let pending = try MonitoredCheckpoint(app, in: sandbox)
+            XCTAssertTrue(pending.damaged)
+            XCTAssertNil(pending.history)
+            XCTAssertNil(savedMonitoredHistory(app, in: sandbox))
+
+            let replacement = try encoder.encode(recovered)
+            try pending.publish(replacement, confirmed: false)
+            XCTAssertEqual(try Data(contentsOf: file), broken)
+            func backups() throws -> [URL] {
+                try FileManager.default.contentsOfDirectory(at: sandbox, includingPropertiesForKeys: nil)
+                    .filter { $0.lastPathComponent.hasPrefix(app.rawValue + ".damaged-") }
+            }
+            XCTAssertTrue(try backups().isEmpty)
+
+            try pending.publish(replacement, confirmed: true)
+            let backup = try XCTUnwrap(backups().first)
+            XCTAssertEqual(try Data(contentsOf: backup), broken)
+            let rebuilt = try MonitoredCheckpoint(app, in: sandbox)
+            XCTAssertFalse(rebuilt.damaged)
+            XCTAssertTrue(try XCTUnwrap(rebuilt.history).hasRecovery)
+
+            try broken.write(to: file)
+            try MonitoredCheckpoint(app, in: sandbox).publish(replacement, confirmed: true)
+            XCTAssertEqual(try backups(), [backup], "Retrying preservation reuses the verified copy")
+        }
+    }
+
+    func testConfirmedCaptureCannotReplaceADifferentDamagedCheckpoint() throws {
+        let file = monitoredHistoryFile(.excel, in: sandbox)
+        try Data("first corrupt checkpoint".utf8).write(to: file)
+        let checkpoint = try MonitoredCheckpoint(.excel, in: sandbox)
+        let newer = Data("new corrupt checkpoint".utf8)
+        try newer.write(to: file)
+        XCTAssertThrowsError(try checkpoint.publish(Data(), confirmed: true))
+        XCTAssertEqual(try Data(contentsOf: file), newer)
+    }
+
     @MainActor
     func testFirstAutomaticRestoreExcludesTheFirstPlannedQuit() async throws {
         try XCTSkipUnless(AXIsProcessTrusted(), "Running the native monitor requires Accessibility.")

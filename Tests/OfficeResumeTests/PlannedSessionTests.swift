@@ -268,7 +268,7 @@ final class PlannedSessionTests: XCTestCase {
         let window = Window(file: URL(fileURLWithPath: "/fixture/recovery-document"))
         for (app, capture) in [(Office.word, earlier), (.excel, earlier), (.powerpoint, later), (.outlook, later)] {
             let history = History(boot: "fixture", launch: earlier, windows: app == .outlook ? [] : [window], running: false,
-                                  outlook: app == .outlook ? Data("{}".utf8) : nil, capturedAt: capture)
+                                  outlook: app == .outlook ? Data(#"{"version":1,"windows":[]}"#.utf8) : nil, capturedAt: capture)
             try JSONEncoder().encode(history).write(to: monitoredHistoryFile(app, in: monitor))
         }
         let authorizations = RecordedHosts()
