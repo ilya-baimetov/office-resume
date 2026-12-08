@@ -171,9 +171,9 @@ struct OutlookWindowKey: Hashable {
     }
 
     init?(_ window: AXUIElement) {
-        guard let title = attribute(window, kAXTitleAttribute) as? String,
-              let point = geometry(window, kAXPositionAttribute, .cgPoint, CGPoint.zero),
-              let size = geometry(window, kAXSizeAttribute, .cgSize, CGSize.zero) else { return nil }
+        let attrs = readWindowAttributes(window)
+        guard let title = attrs.title, let point = attrs.position, let size = attrs.size,
+              size.width > 0, size.height > 0 else { return nil }
         self.title = title
         (x, y, width, height) = (point.x, point.y, size.width, size.height)
     }
@@ -183,14 +183,20 @@ func captureOutlookDraftText(_ entries: [[String: Any]], process: NSRunningAppli
     guard entries.contains(where: { $0["kind"] as? String == "unresolved" }),
           let process, !process.isTerminated, AXIsProcessTrusted(),
           let live = try? windows(process) else { return entries }
-    let keys = entries.map(OutlookWindowKey.init)
-    let views = live.compactMap { view in OutlookWindowKey(view).map { ($0, view) } }
-    return zip(entries, keys).map { entry, key in
-        guard entry["kind"] as? String == "unresolved", let key,
-              keys.filter({ $0 == key }).count == 1 else { return entry }
-        let matches = views.filter { $0.0 == key }
-        guard matches.count == 1, let fields = composeText(in: matches[0].1),
-              OutlookWindowKey(matches[0].1) == key else { return entry }
+    return enrichOutlookDrafts(entries, views: live, windowKey: OutlookWindowKey.init, fields: composeText)
+}
+
+func enrichOutlookDrafts<View>(_ entries: [OutlookEntry], views: [View], windowKey: (View) -> OutlookWindowKey?,
+                               fields: (View) -> [String: String]?) -> [OutlookEntry] {
+    let keyedEntries = entries.map(OutlookWindowKey.init)
+    let counts = keyedEntries.compactMap { $0 }.reduce(into: [OutlookWindowKey: Int]()) { $0[$1, default: 0] += 1 }
+    let keyedViews = views.compactMap { view in windowKey(view).map { ($0, view) } }
+    let viewsByKey = Dictionary(grouping: keyedViews, by: { $0.0 })
+    return zip(entries, keyedEntries).map { entry, key in
+        guard entry["kind"] as? String == "unresolved", let key, counts[key] == 1,
+              let matches = viewsByKey[key], matches.count == 1 else { return entry }
+        let view = matches[0].1
+        guard let fields = fields(view), windowKey(view) == key else { return entry }
         var result = entry
         result["kind"] = "draftText"
         result.merge(fields) { _, value in value }

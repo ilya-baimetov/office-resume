@@ -2,6 +2,104 @@ import XCTest
 @testable import OfficeResume
 
 final class EditorReconciliationTests: XCTestCase {
+    func testEqualCountReplacementCannotAttachAnotherFilesURLToAnOldCaption() throws {
+        let a = "First.docx", b = "Second.docx"
+        let path = "/fixtures/" + b
+        XCTAssertThrowsError(try editorWindowDocuments(names: [a], fullNames: [path], confirmedNames: [b]) { _ in
+            XCTFail("A changing collection must be discarded")
+            return .unresolved
+        })
+        let documents = try editorWindowDocuments(names: [a], fullNames: [path], confirmedNames: [a]) { name in
+            XCTAssertEqual(name, a)
+            return .unresolved
+        }
+        let capture = resolveEditorWindows(.word, observations: [(Window(), a)], documents: documents)
+        XCTAssertTrue(capture.incomplete)
+        XCTAssertTrue(capture.windows.isEmpty)
+    }
+
+    func testOnlyAConfirmedUntitledWindowCanBeDroppedFromACompleteCapture() {
+        let local = Window(file: URL(fileURLWithPath: "/fixtures/open.docx"))
+        let prior = Window(file: URL(fileURLWithPath: "/fixtures/previous.docx"))
+        func capture(_ caption: String?, _ paths: [String]) -> EditorWindowCapture {
+            let rows = paths.map { EditorWindowDocument(EditorDocument(name: "Report", path: $0, saved: true)) }
+            return resolveEditorWindows(.word, observations: [(local, nil), (Window(), caption)], documents: rows)
+        }
+        for partial in [capture(nil, [""]), capture("Unknown", [""]),
+                        capture("Report", ["/one/Report", "/two/Report"]), capture("Report", ["invalid path"])] {
+            XCTAssertTrue(partial.incomplete)
+            XCTAssertEqual(partial.reconciling(with: [prior]).map(\.file), [local.file, prior.file])
+        }
+        let untitled = capture("Report", [""])
+        XCTAssertFalse(untitled.incomplete)
+        XCTAssertEqual(untitled.reconciling(with: [prior]).map(\.file), [local.file])
+        let cloud = "https://example.test/Report.docx"
+        let named = capture("Report", [cloud])
+        XCTAssertFalse(named.incomplete)
+        XCTAssertEqual(named.windows.map(\.file), [local.file, URL(string: cloud)])
+    }
+
+    func testPartialInventoryReservesKnownPlacementsBeforeMatchingMovedViews() {
+        let url = URL(fileURLWithPath: "/fixtures/book.xlsx")
+        func view(_ x: Int, minimized: Bool = false) -> Window {
+            Window(file: url, position: CGPoint(x: x, y: 10), size: CGSize(width: 640, height: 400), minimized: minimized)
+        }
+        let prior = [view(10), view(20), view(30)]
+        let fixed = EditorWindowCapture(windows: [view(20)], incomplete: true).reconciling(with: prior)
+        XCTAssertEqual(fixed.map(\.position), [view(20), view(10), view(30)].map(\.position))
+        let mixed = EditorWindowCapture(windows: [view(99), view(30)], incomplete: true).reconciling(with: prior)
+        XCTAssertEqual(Set(mixed.compactMap { $0.position?.x }).count, 3)
+        let coincident = EditorWindowCapture(windows: [view(20, minimized: true)], incomplete: true)
+            .reconciling(with: [view(20), view(20, minimized: true)])
+        XCTAssertEqual(coincident.map(\.minimized), [true, false])
+    }
+
+    func testSlowEditorOpensUseABoundedMonotonicBackoff() async throws {
+        let start = ContinuousClock.now
+        var time = start
+        var sleeps: [Duration] = []
+        let document = EditorDocument(name: "Cloud.docx", path: "https://example.test/Cloud.docx", saved: true)
+        let result = try await waitForEditorDocument(now: { time }, sleep: { delay in
+            sleeps.append(delay)
+            time += delay
+        }) {
+            time += .milliseconds(20) // Time spent obtaining the inventory counts toward the deadline.
+            return time >= start + .milliseconds(4800) ? document : nil
+        }
+        XCTAssertEqual(result, document)
+        XCTAssertEqual(sleeps.first, .milliseconds(80))
+        XCTAssertLessThan(sleeps.count, 24)
+
+        time = start
+        var probes = 0
+        do {
+            _ = try await waitForEditorDocument(now: { time }, sleep: { time += $0 }) {
+                probes += 1
+                return nil
+            }
+            XCTFail("An absent document must time out")
+        } catch {
+            XCTAssertEqual(time - start, .seconds(5))
+            XCTAssertLessThan(probes, 24)
+        }
+    }
+
+    func testRestoreJournalFlushesOnceOnSuccessAndPartialFailureAndReportsFlushErrors() async throws {
+        var flushes = 0
+        try await finishEditorJournal(flush: { flushes += 1 }) {}
+        XCTAssertEqual(flushes, 1)
+        do {
+            try await finishEditorJournal(flush: { flushes += 1 }) { throw Failure("skipped") }
+            XCTFail("A skipped item was reported as completed")
+        } catch { XCTAssertEqual(error.localizedDescription, "skipped") }
+        XCTAssertEqual(flushes, 2)
+        do {
+            try await finishEditorJournal(flush: { flushes += 1; throw Failure("flush failed") }) {}
+            XCTFail("The final journal write was ignored")
+        } catch { XCTAssertEqual(error.localizedDescription, "flush failed") }
+        XCTAssertEqual(flushes, 3)
+    }
+
     func testReturnedObjectSelectsOnlyItsNewPathlessDocument() throws {
         let unrelated = EditorDocument(name: "Presentation1", path: "", saved: false)
         let created = EditorDocument(name: "Presentation2", path: "", saved: false)
@@ -178,5 +276,14 @@ final class EditorReconciliationTests: XCTestCase {
         }
         XCTAssertEqual(asyncResult, 7)
         XCTAssertEqual(asyncAttempts, 2)
+    }
+
+    func testResolveHFSPathHandlesBootVolumeSlashesAndRejectsNonHFS() {
+        XCTAssertEqual(resolveHFSPath("Macintosh HD:Users:me:Q4/2026.docx", bootVolume: "Macintosh HD")?.path,
+                       "/Users/me/Q4:2026.docx")
+        XCTAssertNil(resolveHFSPath("/Users/me/Doc.docx", bootVolume: "Macintosh HD"))
+        XCTAssertNil(resolveHFSPath("https://example.test/Doc.docx", bootVolume: "Macintosh HD"))
+        XCTAssertNil(resolveHFSPath("Document1", bootVolume: "Macintosh HD"))
+        XCTAssertNil(resolveHFSPath("UnmountedVol:Doc.docx", bootVolume: "Macintosh HD"))
     }
 }

@@ -118,15 +118,110 @@ private func runningHost(_ app: Office) async throws -> (NSRunningApplication, D
     throw Failure("Cannot identify the running " + app.displayName + " instance.")
 }
 
+/// Uniform host lifecycle adapter across all 4 Office apps so prepare, close,
+/// and resume share one orchestrator path.
+private struct OfficeHostAdapter {
+    let prepareNew: (_ folder: URL, _ stagedURL: URL, _ entry: PlannedHost) async throws -> HostOperation<PlannedHost>
+    let prepareExisting: (_ folder: URL) async throws -> Void
+    let closeBeforeQuit: (_ folder: URL) async throws -> Void
+    let resume: (_ process: NSRunningApplication, _ launch: Date, _ folder: URL,
+                 _ entry: PlannedHost, _ launchingWithoutWindows: Bool,
+                 _ outstandingOutlook: [PlannedHost]) async throws -> HostOperation<(Date, Int)>
+
+    static func forApp(_ app: Office) -> OfficeHostAdapter {
+        switch app {
+        case .outlook:
+            return OfficeHostAdapter(
+                prepareNew: { folder, stagedURL, entry in
+                    func discardEmptyStage() throws {
+                        if rmdir(folder.path) == 0 {
+                            try FileManager.default.removeItem(at: stagedURL)
+                            _ = rmdir(folder.deletingLastPathComponent().path)
+                        }
+                    }
+                    do {
+                        let finish = try beginOutlookCapture(at: folder.appendingPathComponent("outlook.json"))
+                        return .foreground {
+                            do { try finish() }
+                            catch {
+                                try discardEmptyStage()
+                                throw error
+                            }
+                            return entry
+                        }
+                    } catch {
+                        try discardEmptyStage()
+                        throw error
+                    }
+                },
+                prepareExisting: { _ in },
+                closeBeforeQuit: { folder in
+                    try validateOutlookBeforeQuit(at: folder.appendingPathComponent("outlook.json"))
+                },
+                resume: { process, launch, folder, _, _, outstandingOutlook in
+                    let file = folder.appendingPathComponent("outlook.json")
+                    func completed(_ skipped: Int) throws -> (Date, Int) {
+                        guard !process.isTerminated else { throw Failure("The application closed during recovery.") }
+                        return (launch, skipped)
+                    }
+                    // Recovery generations share Outlook windows and Drafts selection.
+                    // Finish older generations before restoring the latest Outlook state.
+                    if !outstandingOutlook.isEmpty {
+                        return .foreground {
+                            do { try await restoreOutlookSession(from: file) }
+                            catch let partial as RecoveryItemsSkipped { return try completed(partial.count) }
+                            return try completed(0)
+                        }
+                    }
+                    let finish = try await beginOutlookRestore(from: file)
+                    return .foreground {
+                        do { try finish() }
+                        catch let partial as RecoveryItemsSkipped { return try completed(partial.count) }
+                        return try completed(0)
+                    }
+                }
+            )
+        case .word, .excel, .powerpoint:
+            return OfficeHostAdapter(
+                prepareNew: { folder, _, entry in
+                    try await prepareEditorSession(app, in: folder)
+                    return .finished(entry)
+                },
+                prepareExisting: { folder in
+                    try await prepareEditorSession(app, in: folder)
+                },
+                closeBeforeQuit: { folder in
+                    try await closeEditorDocuments(app, in: folder)
+                },
+                resume: { process, launch, folder, entry, launchingWithoutWindows, _ in
+                    func completed(_ skipped: Int) throws -> (Date, Int) {
+                        guard !process.isTerminated else { throw Failure("The application closed during recovery.") }
+                        return (launch, skipped)
+                    }
+                    let skipped: Int
+                    do {
+                        try await resumeEditorSession(app, from: folder, capturedWithoutWindows: launchingWithoutWindows)
+                        skipped = 0
+                    } catch let partial as RecoveryItemsSkipped { skipped = partial.count }
+                    let paths = entry.windows.compactMap { $0.file?.standardizedFileURL }
+                    if app != .excel, Set(paths).count < paths.count {
+                        return .foreground {
+                            try await restoreNamedViews(app: app, entry: entry, process: process)
+                            return try completed(skipped)
+                        }
+                    }
+                    try await restoreNamedViews(app: app, entry: entry, process: process)
+                    return .finished(try completed(skipped))
+                }
+            )
+        }
+    }
+}
+
 private func quitCapturedHost(_ app: Office, entry: PlannedHost, root: URL) async throws {
     let (process, _) = try await runningHost(app)
     guard entry.matches(process) else { throw Failure("The application was restarted during capture. Its new windows were left open.") }
-    let folder = entry.directory(app, in: root)
-    if app == .outlook {
-        try validateOutlookBeforeQuit(at: folder.appendingPathComponent("outlook.json"))
-    } else {
-        try await closeEditorDocuments(app, in: folder)
-    }
+    try await OfficeHostAdapter.forApp(app).closeBeforeQuit(entry.directory(app, in: root))
     // Launch Services can briefly omit a live host while its last window closes.
     // Keep checking the exact process captured before document close.
     if process.isTerminated { return }
@@ -191,13 +286,14 @@ func runHostOperations<T>(_ apps: [Office], perform: @escaping (Office) async th
 private func prepareHost(_ app: Office, process: NSRunningApplication, previous: PlannedHost?,
                          generation: UUID, root: URL) async throws -> HostOperation<PlannedHost> {
     try await AutomationSetup().requireForCommand(app, capturedPID: process.processIdentifier)
+    let adapter = OfficeHostAdapter.forApp(app)
     // Preserve the only copy of pending work, even after a manual relaunch.
     let stagedURL = preparingFile(app, in: root)
     if app != .outlook, var old = previous, old.quitIncomplete != true || old.matches(process) {
         old.quitIncomplete = nil
         guard old.matches(process) else { throw Failure("Resume the saved session first.") }
-        old.refreshEditorViews(try windows(process).map { record($0, file: editorWindowURL($0)) }, captureDirectory: old.directory(app, in: root))
-        try await prepareEditorSession(app, in: old.directory(app, in: root))
+        old.refreshEditorViews(try windows(process).map(recordEditorWindow), captureDirectory: old.directory(app, in: root))
+        try await adapter.prepareExisting(old.directory(app, in: root))
         return .finished(old)
     } else {
         guard let launch = process.launchDate else { throw Failure("Cannot identify the running application.") }
@@ -211,7 +307,7 @@ private func prepareHost(_ app: Office, process: NSRunningApplication, previous:
         if var staged, staged.matches(process) {
             staged.quitIncomplete = nil
             if app != .outlook {
-                staged.refreshEditorViews(try windows(process).map { record($0, file: editorWindowURL($0)) }, captureDirectory: staged.directory(app, in: root))
+                staged.refreshEditorViews(try windows(process).map(recordEditorWindow), captureDirectory: staged.directory(app, in: root))
                 try persist(JSONEncoder().encode(staged), to: stagedURL)
             }
             entry = staged
@@ -220,38 +316,14 @@ private func prepareHost(_ app: Office, process: NSRunningApplication, previous:
                 throw Failure("Resume the interrupted session first.")
             }
             entry = PlannedHost(generation: generation, launch: launch, pid: process.processIdentifier,
-                                windows: try windows(process).map { record($0, file: editorWindowURL($0)) }, resumedLaunch: nil)
+                                windows: try windows(process).map(recordEditorWindow), resumedLaunch: nil)
             try persist(JSONEncoder().encode(entry), to: stagedURL)
         }
         let folder = entry.directory(app, in: root)
         _ = try profileDestination(folder.path)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        if app == .outlook {
-            // A failed first capture may leave an empty staging directory.
-            func discardEmptyStage() throws {
-                if rmdir(folder.path) == 0 {
-                    try FileManager.default.removeItem(at: stagedURL)
-                    _ = rmdir(folder.deletingLastPathComponent().path)
-                }
-            }
-            do {
-                let finish = try beginOutlookCapture(at: folder.appendingPathComponent("outlook.json"))
-                return .foreground {
-                    do { try finish() }
-                    catch {
-                        try discardEmptyStage()
-                        throw error
-                    }
-                    return entry
-                }
-            } catch {
-                try discardEmptyStage()
-                throw error
-            }
-        }
-        try await prepareEditorSession(app, in: folder)
-        return .finished(entry)
+        return try await adapter.prepareNew(folder, stagedURL, entry)
     }
 }
 
@@ -413,42 +485,9 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
         let launchingWithoutWindows = entry.windows.isEmpty && (coldHosts.contains(app) || app.running == nil)
         try await authorize(app)
         let (process, launch) = try await runningHost(app)
-        func completed(_ skipped: Int) throws -> (Date, Int) {
-            guard !process.isTerminated else { throw Failure("The application closed during recovery.") }
-            return (launch, skipped)
-        }
-        if app == .outlook {
-            let file = folder.appendingPathComponent("outlook.json")
-            // Recovery generations share Outlook windows and Drafts selection.
-            // Finish older generations before restoring the latest Outlook state.
-            if !outstandingOutlook.isEmpty {
-                return .foreground {
-                    do { try await restoreOutlookSession(from: file) }
-                    catch let partial as RecoveryItemsSkipped { return try completed(partial.count) }
-                    return try completed(0)
-                }
-            }
-            let finish = try await beginOutlookRestore(from: file)
-            return .foreground {
-                do { try finish() }
-                catch let partial as RecoveryItemsSkipped { return try completed(partial.count) }
-                return try completed(0)
-            }
-        }
-        let skipped: Int
-        do {
-            try await resumeEditorSession(app, from: folder, capturedWithoutWindows: launchingWithoutWindows)
-            skipped = 0
-        } catch let partial as RecoveryItemsSkipped { skipped = partial.count }
-        let paths = entry.windows.compactMap { $0.file?.standardizedFileURL }
-        if app != .excel, Set(paths).count < paths.count {
-            return .foreground {
-                try await restoreNamedViews(app: app, entry: entry, process: process)
-                return try completed(skipped)
-            }
-        }
-        try await restoreNamedViews(app: app, entry: entry, process: process)
-        return .finished(try completed(skipped))
+        return try await OfficeHostAdapter.forApp(app).resume(
+            process, launch, folder, entry, launchingWithoutWindows, outstandingOutlook
+        )
     }, beforeForeground: {
         for prior in outstandingOutlook {
             do {

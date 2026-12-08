@@ -1,6 +1,19 @@
 import AppKit
 import Carbon
 
+func officeObjectSpecifier(_ kind: OSType, _ form: OSType, _ key: NSAppleEventDescriptor,
+               in container: NSAppleEventDescriptor) throws -> NSAppleEventDescriptor {
+    let record = NSAppleEventDescriptor.record()
+    record.setDescriptor(NSAppleEventDescriptor(typeCode: kind), forKeyword: UInt32(keyAEDesiredClass))
+    record.setDescriptor(NSAppleEventDescriptor(enumCode: form), forKeyword: UInt32(keyAEKeyForm))
+    record.setDescriptor(key, forKeyword: UInt32(keyAEKeyData))
+    record.setDescriptor(container, forKeyword: UInt32(keyAEContainer))
+    guard let object = record.coerce(toDescriptorType: typeObjectSpecifier) else {
+        throw Failure("Cannot build the Office document query")
+    }
+    return object
+}
+
 /// Read Excel's workbook model. A local window URL alone cannot show outstanding edits.
 /// Use the running PID and noninteractive events so a probe cannot launch Excel.
 func excelInventory(_ target: NSAppleEventDescriptor) throws -> String {
@@ -8,21 +21,8 @@ func excelInventory(_ target: NSAppleEventDescriptor) throws -> String {
         throw Failure("Excel Automation access is required to inspect workbooks")
     }
 
-    func specifier(_ kind: OSType, _ form: OSType, _ key: NSAppleEventDescriptor,
-                   in container: NSAppleEventDescriptor) throws -> NSAppleEventDescriptor {
-        let record = NSAppleEventDescriptor.record()
-        record.setDescriptor(NSAppleEventDescriptor(typeCode: kind), forKeyword: UInt32(keyAEDesiredClass))
-        record.setDescriptor(NSAppleEventDescriptor(enumCode: form), forKeyword: UInt32(keyAEKeyForm))
-        record.setDescriptor(key, forKeyword: UInt32(keyAEKeyData))
-        record.setDescriptor(container, forKeyword: UInt32(keyAEContainer))
-        guard let object = record.coerce(toDescriptorType: typeObjectSpecifier) else {
-            throw Failure("Cannot build the Excel workbook query")
-        }
-        return object
-    }
-
     // Excel.sdef identifies workbook as 'X141', path as '1289', and saved as '1842'.
-    let books = try specifier(0x58313431, UInt32(formAbsolutePosition), NSAppleEventDescriptor(enumCode: UInt32(kAEAll)),
+    let books = try officeObjectSpecifier(0x58313431, UInt32(formAbsolutePosition), NSAppleEventDescriptor(enumCode: UInt32(kAEAll)),
                               in: NSAppleEventDescriptor.null())
     let count = NSAppleEventDescriptor(eventClass: kAECoreSuite, eventID: kAECountElements,
                                        targetDescriptor: target, returnID: -1, transactionID: 0)
@@ -36,7 +36,7 @@ func excelInventory(_ target: NSAppleEventDescriptor) throws -> String {
     }
     if total.int32Value == 0 { return "0 open" }
     func values(_ property: OSType) throws -> [NSAppleEventDescriptor] {
-        let object = try specifier(cProperty, UInt32(formPropertyID), NSAppleEventDescriptor(typeCode: property), in: books)
+        let object = try officeObjectSpecifier(cProperty, UInt32(formPropertyID), NSAppleEventDescriptor(typeCode: property), in: books)
         let event = NSAppleEventDescriptor(eventClass: kAECoreSuite, eventID: kAEGetData,
                                            targetDescriptor: target, returnID: -1, transactionID: 0)
         event.setParam(object, forKeyword: keyDirectObject)

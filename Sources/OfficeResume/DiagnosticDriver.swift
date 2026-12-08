@@ -22,7 +22,11 @@ func runDiagnosticDriver() async throws {
     case "watch" where args.count == 1:
         try await watch(officeSupportDirectory.appendingPathComponent("Monitor", isDirectory: true))
     case "watch" where args.count == 2:
-        try await watch(try profileDestination(args[1]))
+        try await watch(try profileDestination(args[1]), replayOutlook: { file in
+            try await restoreOutlookSession(from: file, automatic: true) { index, error in
+                FileHandle.standardError.write(Data("Outlook fixture item \(index) skipped: \(error.localizedDescription)\n".utf8))
+            }
+        })
     case "probe" where args.count == 1:
         print("Accessibility trusted: \(AXIsProcessTrusted())")
         report(snapshot())

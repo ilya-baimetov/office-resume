@@ -39,11 +39,22 @@ def bundle(app):
     return "com.microsoft." + ("Powerpoint" if app == "PowerPoint" else app)
 
 
-def inventory(app):
-    kind = APPS[app][0]
+def editor_probe_script(app):
+    # Only inventory and guarded named-file actions are used by these fixtures.
+    # Supply valid dictionary terms even for handlers they never invoke.
+    window = "document window" if app == "PowerPoint" else "window"
+    replacements = {"APP": bundle(app), "OBJECT": APPS[app][0], "WINDOW_KIND": window,
+                    "COLLECTION": window + "s"}
+    for unused in ("ADD_WINDOW", "MARKED", "OPEN_WORKBOOK", "CAPTURE", "FRAGMENT"):
+        replacements[unused] = 'error "Unsupported fixture action"'
     script = (repo / "Sources/OfficeResume/Resources/editor.applescript").read_text()
-    script = (script.replace("__APP__", bundle(app)).replace("__OBJECT__", kind)
-              .replace("__CAPTURE__", 'return ""').replace("__FRAGMENT__", 'return ""'))
+    for key, value in replacements.items():
+        script = script.replace("__" + key + "__", value)
+    return script
+
+
+def inventory(app):
+    script = editor_probe_script(app)
     result = subprocess.run(["osascript", "-", "list"], input=script, text=True,
                             check=True, capture_output=True, timeout=45)
     return json.loads(result.stdout)

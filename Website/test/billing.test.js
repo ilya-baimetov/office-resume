@@ -108,6 +108,8 @@ test("device sign-in calls Resend with the Workers fetch receiver", async (t) =>
     assert.equal(message.from, from);
     assert.deepEqual(message.to, [email]);
     assert.match(message.html, /https:\/\/officeresume\.com\/api\/auth\/device\/verify\?code=[a-f0-9]{64}/);
+    assert.match(message.html, /reopen this link on the Mac where you started sign-in/);
+    assert.match(message.html, /expires in 15 minutes and can complete one sign-in/);
     return Response.json({ id: "message_fixture" });
   });
   const app = createApp(new InMemoryEntitlementStore(), {
@@ -126,10 +128,31 @@ test("device sign-in calls Resend with the Workers fetch receiver", async (t) =>
   assert.equal(send.mock.callCount(), 1);
 });
 
-test("api base path prefixes generated auth and billing URLs", async () => {
+test("legacy sign-in email instructs the user to open the single-use link on their Mac", async () => {
+  let message;
+  const app = createApp(new InMemoryEntitlementStore(), {
+    env: { RESEND_API_KEY: "re_fixture", RESEND_FROM_EMAIL: "no-reply@example.test" },
+    fetchImpl: async (_url, request) => {
+      message = JSON.parse(request.body);
+      return Response.json({ id: "message_fixture" });
+    },
+  });
+  const response = await app(new Request("https://example.com/auth/request-link", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "customer@example.test" }),
+  }));
+  assert.equal(response.status, 202);
+  assert.match(message.html, /Open this link on your Mac to sign in/);
+  assert.match(message.html, /expires in 15 minutes and can only be opened once/);
+  assert.doesNotMatch(message.html, /reopen/i);
+});
+
+test("prefixed billing forms stay on the API host and public links use the configured site origin", async () => {
   const store = new InMemoryEntitlementStore();
   const { app, sent } = createMagicLinkApp(store, {
     apiBasePath: "/api",
+    env: { SITE_ORIGIN: "https://public.example.test/" },
     checkoutSessionFactory: async () => "https://checkout.stripe.com/pay/cs_test",
   });
 
@@ -150,7 +173,11 @@ test("api base path prefixes generated auth and billing URLs", async () => {
   const pricingResponse = await app(new Request(`https://example.com/billing/pricing?entry=${entryToken}`));
   assert.equal(pricingResponse.status, 200);
   const pricingBody = await pricingResponse.text();
-  assert.match(pricingBody, /action="\/api\/billing\/checkout"/);
+  assert.match(pricingBody, /href="https:\/\/public\.example\.test\/terms">Purchase terms<\/a>/);
+  assert.match(pricingBody, /href="https:\/\/public\.example\.test\/">Home<\/a>/);
+  const actions = Array.from(pricingBody.matchAll(/<form\b[^>]*\baction="([^"]*)"/g), match =>
+    new URL(match[1], entryBody.url).href);
+  assert.deepEqual(actions, Array(3).fill("https://example.com/api/billing/checkout"));
 
   await store.markBillingEntryUsed(entryToken);
   const cancelResponse = await app(new Request(`https://example.com/billing/checkout/cancel?entry=${entryToken}`));
@@ -352,7 +379,7 @@ test("checkout endpoint stays paid near the end of the no-card trial", async () 
   assert.equal(captured[0].trialConfig, undefined);
 });
 
-test("checkout success page deep-links back into the app", async () => {
+test("a direct visit to the checkout return page opens the app without claiming payment or receipt delivery", async () => {
   const store = new InMemoryEntitlementStore();
   const app = createApp(store, {
     callbackScheme: "officeresume-direct",
@@ -364,6 +391,8 @@ test("checkout success page deep-links back into the app", async () => {
   assert.equal(response.status, 200);
   const body = await response.text();
   assert.match(body, /office-resume:\/\/account\/complete\?action=billingRefresh/);
+  assert.match(body, /see your current plan/);
+  assert.doesNotMatch(body, /payment complete|checkout complete|receipt/i);
 });
 
 test("checkout cancel route redirects back to pricing with a fresh token and cancel state", async () => {
@@ -644,4 +673,130 @@ test("D1 SQL consumes approved sign-in codes once and preserves the original tri
   assert.equal(await store.ensureTrialStart(email), start);
   assert.equal(await login.redeem(token, verifier), undefined);
   sql.close();
+});
+
+test("device verification and billing pages render branded CSP-safe HTML documents", async () => {
+  const { digest } = await import("../src/device-login.js");
+  let now = Date.UTC(2026, 11, 7);
+  const requests = [];
+  const store = new InMemoryEntitlementStore(() => now);
+  const app = createApp(store, {
+    now: () => now,
+    apiBasePath: "/api",
+    emailSender: async (message) => { requests.push(message); },
+    checkoutSessionFactory: async () => "https://checkout.stripe.com/pay/cs_test",
+  });
+
+  const assertBrandedHTML = async (response, expectedStatus) => {
+    assert.equal(response.status, expectedStatus);
+    assert.match(response.headers.get("content-type"), /^text\/html/);
+    assert.equal(
+      response.headers.get("content-security-policy"),
+      "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    );
+    const body = await response.text();
+    assert.match(body, /^<!doctype html>\s*<html lang="en">/i);
+    assert.match(body, /<meta name="viewport" content="width=device-width, initial-scale=1"/);
+    assert.match(body, /<svg\b[^>]*viewBox="0 0 32 32"/);
+    assert.doesNotMatch(body, /<link\s+rel="stylesheet"/i);
+    assert.doesNotMatch(body, /href="https:\/\/officeresume\.com/i);
+    return body;
+  };
+
+  // Invalid device verification code (400)
+  const invalidBody = await assertBrandedHTML(
+    await app(new Request("https://officeresume.com/auth/device/verify?code=invalid")),
+    400,
+  );
+  assert.match(invalidBody, /href="\/"/);
+
+  // Start device sign-in and verify GET + POST (200)
+  const verifier = "a".repeat(64);
+  const start = await app(new Request("https://officeresume.com/auth/device/start", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: "brand@example.test", challenge: await digest(verifier) }),
+  }));
+  assert.equal(start.status, 202);
+  const code = new URL(requests.at(-1).verifyURL).searchParams.get("code");
+
+  const getBody = await assertBrandedHTML(
+    await app(new Request(`https://officeresume.com/auth/device/verify?code=${code}`)),
+    200,
+  );
+  assert.match(getBody, /action="\/api\/auth\/device\/verify"/);
+  assert.match(getBody, /href="\/privacy"/);
+
+  const postBody = await assertBrandedHTML(
+    await app(new Request("https://officeresume.com/auth/device/verify", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ code }).toString(),
+    })),
+    200,
+  );
+  assert.match(postBody, /<h1>Open Office Resume to finish<\/h1>/);
+  assert.match(postBody, /office-resume:\/\/account\/complete\?code=/);
+  assert.match(postBody, /the sign-in link from your email/i);
+  assert.doesNotMatch(postBody, /finish signing in automatically/i);
+
+  // Reopening the email link on the Mac after confirming on another device goes straight to Open Office Resume.
+  const confirmedGetBody = await assertBrandedHTML(
+    await app(new Request(`https://officeresume.com/auth/device/verify?code=${code}`)),
+    200,
+  );
+  assert.match(confirmedGetBody, /office-resume:\/\/account\/complete\?code=/);
+  assert.doesNotMatch(confirmedGetBody, /<form\b/i);
+
+  // Expired verification link (401)
+  now += 20 * 60_000;
+  const expiredBody = await assertBrandedHTML(
+    await app(new Request("https://officeresume.com/auth/device/verify", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ code }).toString(),
+    })),
+    401,
+  );
+  assert.match(expiredBody, /href="\/"/);
+
+  // Brand page helper escapes plain-text title, eyebrow, and heading and handles nullish values.
+  const { renderBrandPage } = await import("../src/brand-page.js");
+  const escaped = renderBrandPage({
+    title: 'Alert <script>"test"</script>',
+    eyebrow: "A & B",
+    heading: "Plan <1>",
+    bodyHTML: "<p>Safe</p>",
+  });
+  assert.match(escaped, /<title>Alert &lt;script&gt;&quot;test&quot;&lt;\/script&gt;<\/title>/);
+  assert.match(escaped, /<span class="eyebrow">A &amp; B<\/span>/);
+  assert.match(escaped, /<h1>Plan &lt;1&gt;<\/h1>/);
+
+  const nullish = renderBrandPage({
+    title: undefined,
+    eyebrow: null,
+    heading: undefined,
+    bodyHTML: "<p>Safe</p>",
+  });
+  assert.match(nullish, /<title>Office Resume<\/title>/);
+  assert.doesNotMatch(nullish, /undefined|null/);
+  assert.doesNotMatch(nullish, /class="eyebrow"/);
+
+  // Billing failure, pricing & success pages
+  const failureBody = await assertBrandedHTML(
+    await app(new Request("https://officeresume.com/billing/pricing?entry=bad-token")),
+    401,
+  );
+  assert.match(failureBody, /<span class="eyebrow">Account &amp; billing<\/span>/);
+  assert.match(failureBody, /href="office-resume:\/\/account\/complete\?action=billingRefresh">Open Office Resume<\/a>/);
+
+  const entry = await store.createBillingEntry("brand@example.test");
+  await assertBrandedHTML(
+    await app(new Request(`https://officeresume.com/billing/pricing?entry=${entry}`)),
+    200,
+  );
+  await assertBrandedHTML(
+    await app(new Request("https://officeresume.com/billing/checkout/success")),
+    200,
+  );
 });

@@ -297,6 +297,130 @@ final class OutlookSessionTests: XCTestCase {
         XCTAssertFalse(saved.recognizes(index: 1, hash: "first", window: nil))
     }
 
+    func testQuitRechecksMailboxAfterSuccessfulDraftCapture() throws {
+        var entries: [OutlookEntry] = [["kind": "draftText", "subject": "Proposal", "title": "Proposal • Work"]]
+        var folders = ["Work": "Drafts", "Other": "Drafts"]
+        func verify(_ entry: OutlookEntry) throws {
+            guard folders[try accountForDraft(entry)] == "Drafts" else { throw Failure("Draft moved") }
+        }
+        XCTAssertEqual(try saveOutlookDrafts(&entries) { entry, _ in try verify(entry) }, 0)
+        try verifyOutlookDraftsBeforeQuit(entries, verifyMailbox: verify)
+        folders["Work"] = "Archive"
+        XCTAssertThrowsError(try verifyOutlookDraftsBeforeQuit(entries, verifyMailbox: verify))
+    }
+
+    func testFolderRestoreRequiresUniqueLiveAndSavedMailView() throws {
+        let mail: OutlookEntry = ["kind": "mainWindow", "view": "mail view", "title": "Inbox"]
+        let calendar: OutlookEntry = ["kind": "mainWindow", "view": "calendar view", "title": "Calendar"]
+        XCTAssertThrowsError(try outlookFolderWindow(for: mail, saved: [mail], live: [calendar]))
+        XCTAssertThrowsError(try outlookFolderWindow(for: mail, saved: [mail], live: [mail, mail]))
+        XCTAssertThrowsError(try outlookFolderWindow(for: mail, saved: [mail, mail], live: [mail]))
+        XCTAssertEqual(try outlookFolderWindow(for: mail, saved: [mail], live: [calendar, mail])["title"] as? String, "Inbox")
+    }
+
+    func testBatchFolderNavigationPreservesMostRecentUserSelection() {
+        let inbox = ["Work", "Inbox"], drafts = ["Work", "Drafts"], personal = ["Personal", "Drafts"]
+        let first = OutlookFolderSelection(current: inbox, target: drafts, previous: nil)
+        XCTAssertEqual(OutlookFolderSelection(current: drafts, target: personal, previous: first).prior, inbox)
+        let archive = ["Work", "Archive"]
+        XCTAssertEqual(OutlookFolderSelection(current: archive, target: personal, previous: first).prior, archive)
+    }
+
+    func testFailedDurableProgressFlushFailsRestoreAndRetryFlushesExistingReceipt() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let identity = LiveWindow(launch: 1000, number: 1)
+        let entries: [OutlookEntry] = [["kind": "draftText"]]
+        XCTAssertThrowsError(try restoreOutlookDrafts(entries, progressURL: url, hash: "checkpoint") { _, _, _, _ in
+            identity
+        } onDraftSkip: { _, _ in XCTFail("Unexpected skip") } flush: { _, _ in throw Failure("Disk sync failed") }) {
+            XCTAssertEqual($0.localizedDescription, "Disk sync failed")
+        }
+        let published = try Data(contentsOf: url)
+        var flushCount = 0
+        let skipped = try restoreOutlookDrafts(entries, progressURL: url, hash: "checkpoint") { index, _, progress, _ in
+            XCTAssertTrue(progress.recognizes(index: index, hash: "checkpoint", window: identity))
+            return identity
+        } onDraftSkip: { _, _ in XCTFail("Unexpected skip") } flush: { data, file in
+            flushCount += 1
+            XCTAssertEqual(data, published)
+            XCTAssertEqual(try JSONDecoder().decode(OutlookRestoreProgress.self, from: data).windows[0], identity)
+            XCTAssertEqual(file, url)
+        }
+        XCTAssertEqual(flushCount, 1)
+        XCTAssertEqual(skipped, 0)
+    }
+
+    private let bounds = ["x": 10.0, "y": 20.0, "width": 800.0, "height": 600.0]
+
+    func testCacheRequiresCurrentProcessAndUnchangedWindowsAcrossEnrichment() throws {
+        let launch = Date()
+        let mail: OutlookEntry = ["title": "Inbox • Work", "bounds": bounds, "kind": "mainWindow", "view": "mail view"]
+        let key = try XCTUnwrap(OutlookWindowKey(mail))
+        let cache = try XCTUnwrap(OutlookAutomaticCache(pid: 7, launch: launch, initial: ["windows": [mail]], captured: [mail]) { [key] })
+        func refresh(_ pid: pid_t = 7, _ date: Date? = nil, before: [OutlookWindowKey?], captured: [OutlookEntry],
+                     after: [OutlookWindowKey?]) throws -> [OutlookEntry]? {
+            try cache.refreshed(pid: pid, launch: date ?? launch, before: { before }, inspect: { captured }, after: { after })
+        }
+        XCTAssertEqual(try refresh(before: [key], captured: [mail], after: [key])?.count, 1)
+        XCTAssertNil(try refresh(9, before: [key], captured: [mail], after: [key]))
+        XCTAssertNil(try refresh(7, launch.addingTimeInterval(1), before: [key], captured: [mail], after: [key]))
+        XCTAssertNil(try refresh(before: [key, nil], captured: [mail], after: [key]))
+        XCTAssertNil(try refresh(before: [key], captured: [], after: [key]))
+        XCTAssertNil(try refresh(before: [key], captured: [mail], after: [key, nil]))
+        var moved = mail
+        moved["title"] = "Archive • Work"
+        XCTAssertNil(try refresh(before: [key], captured: [mail], after: [OutlookWindowKey(moved)]))
+    }
+
+    func testUnidentifiedMessageWithUnchangedGeometryRequiresFreshScriptRead() throws {
+        let launch = Date()
+        var window: OutlookEntry = ["kind": "unresolved", "windowClass": "window", "title": "Proposal", "bounds": bounds]
+        let key = try XCTUnwrap(OutlookWindowKey(window))
+        var keyReads = 0
+        func keys() -> [OutlookWindowKey?] { keyReads += 1; return [key] }
+        XCTAssertNil(OutlookAutomaticCache(pid: 7, launch: launch, initial: ["windows": [window]], captured: [], liveKeys: keys))
+        var compose = window
+        compose["kind"] = "draftText"
+        let cache = try XCTUnwrap(OutlookAutomaticCache(pid: 7, launch: launch, initial: ["windows": [window]],
+                                                        captured: [compose], liveKeys: keys))
+        XCTAssertNil(try cache.refreshed(pid: 7, launch: launch, before: keys, inspect: { [] }, after: keys))
+        XCTAssertEqual(keyReads, 2)
+        window["kind"] = "message"
+        window["id"] = 4
+        window["accountID"] = 1
+        XCTAssertNil(OutlookAutomaticCache(pid: 7, launch: launch, initial: ["windows": [window]], captured: [window], liveKeys: keys))
+        XCTAssertEqual(keyReads, 2)
+    }
+
+    func testDraftEnrichmentRejectsAWindowChangedDuringTheTextRead() throws {
+        let raw: OutlookEntry = ["kind": "unresolved", "bounds": bounds, "title": "Proposal"]
+        let changed: OutlookEntry = ["kind": "unresolved", "bounds": bounds, "title": "Another draft"]
+        var view = raw
+        let enriched = enrichOutlookDrafts([raw], views: [0], windowKey: { _ in OutlookWindowKey(view) }) { _ in
+            view = changed
+            return ["subject": "Another draft", "bodyText": "Should remain private to this draft"]
+        }
+        XCTAssertEqual(enriched[0]["kind"] as? String, "unresolved")
+        XCTAssertNil(enriched[0]["bodyText"])
+        let duplicates = enrichOutlookDrafts([raw], views: [0, 1], windowKey: { _ in OutlookWindowKey(raw) }) { _ in
+            XCTFail("An ambiguous window must not be read")
+            return nil
+        }
+        XCTAssertEqual(duplicates[0]["kind"] as? String, "unresolved")
+    }
+
+    func testWindowIndexRejectsAmbiguousNamedAndBoundsOnlyMatches() throws {
+        let main: OutlookEntry = ["kind": "mainWindow", "bounds": bounds, "title": "Inbox"]
+        let message: OutlookEntry = ["kind": "message", "bounds": bounds]
+        let key = try XCTUnwrap(OutlookWindowKey(main))
+        XCTAssertEqual(OutlookWindowIndex([main]).match(key), 0)
+        XCTAssertEqual(OutlookWindowIndex([message]).match(key), 0)
+        XCTAssertNil(OutlookWindowIndex([main, message]).match(key))
+        XCTAssertNil(OutlookWindowIndex([main, main]).match(key))
+        XCTAssertNil(OutlookWindowIndex([message, message]).match(key))
+    }
+
     func testVerifiedDraftUnavailableAfterRelaunch() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let path = env["OFFICE_RESUME_OUTLOOK_TEST_FALLBACK"],

@@ -39,9 +39,7 @@ def check(app):
             raise RuntimeError(f"{app} did not retain the edit")
         # A collaborator or sync client can change permissions after editing begins.
         source.chmod(0o400)
-        src = (mixed["repo"] / "Sources/OfficeResume/Resources/editor.applescript").read_text()
-        src = (src.replace("__APP__", mixed["bundle"](app)).replace("__OBJECT__", kind)
-               .replace("__CAPTURE__", 'return ""').replace("__FRAGMENT__", 'return ""'))
+        src = mixed["editor_probe_script"](app)
         for command in ("save", "close"):
             result = subprocess.run(["osascript", "-", command, source.name, str(source)], input=src,
                                     text=True, capture_output=True, timeout=30)

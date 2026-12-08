@@ -110,23 +110,69 @@ func windows(_ process: NSRunningApplication) throws -> [AXUIElement] {
     return objects
 }
 
-func documentURL(_ window: AXUIElement) -> URL? {
-    guard let text = attribute(window, kAXDocumentAttribute) as? String else { return nil }
+struct WindowAttributes {
+    let document: String?
+    let title: String?
+    let position: CGPoint?
+    let size: CGSize?
+    let minimized: Bool?
+}
+
+/// Read all standard AX window attributes in a single IPC round-trip (falling back if unsupported).
+func readWindowAttributes(_ element: AXUIElement) -> WindowAttributes {
+    let keys = [kAXDocumentAttribute, kAXTitleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXMinimizedAttribute]
+    var raw: CFArray?
+    if AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &raw) == .success,
+       let values = raw as? [AnyObject], values.count == keys.count {
+        func extract<T>(_ value: AnyObject, _ type: AXValueType, _ initial: T) -> T? {
+            guard CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+            var result = initial
+            return withUnsafeMutablePointer(to: &result) { AXValueGetValue(value as! AXValue, type, $0) } ? result : nil
+        }
+        return WindowAttributes(
+            document: values[0] as? String,
+            title: values[1] as? String,
+            position: extract(values[2], .cgPoint, CGPoint.zero),
+            size: extract(values[3], .cgSize, CGSize.zero),
+            minimized: values[4] as? Bool
+        )
+    }
+    return WindowAttributes(
+        document: attribute(element, kAXDocumentAttribute) as? String,
+        title: attribute(element, kAXTitleAttribute) as? String,
+        position: geometry(element, kAXPositionAttribute, .cgPoint, .zero),
+        size: geometry(element, kAXSizeAttribute, .cgSize, .zero),
+        minimized: attribute(element, kAXMinimizedAttribute) as? Bool
+    )
+}
+
+func parseLocalDocumentURL(_ text: String) -> URL? {
     if text.hasPrefix("/") { return URL(fileURLWithPath: text).standardizedFileURL }
     guard let url = URL(string: text), url.isFileURL,
           url.host == nil || url.host == "" || url.host == "localhost" else { return nil }
     return url.standardizedFileURL
 }
 
+func documentURL(_ window: AXUIElement) -> URL? {
+    guard let text = attribute(window, kAXDocumentAttribute) as? String else { return nil }
+    return parseLocalDocumentURL(text)
+}
+
 func record(_ window: AXUIElement) -> Window {
-    record(window, file: documentURL(window))
+    let attrs = readWindowAttributes(window)
+    return Window(file: attrs.document.flatMap(parseLocalDocumentURL),
+                  position: attrs.position, size: attrs.size, minimized: attrs.minimized)
 }
 
 func record(_ window: AXUIElement, file: URL?) -> Window {
-    Window(file: file,
-           position: geometry(window, kAXPositionAttribute, .cgPoint, .zero),
-           size: geometry(window, kAXSizeAttribute, .cgSize, .zero),
-           minimized: attribute(window, kAXMinimizedAttribute) as? Bool)
+    let attrs = readWindowAttributes(window)
+    return Window(file: file, position: attrs.position, size: attrs.size, minimized: attrs.minimized)
+}
+
+func recordEditorWindow(_ window: AXUIElement) -> Window {
+    let attrs = readWindowAttributes(window)
+    return Window(file: attrs.document.flatMap(editorDocumentURL),
+                  position: attrs.position, size: attrs.size, minimized: attrs.minimized)
 }
 
 func snapshot() -> Snapshot {

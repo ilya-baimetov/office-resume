@@ -104,6 +104,44 @@ async function fixture(t) {
   return { sql, sessions, store, open, call, event, complete, access, opts, recovery, advance: days => { now += days * 86400_000; } };
 }
 
+test("submitting each displayed launch offer creates a Stripe session at its advertised price", async t => {
+  const f = await fixture(t);
+  const advertised = [
+    { label: "Monthly", price: "$0.99/month for 12 months", cents: 99 },
+    { label: "Yearly", price: "$9.99 for the first year", cents: 999 },
+    { label: "Lifetime", price: "$19.99 once", cents: 1999 },
+  ];
+  for (const { label, price, cents } of advertised) {
+    const email = label.toLowerCase() + "@example.test";
+    const entry = await f.store.createBillingEntry(email);
+    const page = await f.call("/billing/pricing?entry=" + entry);
+    assert.equal(page.status, 200);
+    const html = await page.text();
+    const form = Array.from(html.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/gi))
+      .find(([, , contents]) => contents.includes(`>Continue with ${label}</button>`));
+    assert.ok(form, label + " checkout form");
+    const [, attributes, contents] = form;
+    assert.ok(contents.includes(price), label + " introductory price");
+    const method = attributes.match(/\bmethod="([^"]+)"/i)?.[1];
+    const action = attributes.match(/\baction="([^"]+)"/i)?.[1];
+    assert.equal(method?.toUpperCase(), "POST");
+    const destination = new URL(action, origin);
+    assert.equal(destination.href, origin + "/billing/checkout");
+    const fields = new URLSearchParams();
+    for (const [tag] of contents.matchAll(/<input\b[^>]*>/gi)) {
+      const name = tag.match(/\bname="([^"]+)"/i)?.[1];
+      if (name && !/\sdisabled\b/i.test(tag)) fields.append(name, tag.match(/\bvalue="([^"]*)"/i)?.[1] ?? "");
+    }
+    const result = await f.call(destination.pathname, { method, body: fields });
+    assert.equal(result.status, 303);
+    const session = [...f.sessions.values()].at(-1);
+    assert.equal(result.headers.get("location"), session.url);
+    assert.equal(session.client_reference_id, email);
+    assert.equal(session.line_items.data[0].price.id, "price_" + label.toLowerCase());
+    assert.equal(session.amount_total, cents);
+  }
+});
+
 test("checkout uses verified identity, genuine price and exact total for every standard and introductory plan", async t => {
   const f = await fixture(t);
   for (const plan of Object.keys(amounts)) {

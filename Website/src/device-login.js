@@ -1,4 +1,5 @@
 import { isDownloadID, markDownloadActivated } from "./downloads.js";
+import { escapeHTML, renderBrandPage, siteURL } from "./brand-page.js";
 
 const tokenPattern = /^[a-f0-9]{64}$/;
 const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -64,6 +65,21 @@ export class DeviceLoginStore {
         return row.email;
     }
 
+    async status(token) {
+        const key = await digest(token);
+        const now = this.now();
+        if (this.db) {
+            const row = await this.db.prepare(
+                "SELECT approved FROM device_logins WHERE token_hash = ? AND expires_at > ?"
+            ).bind(key, now).first();
+            if (!row) return "unavailable";
+            return row.approved === 1 ? "approved" : "pending";
+        }
+        const row = this.memory.links.get(key);
+        if (!row || row.expiry <= now) return "unavailable";
+        return row.approved ? "approved" : "pending";
+    }
+
     async redeem(token, verifier) {
         const key = await digest(token);
         const challenge = await digest(verifier);
@@ -81,8 +97,36 @@ export class DeviceLoginStore {
     }
 }
 
+function renderConfirmedPage(code, siteOrigin) {
+    const supportHref = escapeHTML(siteURL(siteOrigin, "/#support"));
+    return renderBrandPage({
+        title: "Open Office Resume",
+        eyebrow: "Email confirmed",
+        heading: "Open Office Resume to finish",
+        siteOrigin,
+        bodyHTML: `<p>Email confirmed. Click below on the Mac where you started sign-in to finish connecting Office Resume.</p>
+<div class="actions"><a class="btn btn-primary btn-block" href="office-resume://account/complete?code=${code}">Open Office Resume</a></div>
+<p class="caption" style="margin-top:16px;margin-bottom:0">Confirmed on another device? Reopen the sign-in link from your email on the Mac where you started sign-in. The link expires after 15 minutes and can complete one sign-in.</p>`,
+        footerHTML: `<span>Office Resume for Mac</span><a href="${supportHref}">Need help?</a>`,
+    });
+}
+
+function unavailablePage(siteOrigin, homeHref) {
+    return renderBrandPage({
+        title: "Sign-in link unavailable | Office Resume",
+        eyebrow: "Sign-in link unavailable",
+        heading: "Request a new sign-in link",
+        siteOrigin,
+        bodyHTML: `<p>This link is no longer available. Open Office Resume on your Mac and request a new link.</p>`,
+        footerHTML: `<a href="${homeHref}">Back to Office Resume</a><span>contact@officeresume.com</span>`,
+    });
+}
+
 export function createDeviceRoutes({ store, options, devices, helpers }) {
-    const { json, html, escape, body, send, random, url } = helpers;
+    const { json, html, body, send, random, url } = helpers;
+    const siteOrigin = options?.siteOrigin ?? "";
+    const homeHref = escapeHTML(siteURL(siteOrigin, "/"));
+    const privacyHref = escapeHTML(siteURL(siteOrigin, "/privacy"));
     return async (request, path) => {
         const endpoint = new URL(request.url);
         if (request.method === "POST" && path === "/auth/device/start") {
@@ -106,20 +150,36 @@ export function createDeviceRoutes({ store, options, devices, helpers }) {
         }
         if (path === "/auth/device/verify" && ["GET", "POST"].includes(request.method)) {
             const code = request.method === "GET" ? endpoint.searchParams.get("code") : (await body(request)).code;
-            if (!tokenPattern.test(code ?? "")) return html("<p>The sign-in link is invalid.</p>", 400);
+            if (!tokenPattern.test(code ?? "")) {
+                return html(renderBrandPage({
+                    title: "Invalid sign-in link | Office Resume",
+                    eyebrow: "Sign-in link invalid",
+                    heading: "This sign-in link isn’t valid",
+                    siteOrigin,
+                    bodyHTML: `<p>Open Office Resume from your Mac’s menu bar, click <strong>Sign In…</strong> on the Access row, and request a fresh link.</p>`,
+                    footerHTML: `<a href="${homeHref}">Back to Office Resume</a><span>contact@officeresume.com</span>`,
+                }), 400);
+            }
             if (request.method === "GET") {
-                const action = escape(url(path, endpoint.origin, options).pathname);
-                return html(`<!doctype html><meta charset="utf-8"><title>Sign in to Office Resume</title>
-<p>Confirm sign-in on the Mac where you requested this link.</p>
-<form method="post" action="${action}"><input type="hidden" name="code" value="${code}">
-<button type="submit">Confirm email</button></form>`);
+                const status = await devices.status(code);
+                if (status === "unavailable") return html(unavailablePage(siteOrigin, homeHref), 401);
+                if (status === "approved") return html(renderConfirmedPage(code, siteOrigin));
+                const action = escapeHTML(url(path, endpoint.origin, options).pathname);
+                return html(renderBrandPage({
+                    title: "Sign in to Office Resume",
+                    eyebrow: "Verify email",
+                    heading: "Confirm your sign-in",
+                    siteOrigin,
+                    bodyHTML: `<p>Confirm sign-in for the Mac where you requested this link. Your 30-day free trial starts on your first verified sign-in—no card required.</p>
+<form class="actions" method="post" action="${action}"><input type="hidden" name="code" value="${code}">
+<button type="submit" class="btn btn-primary btn-block">Confirm email</button></form>`,
+                    footerHTML: `<span>Links expire after 15 minutes</span><a href="${privacyHref}">Privacy notice</a>`,
+                }));
             }
             const email = await devices.approve(code);
-            if (!email) return html("<p>This sign-in link has expired. Open Office Resume and request a new one.</p>", 401);
+            if (!email) return html(unavailablePage(siteOrigin, homeHref), 401);
             await store().ensureTrialStart(email);
-            return html(`<!doctype html><meta charset="utf-8"><title>Open Office Resume</title>
-<p>Email confirmed. Finish signing in on the Mac where you started.</p>
-<p><a href="office-resume://account/complete?code=${code}">Open Office Resume</a></p>`);
+            return html(renderConfirmedPage(code, siteOrigin));
         }
         if (request.method === "POST" && path === "/auth/device/exchange") {
             const { code, verifier, downloadID } = await body(request);

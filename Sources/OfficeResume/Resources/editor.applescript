@@ -93,6 +93,26 @@ on performCommand(argv)
         tell application id "__APP__"
             if actionName is "list" then
                 set payloadRows to my listDocuments()
+            else if actionName is "untitled-captions" then
+                set f to __OBJECT__ (item 2 of argv)
+                if path of f as text is not "" then error "Expected an untitled source"
+                set addAtText to item 3 of argv
+                if addAtText is not "" then
+                    __ADD_WINDOW__
+                end if
+                set collectedTitles to {}
+                repeat with i from 1 to count __COLLECTION__ of f
+                    set end of collectedTitles to caption of (__WINDOW_KIND__ i of f) as text
+                end repeat
+                set payloadRows to collectedTitles
+            else if actionName is "marked-presentation" then
+                set token to item 2 of argv
+                set ownerName to item 3 of argv
+                __MARKED__
+            else if actionName is "open-workbook" then
+                set workbookTarget to item 2 of argv
+                __OPEN_WORKBOOK__
+                return "ok"
             else
                 set wantedName to item 2 of argv
                 set wantedPath to item 3 of argv

@@ -261,4 +261,15 @@ final class EditorSessionTests: XCTestCase {
             XCTAssertTrue(xml.contains(".template.main+xml"))
         }
     }
+
+    func testVerifiedCaptureCacheInvalidatesOnSizeOrTimestampChange() {
+        let cache = VerifiedCaptureCache()
+        let t1 = Date(timeIntervalSince1970: 1_700_000_000)
+        let t2 = t1.addingTimeInterval(1)
+        cache.record("/tmp/sample.docx", size: 1234, modified: t1)
+        XCTAssertTrue(cache.contains("/tmp/sample.docx", size: 1234, modified: t1))
+        XCTAssertFalse(cache.contains("/tmp/sample.docx", size: 1235, modified: t1))
+        XCTAssertFalse(cache.contains("/tmp/sample.docx", size: 1234, modified: t2))
+        XCTAssertFalse(cache.contains("/tmp/other.docx", size: 1234, modified: t1))
+    }
 }

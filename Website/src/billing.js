@@ -3,6 +3,7 @@ import { createDeviceRoutes, DeviceLoginStore, digest } from "./device-login.js"
 import { isDownloadID, markDownloadInstalled, recordInstallations } from "./downloads.js";
 import { createAdminRoutes, complimentaryAccess, isAdminPath } from "./admin.js";
 import { receiveIncident } from "./incidents.js";
+import { escapeHTML, renderBrandPage, siteURL } from "./brand-page.js";
 
 const JSON_HEADERS = { "content-type": "application/json", "cache-control": "no-store" };
 const HTML_HEADERS = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" };
@@ -22,15 +23,6 @@ function htmlResponse(body, status = 200) {
     status,
     headers: HTML_HEADERS,
   });
-}
-
-function escapeHTML(value) {
-  return String(value ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
 }
 
 function parseBearerToken(request) {
@@ -284,7 +276,7 @@ function callbackURLForBillingRefresh() {
   return url.toString();
 }
 
-async function sendMagicLinkEmail({ email, verifyURL, options }) {
+async function sendMagicLinkEmail({ email, verifyURL, options, deviceSignIn = false }) {
   if (typeof options.emailSender === "function") {
     await options.emailSender({ email, verifyURL });
     return;
@@ -296,6 +288,9 @@ async function sendMagicLinkEmail({ email, verifyURL, options }) {
     throw new Error("Resend is not configured");
   }
 
+  const instructions = deviceSignIn
+    ? "If you confirm on another device, reopen this link on the Mac where you started sign-in. The link expires in 15 minutes and can complete one sign-in."
+    : "Open this link on your Mac to sign in. It expires in 15 minutes and can only be opened once.";
   const response = await options.fetchImpl("https://api.resend.com/emails", {
     method: "POST",
     headers: {
@@ -306,7 +301,15 @@ async function sendMagicLinkEmail({ email, verifyURL, options }) {
       from: fromEmail,
       to: [email],
       subject: "Sign in to Office Resume",
-      html: `<p>Open Office Resume by clicking this secure link:</p><p><a href="${verifyURL}">Sign in to Office Resume</a></p>`,
+      html: `<div style="background:#f7f7f6;padding:32px 16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#0a0a0a;">
+  <div style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #0a0a0a;border-top:4px solid #e84057;border-radius:12px;padding:28px 24px;">
+    <p style="margin:0 0 12px;font-family:'SF Mono',Menlo,Consolas,monospace;font-size:11px;font-weight:700;letter-spacing:0.12em;text-transform:uppercase;color:#b92e47;">Office Resume for Mac</p>
+    <h1 style="margin:0 0 12px;font-size:22px;font-weight:800;letter-spacing:-0.03em;color:#0a0a0a;">Sign in to Office Resume</h1>
+    <p style="margin:0 0 22px;font-size:15px;line-height:1.6;color:#383838;">${instructions}</p>
+    <p style="margin:0 0 22px;"><a href="${escapeHTML(verifyURL)}" style="display:inline-block;background:#0a0a0a;color:#ffffff;text-decoration:none;font-size:15px;font-weight:600;padding:12px 22px;border-radius:8px;">Sign in to Office Resume</a></p>
+    <p style="margin:0;padding-top:16px;border-top:1px solid #e4e2dd;font-size:13px;line-height:1.5;color:#666666;">If you didn’t request this email, you can ignore it.</p>
+  </div>
+</div>`,
     }),
   });
 
@@ -357,101 +360,79 @@ function hasCheckoutConfiguration(options) {
   return Boolean(options.stripeSecretKey && Object.values(options.catalog).every(offer => offer.price && offer.coupon));
 }
 
-function renderPricingPage({ entryToken, checkoutPath, offers, cancelled = false }) {
+function renderPricingPage({ entryToken, checkoutPath, offers, cancelled = false, siteOrigin = "" }) {
   const escapedEntry = escapeHTML(entryToken);
   const escapedCheckoutPath = escapeHTML(checkoutPath);
+  const termsHref = escapeHTML(siteURL(siteOrigin, "/terms"));
   const notice = cancelled
-    ? '<p class="notice">Checkout was canceled. You can choose a plan again below.</p>'
+    ? '<p class="notice" role="status">Checkout was canceled. You can choose a plan again below.</p>'
     : "";
 
-  return `<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Office Resume Pricing</title>
-    <style>
-      :root { color-scheme: light; }
-      body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 0; padding: 32px 20px; background: #f6f3ec; color: #1d1d1f; }
-      main { max-width: 680px; margin: 0 auto; background: white; border-radius: 18px; padding: 28px; box-shadow: 0 12px 40px rgba(0,0,0,0.08); }
-      h1 { margin: 0 0 8px; font-size: 32px; }
-      p { line-height: 1.5; }
-      .notice { background: #fff7d6; border: 1px solid #e7d184; padding: 12px 14px; border-radius: 12px; }
-      .plans { display: grid; gap: 14px; margin-top: 24px; }
-      form { border: 1px solid #d7d2c7; border-radius: 16px; padding: 18px; display: grid; gap: 10px; }
-      button { appearance: none; border: 0; border-radius: 999px; background: #0b6f4f; color: white; padding: 12px 18px; font-size: 16px; cursor: pointer; }
-      .price { font-size: 28px; font-weight: 700; }
-      .caption { color: #5b5b5f; font-size: 14px; }
-    </style>
-  </head>
-  <body>
-    <main>
-      <h1>Choose a plan</h1>
-      <p>Choose a plan when you are ready. Your 30-day trial requires no card and ends automatically.</p>
-      <p class="caption">Payment starts at Checkout. Each launch discount is limited to 100 paid purchases per plan and one plan per verified account.</p>
+  const planCards = Object.entries(plans).map(([key, plan]) => {
+    const remaining = offers[key].remaining;
+    const intro = remaining > 0;
+    const featured = key === "yearly";
+    const pill = key === "yearly" ? "Best value" : key === "lifetime" ? "One-time" : intro ? "Launch offer" : "";
+    const slots = intro
+      ? `<div class="plan-slots">${remaining === 1 ? "1 of 100 launch discounts left" : `${remaining} of 100 launch discounts left`}</div>`
+      : "";
+    return `<form class="plan-form${featured ? " is-featured" : ""}" method="POST" action="${escapedCheckoutPath}">
+      <input type="hidden" name="entry" value="${escapedEntry}" />
+      <input type="hidden" name="plan" value="${key}" />
+      ${intro ? '<input type="hidden" name="offer" value="intro" />' : ""}
+      <div class="plan-top">
+        <strong class="plan-name">${plan.label}</strong>
+        ${pill ? `<span class="plan-pill">${pill}</span>` : ""}
+      </div>
+      <div class="plan-price-wrap">
+        <div class="price${intro ? " is-intro" : ""}">${intro ? plan.introductory : plan.regular}</div>
+        ${intro ? `<span class="price-was">Regular ${plan.regular}</span>` : ""}
+      </div>
+      <div class="plan-terms">${plan.terms}</div>
+      ${slots}
+      <button type="submit" class="btn ${featured ? "btn-primary" : "btn-secondary"} btn-block">Continue with ${plan.label}</button>
+    </form>`;
+  }).join("");
+
+  return renderBrandPage({
+    title: "Choose a plan | Office Resume",
+    eyebrow: "Choose a plan",
+    heading: "Upgrade Office Resume",
+    wide: true,
+    siteOrigin,
+    bodyHTML: `<p>Choose a plan when you are ready. Your 30-day trial requires no card and ends automatically.</p>
+      <p class="caption">Payment starts at Stripe Checkout. Each launch discount is limited to 100 paid purchases per plan and one plan per verified account.</p>
       ${notice}
-      <section class="plans">
-        ${Object.entries(plans).map(([key, plan]) => {
-          const intro = offers[key].remaining > 0;
-          return `<form method="POST" action="${escapedCheckoutPath}">
-            <input type="hidden" name="entry" value="${escapedEntry}" />
-            <input type="hidden" name="plan" value="${key}" />
-            ${intro ? '<input type="hidden" name="offer" value="intro" />' : ''}
-            <strong>${plan.label}</strong><div class="price">${intro ? plan.introductory : plan.regular}</div>
-            <div class="caption">${plan.terms}</div>
-            <button type="submit">Continue with ${plan.label}</button></form>`;
-        }).join("")}
-      </section>
-    </main>
-  </body>
-</html>`;
+      <section class="plans" aria-label="Available plans">${planCards}</section>`,
+    footerHTML: `<span>Prices in USD · Secure checkout via Stripe</span><a href="${termsHref}">Purchase terms</a>`,
+  });
 }
 
-function renderFailurePage({ title, message, status = 400 }) {
-  return htmlResponse(`<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>${escapeHTML(title)}</title>
-    <style>
-      body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 0; padding: 32px 20px; background: #f6f3ec; color: #1d1d1f; }
-      main { max-width: 620px; margin: 0 auto; background: white; border-radius: 18px; padding: 28px; box-shadow: 0 12px 40px rgba(0,0,0,0.08); }
-      h1 { margin-top: 0; }
-      p { line-height: 1.5; }
-    </style>
-  </head>
-  <body>
-    <main>
-      <h1>${escapeHTML(title)}</h1>
-      <p>${escapeHTML(message)}</p>
-    </main>
-  </body>
-</html>`, status);
+function renderFailurePage({ title, message, status = 400, siteOrigin = "" }) {
+  const safeTitle = title ?? "";
+  return htmlResponse(renderBrandPage({
+    title: safeTitle ? `${safeTitle} | Office Resume` : "Office Resume",
+    eyebrow: "Account & billing",
+    heading: safeTitle,
+    siteOrigin,
+    bodyHTML: `<p>${escapeHTML(message)}</p>
+      <div class="actions"><a class="btn btn-secondary btn-block" href="${escapeHTML(callbackURLForBillingRefresh())}">Open Office Resume</a></div>`,
+    footerHTML: `<span>Need billing help?</span><a href="mailto:billing@officeresume.com">billing@officeresume.com</a>`,
+  }), status);
 }
 
-function renderCheckoutSuccessPage({ callbackURL }) {
+function renderCheckoutReturnPage({ callbackURL, siteOrigin = "" }) {
   const escapedURL = escapeHTML(callbackURL);
-  return htmlResponse(`<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Office Resume Checkout</title>
-    <style>
-      body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 0; padding: 32px 20px; background: #f6f3ec; color: #1d1d1f; }
-      main { max-width: 620px; margin: 0 auto; background: white; border-radius: 18px; padding: 28px; box-shadow: 0 12px 40px rgba(0,0,0,0.08); }
-      a { color: #0b6f4f; }
-    </style>
-  </head>
-  <body>
-    <main>
-      <h1>Checkout complete</h1>
-      <p>Return to Office Resume to refresh your account status.</p>
-      <p><a href="${escapedURL}">Open Office Resume</a></p>
-    </main>
-  </body>
-</html>`);
+  const termsHref = escapeHTML(siteURL(siteOrigin, "/terms"));
+  return htmlResponse(renderBrandPage({
+    title: "Return to Office Resume",
+    eyebrow: "Account & billing",
+    heading: "Return to Office Resume",
+    siteOrigin,
+    bodyHTML: `<p>Open Office Resume to refresh your account and see your current plan.</p>
+      <div class="actions"><a class="btn btn-primary btn-block" href="${escapedURL}">Open Office Resume</a></div>`,
+    footerHTML: `<a href="${termsHref}">Purchase terms</a>`,
+  }));
 }
 
 function billingEntryRecordTTL(record, now) {
@@ -964,6 +945,7 @@ export function createApp(store = null, options = {}) {
     stripePriceYearly: options.stripePriceYearly ?? options.env?.STRIPE_PRICE_YEARLY ?? "",
     catalog: launchCatalog(options.env),
     apiBasePath: normalizeAPIBasePath(options.apiBasePath ?? options.env?.DIRECT_API_BASE_PATH ?? ""),
+    siteOrigin: options.siteOrigin ?? options.env?.SITE_ORIGIN ?? "",
     emailSender: options.emailSender,
     billingPortalFactory: options.billingPortalFactory,
     checkoutSessionFactory: options.checkoutSessionFactory,
@@ -1061,8 +1043,8 @@ export function createApp(store = null, options = {}) {
         store: () => resolvedStore,
         devices: deviceStore,
         options: resolvedOptions,
-        helpers: { json: jsonResponse, html: htmlResponse, escape: escapeHTML, body: parseRequestBody,
-          send: sendMagicLinkEmail, random: randomToken, url: apiURL },
+        helpers: { json: jsonResponse, html: htmlResponse, body: parseRequestBody,
+          send: message => sendMagicLinkEmail({ ...message, deviceSignIn: true }), random: randomToken, url: apiURL },
       });
       const outcome = await deviceRoutes(request, path);
       if (outcome) return outcome;
@@ -1187,10 +1169,12 @@ export function createApp(store = null, options = {}) {
       return jsonResponse({ kind: "subscribe", title: "Choose Plan…", url: pricingURL.toString() }, 200);
     }
 
+    const failure = (args) => renderFailurePage({ ...args, siteOrigin: resolvedOptions.siteOrigin });
+
     if (request.method === "GET" && path === "/billing/pricing") {
       const entryToken = (url.searchParams.get("entry") ?? "").trim();
       if (!entryToken) {
-        return renderFailurePage({
+        return failure({
           title: "Pricing link unavailable",
           message: "Return to Office Resume and choose a plan again.",
           status: 400,
@@ -1199,7 +1183,7 @@ export function createApp(store = null, options = {}) {
 
       const entryRecord = await resolvedStore.billingEntryByToken(entryToken);
       if (!entryRecord) {
-        return renderFailurePage({
+        return failure({
           title: "Pricing link expired",
           message: "Return to Office Resume and choose a plan again.",
           status: 401,
@@ -1211,7 +1195,7 @@ export function createApp(store = null, options = {}) {
       try {
         offers = await launch.offers(entryRecord.email);
       } catch {
-        return renderFailurePage({ title: "Pricing unavailable", message: "Please try again shortly.", status: 503 });
+        return failure({ title: "Pricing unavailable", message: "Please try again shortly.", status: 503 });
       }
       return htmlResponse(
         renderPricingPage({
@@ -1219,6 +1203,7 @@ export function createApp(store = null, options = {}) {
           checkoutPath: apiPath("/billing/checkout", resolvedOptions),
           offers,
           cancelled,
+          siteOrigin: resolvedOptions.siteOrigin,
         }),
         200,
       );
@@ -1230,7 +1215,7 @@ export function createApp(store = null, options = {}) {
       const plan = normalize(body.plan);
       const wantsIntro = body.offer === "intro";
       if (!entryToken || !Object.hasOwn(plans, plan) || (body.offer && !wantsIntro)) {
-        return renderFailurePage({
+        return failure({
           title: "Checkout unavailable",
           message: "Return to Office Resume and choose a plan again.",
           status: 400,
@@ -1239,7 +1224,7 @@ export function createApp(store = null, options = {}) {
 
       const entryRecord = await resolvedStore.billingEntryByToken(entryToken);
       if (!entryRecord) {
-        return renderFailurePage({
+        return failure({
           title: "Checkout link expired",
           message: "Return to Office Resume and choose a plan again.",
           status: 401,
@@ -1248,7 +1233,7 @@ export function createApp(store = null, options = {}) {
 
       const email = normalize(entryRecord.email);
       if (await complimentaryAccess(resolvedStore.d1, email, freePassEmails, nowMillis())) {
-        return renderFailurePage({
+        return failure({
           title: "Subscription not required",
           message: "This account already has free-pass access.",
           status: 409,
@@ -1257,7 +1242,7 @@ export function createApp(store = null, options = {}) {
 
       const subscription = await resolvedStore.subscriptionByEmail(email);
       if (hasOpenSubscription(subscription)) {
-        return renderFailurePage({
+        return failure({
           title: "Existing subscription",
           message: "Return to Office Resume and use Manage Subscription instead.",
           status: 409,
@@ -1265,11 +1250,11 @@ export function createApp(store = null, options = {}) {
       }
 
       if (await launch.lifetime(email)) {
-        return renderFailurePage({ title: "Lifetime license already owned", message: "Return to Office Resume to see your update coverage.", status: 409 });
+        return failure({ title: "Lifetime license already owned", message: "Return to Office Resume to see your update coverage.", status: 409 });
       }
 
       if (!(await resolvedStore.markBillingEntryUsed(entryToken))) {
-        return renderFailurePage({
+        return failure({
           title: "Checkout already opened",
           message: "Use the open Checkout tab or request a new link from Office Resume.",
           status: 409,
@@ -1285,7 +1270,7 @@ export function createApp(store = null, options = {}) {
           checkoutURL = await resolvedOptions.checkoutSessionFactory({ email, plan, successURL: successURL.toString(), cancelURL: cancelURL.toString() });
         } else {
           const hold = await launch.reserve(entryToken, email, plan, wantsIntro);
-          if (!hold) return renderFailurePage({ title: "Checkout unavailable",
+          if (!hold) return failure({ title: "Checkout unavailable",
             message: "An existing checkout or a change in availability prevents this purchase. Finish or cancel any open checkout, then check pricing again.", status: 409 });
           try {
             checkoutURL = await launch.createSession(hold, successURL.toString(), cancelURL.toString());
@@ -1296,7 +1281,7 @@ export function createApp(store = null, options = {}) {
           }
         }
       } catch (error) {
-        return renderFailurePage({
+        return failure({
           title: "Checkout unavailable",
           message: wantsIntro ? "The introductory price could not be applied. Return to Office Resume and choose a plan again." :
             error.message || "Stripe Checkout is unavailable right now.",
@@ -1305,7 +1290,7 @@ export function createApp(store = null, options = {}) {
       }
 
       if (!checkoutURL) {
-        return renderFailurePage({
+        return failure({
           title: "Checkout unavailable",
           message: "Stripe Checkout is not configured for this environment.",
           status: 503,
@@ -1317,13 +1302,13 @@ export function createApp(store = null, options = {}) {
 
     if (request.method === "GET" && path === "/billing/checkout/success") {
       const callbackURL = callbackURLForBillingRefresh();
-      return renderCheckoutSuccessPage({ callbackURL });
+      return renderCheckoutReturnPage({ callbackURL, siteOrigin: resolvedOptions.siteOrigin });
     }
 
     if (request.method === "GET" && path === "/billing/checkout/cancel") {
       const entryToken = (url.searchParams.get("entry") ?? "").trim();
       if (!entryToken) {
-        return renderFailurePage({
+        return failure({
           title: "Checkout canceled",
           message: "Return to Office Resume and choose a plan again.",
           status: 200,
@@ -1341,11 +1326,11 @@ export function createApp(store = null, options = {}) {
           if (closed && reservation.expires_at > nowMillis()) email = reservation.email;
           if (!closed) email = null;
         } catch {
-          return renderFailurePage({ title: "Checkout could not be closed", message: "Return to your Checkout tab or try again shortly.", status: 503 });
+          return failure({ title: "Checkout could not be closed", message: "Return to your Checkout tab or try again shortly.", status: 503 });
         }
       }
       if (!email || reservation?.state === "paid") {
-        return renderFailurePage({ title: "Return to Office Resume", message: "Open Account to check your access or choose a plan again.", status: 200 });
+        return failure({ title: "Return to Office Resume", message: "Open Account to check your access or choose a plan again.", status: 200 });
       }
       const replacementEntry = await resolvedStore.createBillingEntry(email);
       const pricingURL = apiURL("/billing/pricing", url.origin, resolvedOptions);

@@ -30,7 +30,7 @@ final class WordMonitorTests: XCTestCase {
 
     @MainActor
     func testWindowSignalsCoalesceWithoutScanningOtherEditors() async {
-        let events = MonitorEvents(center: NotificationCenter())
+        let events = MonitorEvents(center: NotificationCenter(), runningApplication: { _ in nil })
         defer { events.stop() }
         var wakes = events.stream.makeAsyncIterator()
         _ = await wakes.next()
@@ -42,6 +42,86 @@ final class WordMonitorTests: XCTestCase {
         _ = await wakes.next()
         XCTAssertEqual(events.takePending(), [.word, .excel, .outlook])
         XCTAssertTrue(events.takePending().isEmpty)
+    }
+
+    @MainActor
+    func testWindowOpeningWakesCaptureBeforeDelayedLayoutFlush() async throws {
+        let events = MonitorEvents(center: NotificationCenter(), runningApplication: { _ in nil })
+        defer { events.stop() }
+        var wakes = events.stream.makeAsyncIterator()
+        _ = await wakes.next()
+        _ = events.takePending()
+        let layout = events.notificationHandler(for: .word)
+        let opening = events.notificationHandler(for: .powerpoint)
+        let callback = HostWindowNotifications.callback
+        var observer: AXObserver?
+        XCTAssertEqual(AXObserverCreate(getpid(), callback, &observer), .success)
+        let source = try XCTUnwrap(observer)
+        let element = AXUIElementCreateApplication(getpid())
+        let opened = expectation(description: "Window opening wakes the monitor immediately")
+        withExtendedLifetime((layout, opening)) {
+            callback(source, element, kAXMovedNotification as CFString, Unmanaged.passUnretained(layout).toOpaque())
+            XCTAssertTrue(events.hasPendingLayoutFlush)
+            callback(source, element, kAXWindowCreatedNotification as CFString, Unmanaged.passUnretained(opening).toOpaque())
+            XCTAssertFalse(events.hasPendingLayoutFlush, "The window-created callback must bypass the pending delay")
+        }
+        let reader = Task {
+            _ = await wakes.next()
+            XCTAssertEqual(events.takePending(), [.word, .powerpoint])
+            opened.fulfill()
+        }
+        await fulfillment(of: [opened], timeout: 2)
+        reader.cancel()
+    }
+
+    func testFailedOutlookInspectionLeavesNewWindowObserved() async {
+        let window = AXUIElementCreateApplication(getpid())
+        var observed: [AXUIElement] = []
+        do {
+            _ = try await captureMonitoredOutlook(windows: [window], openedForSetup: false) {
+                observed = $0
+            } capture: {
+                XCTAssertEqual(observed, [window])
+                throw Failure("Outlook inventory failed")
+            }
+            XCTFail("The failed inventory should retain the previous checkpoint")
+        } catch {
+            XCTAssertEqual(observed, [window])
+        }
+    }
+
+    func testReplayRecordsOriginalRecipientWhenLaunchServicesOmitsIt() {
+        let prior = History(boot: "earlier", launch: Date.distantPast, windows: [], running: true)
+        let launch = Date(timeIntervalSinceReferenceDate: 42)
+        for exited in [false, true] {
+            let resumed = prior.recordingReplay(boot: "now", originalLaunch: launch, originalExited: exited) {
+                XCTFail("An existing restore recipient must retain its own receipt")
+                return nil
+            }
+            XCTAssertEqual(resumed.launch, launch)
+            XCTAssertEqual(resumed.running, !exited)
+        }
+    }
+
+    func testBootReplayLooksUpTheNewlyLaunchedRecipient() {
+        let prior = History(boot: "earlier", launch: Date.distantPast, windows: [], running: true)
+        let launch = Date(timeIntervalSinceReferenceDate: 42)
+        let resumed = prior.recordingReplay(boot: "now", originalLaunch: nil, originalExited: false) { launch }
+        XCTAssertEqual(resumed.launch, launch)
+        XCTAssertTrue(resumed.running)
+        let suspended = prior.recordingReplay(boot: "now", originalLaunch: nil, originalExited: false) { nil }
+        XCTAssertEqual(suspended.boot, "now")
+        XCTAssertEqual(suspended.launch, prior.launch)
+        XCTAssertFalse(suspended.running)
+    }
+
+    func testInterruptedEditorReadKeepsConfirmedAdditionsAndPriorWindows() {
+        let old = Window(file: URL(fileURLWithPath: "/fixture/prior.pptx"))
+        let added = Window(file: URL(fileURLWithPath: "/fixture/new.pptx"))
+        let partial = EditorWindowCapture(windows: [added], incomplete: true)
+        XCTAssertEqual(partial.reconciling(with: [old, added, added]).map(\.file), [added.file, old.file, added.file])
+        let complete = EditorWindowCapture(windows: [added], incomplete: false)
+        XCTAssertEqual(complete.reconciling(with: [old]).map(\.file), [added.file])
     }
 
     func testConcurrentCommandCannotEnterTheWordSession() throws {

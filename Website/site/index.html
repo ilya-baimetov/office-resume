@@ -3,15 +3,25 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Office Resume for Mac | Pick up after a restart</title>
-<meta name="description" content="Automatically reopen saved Word, Excel, and PowerPoint files and supported Outlook windows. Try Office Resume for Mac free for 30 days.">
+<title>Office Resume for Mac | Reopen your Office workspace</title>
+<meta name="description" content="Reopen saved Word, Excel, and PowerPoint files and supported Outlook windows on your Mac. Capture your workspace before a planned restart. Free 30-day trial.">
 <link rel="canonical" href="https://officeresume.com/">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <meta property="og:type" content="website">
-<meta property="og:title" content="Office Resume for Mac | Pick up after a restart">
-<meta property="og:description" content="Automatically reopen saved Office files and supported Outlook windows when you relaunch the app.">
-<meta name="twitter:card" content="summary">
-<meta name="twitter:title" content="Office Resume for Mac | Pick up after a restart">
-<meta name="twitter:description" content="Automatically reopen saved Office files and supported Outlook windows when you relaunch the app.">
+<meta property="og:url" content="https://officeresume.com/">
+<meta property="og:title" content="Office Resume for Mac | Reopen your Office workspace">
+<meta property="og:description" content="Reopen saved Office files and supported Outlook windows on your Mac. Capture your workspace before a planned restart.">
+<meta property="og:image" content="https://officeresume.com/og-image.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Office Resume for Mac | Reopen your Office workspace">
+<meta name="twitter:description" content="Reopen saved Office files and supported Outlook windows on your Mac. Capture your workspace before a planned restart.">
+<meta name="twitter:image" content="https://officeresume.com/og-image.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@1,9..144,500;1,9..144,600&family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap">
 <link rel="stylesheet" href="/style.css">
 <script type="application/ld+json">
 {
@@ -19,8 +29,9 @@
   "@type": "SoftwareApplication",
   "name": "Office Resume",
   "applicationCategory": "UtilitiesApplication",
-  "description": "Automatically reopen saved Office files and supported Outlook windows when you relaunch the app.",
+  "description": "Automatically reopen supported Outlook windows and saved Word, Excel, and PowerPoint files when you relaunch the app on macOS.",
   "operatingSystem": "macOS 13 or later",
+  "url": "https://officeresume.com/",
   "offers": [
     { "@type": "Offer", "name": "Monthly subscription", "price": "2.99", "priceCurrency": "USD" },
     { "@type": "Offer", "name": "Annual subscription", "price": "19.99", "priceCurrency": "USD" },
@@ -30,130 +41,717 @@
 </script>
 </head>
 <body>
-<nav aria-label="Main navigation">
-  <a href="/" class="nav-logo">
-    <svg width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
-      <rect x="2" y="4" width="24" height="20" rx="3" stroke="currentColor" stroke-width="1.8"/>
-      <path d="M8 10h12M8 14h8M8 18h10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-      <circle cx="22" cy="8" r="1.5" fill="#e84057"/>
-    </svg>
-    Office Resume
-  </a>
-  <div class="nav-links">
-    <a href="#how-it-works">How it works</a>
-    <a href="#pricing">Pricing</a>
-    <a href="#support">Support</a>
-    <a href="#download" class="nav-cta">Download</a>
-  </div>
-  <details class="nav-mobile">
-    <summary>Menu</summary>
-    <div class="nav-mobile-panel">
+<header class="site-header">
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+  <nav class="site-nav" aria-label="Primary">
+    <a href="/" class="nav-logo">
+      <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <rect x="1" y="1" width="30" height="30" rx="7.5" fill="#0b0c10"/>
+        <rect x="5.5" y="6.5" width="15" height="12" rx="2.5" fill="#e84057"/>
+        <rect x="9.5" y="10.5" width="17" height="14" rx="2.8" fill="#ffffff"/>
+        <path d="M9.5 13.6h17" stroke="#ebe7e4" stroke-width="1"/>
+        <path d="M21.4 18.4a3.7 3.7 0 1 1-1-3.3" stroke="#b92e47" stroke-width="2" stroke-linecap="round"/>
+        <path d="M21.5 13.3l.6 3.1-3-.6 2.4-2.5z" fill="#b92e47"/>
+      </svg>
+      <span>Office Resume</span>
+      <span class="nav-platform">Mac</span>
+    </a>
+
+    <div class="nav-links">
+      <a href="#apps">Apps</a>
       <a href="#how-it-works">How it works</a>
+      <a href="#privacy">Privacy</a>
       <a href="#pricing">Pricing</a>
-      <a href="#support">Support</a>
-      <a href="#download" class="nav-cta">Download</a>
+      <a href="#support">Setup &amp; FAQ</a>
+      <a href="/downloads/Office-Resume.dmg" download class="nav-cta">Download trial</a>
     </div>
-  </details>
-</nav>
 
-<main>
+    <details class="nav-mobile">
+      <summary>
+        <span>Menu</span>
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </summary>
+      <div class="nav-mobile-panel">
+        <a href="#apps">Apps</a>
+        <a href="#how-it-works">How it works</a>
+        <a href="#privacy">Privacy</a>
+        <a href="#pricing">Pricing</a>
+        <a href="#support">Setup &amp; FAQ</a>
+        <a href="/downloads/Office-Resume.dmg" download class="nav-cta">Download free trial</a>
+      </div>
+    </details>
+  </nav>
+</header>
+
+<main id="main-content" tabindex="-1">
   <section class="hero">
-    <h1>Reopen Office. <span class="gradient">Get your work back.</span></h1>
-    <p class="hero-sub">After a restart, return to your Word documents, Excel workbooks, PowerPoint decks and saved Outlook drafts. Office Resume reopens supported windows and restores their positions on your Mac.</p>
-    <div class="hero-actions">
-      <a href="/downloads/Office-Resume.dmg" download class="btn btn-primary">Try free for 30 days</a>
-      <a href="#pricing" class="btn btn-secondary">Compare plans</a>
+    <div class="container">
+      <div class="hero-top">
+        <div class="hero-icon-cluster" aria-label="Office Resume for Outlook, Word, Excel, and PowerPoint">
+          <img class="cluster-primary" src="/icons/office-resume.png" width="34" height="34" alt="Office Resume" decoding="async">
+          <span class="cluster-plus" aria-hidden="true">×</span>
+          <div class="cluster-apps">
+            <img src="/icons/outlook.png" width="32" height="32" alt="Microsoft Outlook" decoding="async">
+            <img src="/icons/word.png" width="32" height="32" alt="Microsoft Word" decoding="async">
+            <img src="/icons/excel.png" width="32" height="32" alt="Microsoft Excel" decoding="async">
+            <img src="/icons/powerpoint.png" width="32" height="32" alt="Microsoft PowerPoint" decoding="async">
+          </div>
+        </div>
+
+        <h1>
+          Reopen Office.<br>
+          <em class="editorial accent-word">Pick up your work.</em>
+        </h1>
+
+        <p class="hero-sub">
+          Reopen saved Word, Excel, and PowerPoint files and supported Outlook windows. Before a planned Mac restart, use Quit Office to capture your workspace.
+        </p>
+
+        <div class="hero-actions">
+          <a href="/downloads/Office-Resume.dmg" download class="btn btn-primary">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M10 3v9.5m0 0l3.5-3.5M10 12.5L6.5 9M4 15.5h12" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            Try free for 30 days
+          </a>
+          <a href="#pricing" class="btn btn-secondary" data-hero-pricing-cta>See pricing — $19.99/year</a>
+        </div>
+
+        <ul class="trust-strip" aria-label="Key guarantees">
+          <li>macOS 13+ · Apple silicon &amp; Intel</li>
+          <li>Apple-notarized .dmg</li>
+          <li>No card for trial</li>
+        </ul>
+      </div>
+
+      <div class="desktop-showcase" data-stage-mode="restored">
+        <div class="stage-switcher-bar">
+          <div class="stage-switcher" role="tablist" aria-label="Compare Mac restart states">
+            <button type="button" class="stage-tab" role="tab" id="tab-working" data-mode="working" aria-selected="false" aria-controls="desktop-stage-panel" tabindex="-1">
+              01 · Active desk
+            </button>
+            <button type="button" class="stage-tab" role="tab" id="tab-without" data-mode="without" aria-selected="false" aria-controls="desktop-stage-panel" tabindex="-1">
+              02 · Normal restart
+            </button>
+            <button type="button" class="stage-tab" role="tab" id="tab-restored" data-mode="restored" aria-selected="true" aria-controls="desktop-stage-panel" tabindex="0">
+              <span class="stage-tab-dot" aria-hidden="true"></span>
+              03 · With Office Resume
+            </button>
+          </div>
+          <span class="stage-live-caption" id="desktop-stage-outcome" data-stage-caption>Restored · 4 windows &amp; positions recovered</span>
+        </div>
+
+        <figure class="mac-screen" id="desktop-stage-panel" role="tabpanel" aria-labelledby="tab-restored" aria-describedby="desktop-stage-outcome" tabindex="0">
+          <div class="mac-topbar" aria-hidden="true">
+            <div class="mac-topbar-left">
+              <span class="mac-apple"></span>
+              <span class="mac-app-name">Outlook</span>
+              <span class="mac-menu-label">File</span>
+              <span class="mac-menu-label">Edit</span>
+              <span class="mac-menu-label">View</span>
+              <span class="mac-menu-label">Window</span>
+            </div>
+            <div class="mac-topbar-right">
+              <span class="menubar-status-pill">
+                <svg viewBox="0 0 22 18" fill="none">
+                  <path d="M2 11V4a2 2 0 0 1 2-2h11" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                  <rect x="5" y="5" width="15" height="11" rx="2" stroke="currentColor" stroke-width="1.6"/>
+                  <path d="M15.6 11.4a3.2 3.2 0 1 1-.8-2.9" stroke="#ff7c8f" stroke-width="1.5" stroke-linecap="round"/>
+                  <path d="M15.6 7.3l.5 2.4-2.3-.5 1.8-1.9z" fill="#ff7c8f"/>
+                </svg>
+              </span>
+              <span>Mon 9:42 AM</span>
+            </div>
+          </div>
+
+          <div class="mac-canvas" aria-hidden="true">
+            <div class="windows-field">
+              <!-- Outlook Draft Window -->
+              <div class="doc-window">
+                <div class="win-chrome">
+                  <div class="win-chrome-left">
+                    <span class="traffic-dots"><i class="dot-r"></i><i class="dot-y"></i><i class="dot-g"></i></span>
+                    <img class="app-icon-sm" src="/icons/outlook.png" width="20" height="20" alt="" decoding="async">
+                    <span class="win-title">Re: Redlines</span>
+                  </div>
+                  <span class="win-coord">Drafts</span>
+                </div>
+                <div class="win-body">
+                  <div class="mini-mail">
+                    <div class="mail-to">To: counsel@acme.co</div>
+                    <div class="mail-draft-line">Updated section 4 terms attached—ready to<span class="mail-cursor"></span></div>
+                  </div>
+                  <div class="win-foot">
+                    <span>Outlook · Editable draft</span>
+                    <span class="win-status" data-win-state="draft">Reopened</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Word Window -->
+              <div class="doc-window">
+                <div class="win-chrome">
+                  <div class="win-chrome-left">
+                    <span class="traffic-dots"><i class="dot-r"></i><i class="dot-y"></i><i class="dot-g"></i></span>
+                    <img class="app-icon-sm" src="/icons/word.png" width="20" height="20" alt="" decoding="async">
+                    <span class="win-title">Q4-Memo.docx</span>
+                  </div>
+                  <span class="win-coord">x:84 y:56</span>
+                </div>
+                <div class="win-body">
+                  <div class="mini-doc-word">
+                    <div class="mini-heading"></div>
+                    <div class="mini-line w-92"></div>
+                    <div class="mini-line w-78"></div>
+                    <div class="mini-line w-54"></div>
+                  </div>
+                  <div class="win-foot">
+                    <span>OneDrive · Saved</span>
+                    <span class="win-status" data-win-state="restored">Restored</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Excel Window -->
+              <div class="doc-window">
+                <div class="win-chrome">
+                  <div class="win-chrome-left">
+                    <span class="traffic-dots"><i class="dot-r"></i><i class="dot-y"></i><i class="dot-g"></i></span>
+                    <img class="app-icon-sm" src="/icons/excel.png" width="20" height="20" alt="" decoding="async">
+                    <span class="win-title">FY27-Model.xlsx</span>
+                  </div>
+                  <span class="win-coord">x:440 y:92</span>
+                </div>
+                <div class="win-body">
+                  <div class="mini-excel">
+                    <span class="xl-cell xl-head">Metric</span>
+                    <span class="xl-cell xl-head">Q3</span>
+                    <span class="xl-cell xl-head">Q4</span>
+                    <span class="xl-cell">ARR</span>
+                    <span class="xl-cell">$4.1M</span>
+                    <span class="xl-cell xl-hi">$4.8M</span>
+                    <span class="xl-cell">Margin</span>
+                    <span class="xl-cell">76%</span>
+                    <span class="xl-cell xl-hi">+4.2%</span>
+                  </div>
+                  <div class="win-foot">
+                    <span>Local · 3 sheets</span>
+                    <span class="win-status" data-win-state="restored">Restored</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- PowerPoint Window -->
+              <div class="doc-window">
+                <div class="win-chrome">
+                  <div class="win-chrome-left">
+                    <span class="traffic-dots"><i class="dot-r"></i><i class="dot-y"></i><i class="dot-g"></i></span>
+                    <img class="app-icon-sm" src="/icons/powerpoint.png" width="20" height="20" alt="" decoding="async">
+                    <span class="win-title">Board-Deck.pptx</span>
+                  </div>
+                  <span class="win-coord">x:142 y:248</span>
+                </div>
+                <div class="win-body">
+                  <div class="mini-ppt">
+                    <div class="ppt-rail">
+                      <span class="ppt-thumb"></span>
+                      <span class="ppt-thumb is-cur"></span>
+                      <span class="ppt-thumb"></span>
+                    </div>
+                    <div class="ppt-slide">
+                      <div class="ppt-slide-bars">
+                        <span class="ppt-bar-red"></span>
+                        <span class="ppt-bar-w"></span>
+                        <span class="ppt-bar-m"></span>
+                      </div>
+                      <span class="ppt-ring"></span>
+                    </div>
+                  </div>
+                  <div class="win-foot">
+                    <span>Slide 14 of 18</span>
+                    <span class="win-status" data-win-state="restored">Restored</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Empty State Overlay for "Normal Mac Restart" tab -->
+              <div class="empty-overlay">
+                <div class="empty-card">
+                  <span class="empty-kicker">Without Office Resume</span>
+                  <h3>An empty Office desk.</h3>
+                  <p>In this example, the apps reopen and the four windows from the previous session are missing.</p>
+                </div>
+              </div>
+            </div>
+
+            <!-- Floating Native macOS Menu Bar Popover -->
+            <div class="mac-popover">
+              <div class="pop-row">
+                <span>Accessibility</span>
+                <span class="pop-ok">OK</span>
+              </div>
+              <div class="pop-row">
+                <span>Open at Login</span>
+                <span class="pop-muted">On</span>
+              </div>
+              <div class="pop-row">
+                <span>Check for Updates…</span>
+              </div>
+              <div class="pop-row">
+                <span>Access · <span class="pop-ok">Trial</span></span>
+                <span class="pop-pill">Account…</span>
+              </div>
+              <div class="pop-sep"></div>
+              <div class="pop-cmd" data-cmd="quit">
+                <span>Quit Office</span>
+                <span class="pop-cmd-hint">Checkpoint</span>
+              </div>
+              <div class="pop-cmd" data-cmd="resume">
+                <span>Resume Office</span>
+                <span class="pop-cmd-hint">Restore</span>
+              </div>
+              <div class="pop-sep"></div>
+              <div class="pop-row">
+                <span class="pop-muted">Report a Problem…</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="mac-dock-wrap" aria-hidden="true">
+            <div class="mac-dock">
+              <span class="dock-item">
+                <img src="/icons/outlook.png" width="38" height="38" alt="" decoding="async">
+                <span class="dock-dot"></span>
+              </span>
+              <span class="dock-item">
+                <img src="/icons/word.png" width="38" height="38" alt="" decoding="async">
+                <span class="dock-dot"></span>
+              </span>
+              <span class="dock-item">
+                <img src="/icons/excel.png" width="38" height="38" alt="" decoding="async">
+                <span class="dock-dot"></span>
+              </span>
+              <span class="dock-item">
+                <img src="/icons/powerpoint.png" width="38" height="38" alt="" decoding="async">
+                <span class="dock-dot"></span>
+              </span>
+              <span class="dock-sep"></span>
+              <span class="dock-item">
+                <img src="/icons/office-resume.png" width="38" height="38" alt="" decoding="async">
+                <span class="dock-dot"></span>
+              </span>
+            </div>
+          </div>
+        </figure>
+      </div>
     </div>
   </section>
 
-  <section id="how-it-works">
-    <div class="section-inner">
-      <h2 class="section-title">How recovery works</h2>
-      <div class="features-grid">
-        <div class="grid-card">
-          <h3>Automatic window restore</h3>
-          <p>Reopen Word, Excel, or PowerPoint to bring back the saved documents you had open, including files on your connected OneDrive.</p>
+  <section class="band band-dark band-apps" id="apps">
+    <div class="container">
+      <div class="section-head">
+        <span class="eyebrow">§01 / Supported Suite</span>
+        <h2 class="section-title">Built for the four apps where your work actually lives.</h2>
+        <p class="section-desc">
+          Native macOS automation tailored to Microsoft Office for Mac—no macro templates, no Dock clutter, no rebuilding your workspace by hand.
+        </p>
+      </div>
+
+      <div class="apps-bento">
+        <article class="app-feature-card is-outlook">
+          <img class="app-icon-lg" src="/icons/outlook.png" width="52" height="52" alt="" loading="lazy" decoding="async">
+          <h3>Outlook</h3>
+          <p>Restores supported views and attempts to reopen unfinished messages saved in Drafts.</p>
+        </article>
+
+        <article class="app-feature-card is-word">
+          <img class="app-icon-lg" src="/icons/word.png" width="52" height="52" alt="" loading="lazy" decoding="async">
+          <h3>Word</h3>
+          <p>Reopens saved local and connected OneDrive documents and uses their recorded window positions when available.</p>
+        </article>
+
+        <article class="app-feature-card is-excel">
+          <img class="app-icon-lg" src="/icons/excel.png" width="52" height="52" alt="" loading="lazy" decoding="async">
+          <h3>Excel</h3>
+          <p>Reopens saved workbooks when you relaunch Excel or resume a captured session.</p>
+        </article>
+
+        <article class="app-feature-card is-ppt">
+          <img class="app-icon-lg" src="/icons/powerpoint.png" width="52" height="52" alt="" loading="lazy" decoding="async">
+          <h3>PowerPoint</h3>
+          <p>Reopens saved presentations from your previous PowerPoint session.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="band band-soft" id="how-it-works">
+    <div class="container">
+      <div class="section-head">
+        <span class="eyebrow">§02 / Two Ways It Works</span>
+        <h2 class="section-title">Automatic every day. <em class="editorial">Deliberate</em> on update day.</h2>
+        <p class="section-desc">
+          Let Office Resume watch silently in your menu bar for everyday app relaunches, or capture a coordinated checkpoint before installing updates.
+        </p>
+      </div>
+
+      <div class="modes-grid">
+        <article class="mode-card is-light">
+          <div class="mode-pill-row">
+            <span class="mode-tag">Mode A · Background Watch</span>
+          </div>
+          <div class="mode-visual-strip" aria-hidden="true">
+            <img class="app-icon-sm" src="/icons/outlook.png" width="20" height="20" alt="" loading="lazy" decoding="async">
+            <img class="app-icon-sm" src="/icons/word.png" width="20" height="20" alt="" loading="lazy" decoding="async">
+            <img class="app-icon-sm" src="/icons/excel.png" width="20" height="20" alt="" loading="lazy" decoding="async">
+            <img class="app-icon-sm" src="/icons/powerpoint.png" width="20" height="20" alt="" loading="lazy" decoding="async">
+            <span class="cmd-arrow">→</span>
+            <span>Reopen app normally</span>
+            <span class="cmd-arrow">→</span>
+            <span>Windows restored</span>
+          </div>
+          <h3>Everyday relaunches</h3>
+          <p class="mode-lead">Quit and reopen any Office app like usual—no extra commands required.</p>
+          <ol class="mode-steps">
+            <li><span class="step-idx">01</span><span>Observes open saved-file windows locally through macOS Accessibility.</span></li>
+            <li><span class="step-idx">02</span><span>Relaunch Outlook, Word, Excel, or PowerPoint whenever you need.</span></li>
+            <li><span class="step-idx">03</span><span>Supported Outlook windows plus saved local and OneDrive files come right back.</span></li>
+          </ol>
+        </article>
+
+        <article class="mode-card is-dark">
+          <div class="mode-pill-row">
+            <span class="mode-tag">Mode B · Planned Restart</span>
+          </div>
+          <div class="mode-visual-strip" aria-hidden="true">
+            <span class="cmd-chip">Quit Office</span>
+            <span class="cmd-arrow">→</span>
+            <span>Update &amp; Restart Mac</span>
+            <span class="cmd-arrow">→</span>
+            <span class="cmd-chip is-red">Resume Office</span>
+          </div>
+          <h3>Updates &amp; Mac restarts</h3>
+          <p class="mode-lead">Save edits and reopen all four apps together with two menu clicks.</p>
+          <ol class="mode-steps">
+            <li><span class="step-idx">01</span><span>Click <strong>Quit Office</strong> to verify Outlook Drafts, save edits to supported named files, and capture untitled work where possible.</span></li>
+            <li><span class="step-idx">02</span><span>Run macOS or Microsoft Office updates and restart your Mac cleanly.</span></li>
+            <li><span class="step-idx">03</span><span>Click <strong>Resume Office</strong> to reopen the supported windows and saved files you captured.</span></li>
+          </ol>
+          <p class="mode-footnote">Designed for planned restarts. Recovery of untitled work or recovery after a crash is best effort.</p>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="band band-light" id="privacy">
+    <div class="container">
+      <div class="section-head">
+        <span class="eyebrow">§03 / Private by Design</span>
+        <h2 class="section-title">Office Resume keeps recovery files on your Mac.</h2>
+        <p class="section-desc">
+          Office Resume stores window positions and recovery files in your Mac user account. Your mail provider can still sync Outlook drafts, and OneDrive can still sync Office files.
+        </p>
+      </div>
+
+      <div class="privacy-showcase">
+        <div class="vault-card">
+          <div class="vault-head">
+            <span>OFFICE RESUME RECOVERY DATA</span>
+            <code class="vault-path">~/.OfficeResume</code>
+          </div>
+
+          <div class="vault-rows">
+            <div class="vault-row">
+              <img src="/icons/outlook.png" width="34" height="34" alt="" loading="lazy" decoding="async">
+              <div class="vault-redacted">
+                <span class="vault-label">Outlook window and draft references</span>
+                <div class="blur-bars" aria-hidden="true"><span style="width:62%"></span><span style="width:18%"></span></div>
+              </div>
+              <span class="lock-pill">
+                <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.6"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" stroke-width="1.6"/></svg>
+                Stored locally
+              </span>
+            </div>
+
+            <div class="vault-row">
+              <img src="/icons/word.png" width="34" height="34" alt="" loading="lazy" decoding="async">
+              <div class="vault-redacted">
+                <span class="vault-label">Word document paths</span>
+                <div class="blur-bars" aria-hidden="true"><span style="width:46%"></span><span style="width:28%"></span></div>
+              </div>
+              <span class="lock-pill">
+                <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.6"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" stroke-width="1.6"/></svg>
+                On-device
+              </span>
+            </div>
+
+            <div class="vault-row">
+              <img src="/icons/excel.png" width="34" height="34" alt="" loading="lazy" decoding="async">
+              <div class="vault-redacted">
+                <span class="vault-label">Excel workbook paths and window positions</span>
+                <div class="blur-bars" aria-hidden="true"><span style="width:58%"></span><span style="width:22%"></span></div>
+              </div>
+              <span class="lock-pill">
+                <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.6"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" stroke-width="1.6"/></svg>
+                On-device
+              </span>
+            </div>
+
+            <div class="vault-row">
+              <img src="/icons/powerpoint.png" width="34" height="34" alt="" loading="lazy" decoding="async">
+              <div class="vault-redacted">
+                <span class="vault-label">PowerPoint file paths and window positions</span>
+                <div class="blur-bars" aria-hidden="true"><span style="width:42%"></span><span style="width:36%"></span></div>
+              </div>
+              <span class="lock-pill">
+                <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="3" y="7" width="10" height="7" rx="1.8" stroke="currentColor" stroke-width="1.6"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" stroke="currentColor" stroke-width="1.6"/></svg>
+                On-device
+              </span>
+            </div>
+          </div>
+
+          <div class="vault-badges">
+            <span class="hw-badge">Apple-notarized universal binary</span>
+            <span class="hw-badge">1-click clean uninstaller in Setup</span>
+          </div>
         </div>
-        <div class="grid-card">
-          <h3>Outlook drafts</h3>
-          <p>Office Resume brings back supported Outlook windows and tries to reopen unfinished messages for editing once Outlook has saved them in Drafts.</p>
-        </div>
-        <div class="grid-card">
-          <h3>Planned updates and restarts</h3>
-          <p>Use <strong>Quit Office</strong> to save edits to supported files and capture untitled work where possible. After the update, choose <strong>Resume Office</strong>. Recovery after a crash is best effort.</p>
+
+        <div class="zero-upload-card">
+          <div>
+            <span class="eyebrow">Zero-Content Boundary</span>
+            <div class="zero-stat">0 <span>bytes</span></div>
+            <p class="zero-sub">of document and draft content are sent to the Office Resume account service, including when you send a problem report.</p>
+          </div>
+
+          <ul class="boundary-list">
+            <li><span class="mark-no" aria-hidden="true">✕</span><span>Reports exclude document and mail content</span></li>
+            <li><span class="mark-no" aria-hidden="true">✕</span><span>No filenames or local paths in diagnostics</span></li>
+            <li><span class="mark-yes" aria-hidden="true">✓</span><span>The service records account and billing details, download and installation IDs, and installed builds.</span></li>
+            <li><span class="mark-yes" aria-hidden="true">✓</span><span>You can preview diagnostics and choose whether to send a report.</span></li>
+          </ul>
+
+          <a class="zero-link" href="/privacy">Read the full privacy notice →</a>
         </div>
       </div>
     </div>
   </section>
 
-  <section id="pricing">
-    <div class="section-inner pricing-section">
-      <h2 class="section-title">Plans and pricing</h2>
-      <p class="section-desc">Verify your email in Office Resume to start a 30-day free trial. No card required. When the trial ends, you decide whether to buy.</p>
+  <section class="band band-soft" id="pricing">
+    <div class="container">
+      <div class="section-head">
+        <span class="eyebrow" data-pricing-eyebrow>§04 / Pricing</span>
+        <h2 class="section-title">30 days free. <em class="editorial">Decide later.</em></h2>
+        <p class="section-desc">
+          Verify your email in Office Resume to start a full 30-day trial—no card required. Upgrade in the app only if it earns a spot in your menu bar.
+        </p>
+      </div>
+
       <div class="pricing-grid">
-        <article class="grid-card plan-card" data-plan="monthly">
+        <article class="plan-card" data-plan="monthly">
+          <div class="plan-meta-row">
+            <span class="plan-index">Plan 01 · Flexible</span>
+          </div>
           <h3>Monthly</h3>
-          <div class="standard-price"><p><strong class="plan-price">$2.99</strong> / month</p></div>
-          <div class="launch-price" hidden>
-            <p><strong class="plan-price">$0.99</strong> / month</p>
-            <p>First 12 months, then $2.99/month.</p>
+          <div class="price-box">
+            <div class="standard-price">
+              <p class="price-line"><strong class="plan-price">$2.99</strong> <span>/ month</span></p>
+              <p class="price-sub">Billed monthly. Cancel anytime.</p>
+            </div>
+            <div class="launch-price" hidden>
+              <p class="price-line">
+                <strong class="plan-price">$0.99</strong>
+                <span>/ month</span>
+                <s class="price-was">$2.99</s>
+              </p>
+              <p class="price-sub">First 12 months, then $2.99/month.</p>
+            </div>
           </div>
-          <p class="plan-coverage">Includes updates while subscribed. Renews monthly until canceled.</p>
-          <p class="plan-availability" hidden></p>
+          <p class="plan-coverage">Includes updates while subscribed. Renews monthly until canceled via Stripe.</p>
+          <p class="plan-availability">100 launch discounts · check in app</p>
+          <a href="/downloads/Office-Resume.dmg" download class="btn btn-secondary btn-block">Start 30-day free trial</a>
         </article>
-        <article class="grid-card plan-card" data-plan="yearly">
+
+        <article class="plan-card is-featured" data-plan="yearly">
+          <div class="plan-meta-row">
+            <span class="plan-index">Plan 02 · Yearly</span>
+            <span class="plan-badge" data-annual-badge hidden>Save 44%</span>
+          </div>
           <h3>Annual</h3>
-          <div class="standard-price"><p><strong class="plan-price">$19.99</strong> / year</p></div>
-          <div class="launch-price" hidden>
-            <p><strong class="plan-price">$9.99</strong> / first year</p>
-            <p>Then $19.99/year.</p>
+          <div class="price-box">
+            <div class="standard-price">
+              <p class="price-line"><strong class="plan-price">$19.99</strong> <span>/ year</span></p>
+              <p class="price-sub">About $1.67/month, billed yearly.</p>
+            </div>
+            <div class="launch-price" hidden>
+              <p class="price-line">
+                <strong class="plan-price">$9.99</strong>
+                <span>/ first year</span>
+                <s class="price-was">$19.99</s>
+              </p>
+              <p class="price-sub">Then $19.99/year. Cancel anytime.</p>
+            </div>
           </div>
-          <p class="plan-coverage">Includes updates while subscribed. Renews annually until canceled.</p>
-          <p class="plan-availability" hidden></p>
+          <p class="plan-coverage">Includes continuous updates while subscribed. Renews annually until canceled.</p>
+          <p class="plan-availability">100 launch discounts · check in app</p>
+          <a href="/downloads/Office-Resume.dmg" download class="btn btn-crimson btn-block">Download &amp; try free</a>
         </article>
-        <article class="grid-card plan-card" data-plan="lifetime">
-          <h3>Lifetime</h3>
-          <div class="standard-price"><p><strong class="plan-price">$29.99</strong> once</p></div>
-          <div class="launch-price" hidden>
-            <p><strong class="plan-price">$19.99</strong> once</p>
-            <p>Regular price $29.99.</p>
+
+        <article class="plan-card" data-plan="lifetime">
+          <div class="plan-meta-row">
+            <span class="plan-index">Plan 03 · Own it</span>
+            <span class="plan-badge">One-time</span>
           </div>
-          <p class="plan-coverage">Keep using releases published through your first year. Update coverage ends after one year with no automatic charge.</p>
-          <p class="plan-availability" hidden></p>
+          <h3>Lifetime</h3>
+          <div class="price-box">
+            <div class="standard-price">
+              <p class="price-line"><strong class="plan-price">$29.99</strong> <span>once</span></p>
+              <p class="price-sub">Pay once. No automatic renewal.</p>
+            </div>
+            <div class="launch-price" hidden>
+              <p class="price-line">
+                <strong class="plan-price">$19.99</strong>
+                <span>once</span>
+                <s class="price-was">$29.99</s>
+              </p>
+              <p class="price-sub">Launch price — save $10 off $29.99.</p>
+            </div>
+          </div>
+          <p class="plan-coverage">Keep using releases published through your first year forever. Update coverage ends after one year with no automatic charge.</p>
+          <p class="plan-availability">100 launch discounts · check in app</p>
+          <a href="/downloads/Office-Resume.dmg" download class="btn btn-secondary btn-block">Start 30-day free trial</a>
         </article>
       </div>
-      <p class="pricing-note">Prices in USD. Each plan has 100 launch discounts, with one per person across all plans. Open <strong>Account</strong> in the app to see your price and buy. <a href="/terms">Purchase terms</a></p>
+
+      <p class="pricing-note">
+        Prices in USD. Each plan has 100 introductory launch discounts (one launch discount per person across all plans). Open <strong>Account</strong> in the Office Resume menu bar icon to see your price and check out with Stripe. <a href="/terms">Read purchase terms</a>.
+      </p>
     </div>
   </section>
 
-  <section class="cta-section" id="download">
-    <h2>Download Office Resume</h2>
-    <p>Requires macOS 13 or later and Microsoft Office for Mac. Supports Apple silicon and Intel.</p>
-    <div class="download-buttons">
-      <a class="btn btn-primary" href="/downloads/Office-Resume.dmg" download>Download Office Resume.dmg</a>
+  <section class="band band-light" id="support">
+    <div class="container">
+      <div class="section-head">
+        <span class="eyebrow">§05 / Setup &amp; FAQ</span>
+        <h2 class="section-title">Up and running in 60 seconds.</h2>
+        <p class="section-desc">
+          Install into Applications, approve macOS permissions once, and verify your email.
+        </p>
+      </div>
+
+      <div class="support-grid">
+        <ol class="setup-list">
+          <li class="setup-step">
+            <span class="setup-num" aria-hidden="true">01</span>
+            <div>
+              <h3>Run Office Resume Setup</h3>
+              <p>Open <strong>OfficeResume.dmg</strong> and double-click <strong>Office Resume Setup</strong> to install cleanly into <code>~/Applications</code>.</p>
+            </div>
+          </li>
+          <li class="setup-step">
+            <span class="setup-num" aria-hidden="true">02</span>
+            <div>
+              <h3>Approve Accessibility &amp; Automation</h3>
+              <p>Leave <strong>Review permissions after installation</strong> checked to enable Accessibility in System Settings and Automation for your Office apps.</p>
+            </div>
+          </li>
+          <li class="setup-step">
+            <span class="setup-num" aria-hidden="true">03</span>
+            <div>
+              <h3>Verify email to start your trial</h3>
+              <p>Click the Office Resume icon in your menu bar, choose <strong>Sign In…</strong> on the <strong>Access</strong> row, and confirm the link sent to your inbox.</p>
+            </div>
+          </li>
+        </ol>
+
+        <div>
+          <div class="faq-list">
+            <details class="faq-item" open>
+              <summary>Why does Office Resume ask for Accessibility &amp; Automation?</summary>
+              <div class="faq-answer">
+                Accessibility lets Office Resume observe open Office window positions locally. Automation lets it ask Outlook, Word, Excel, and PowerPoint to save named edits and reopen your windows cleanly.
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>What happens after a crash vs. a planned restart?</summary>
+              <div class="faq-answer">
+                Everyday relaunches restore supported Outlook windows and previously open saved files. Before updates, use <strong>Quit Office</strong> and <strong>Resume Office</strong> to save named edits and capture untitled work where possible. Crash and untitled recovery is best effort.
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>Does Office Resume work with OneDrive files?</summary>
+              <div class="faq-answer">
+                Yes. When Word, Excel, or PowerPoint reopens, Office Resume brings back saved documents on your connected OneDrive alongside local files.
+              </div>
+            </details>
+
+            <details class="faq-item">
+              <summary>How do I uninstall Office Resume cleanly?</summary>
+              <div class="faq-answer">
+                Re-run <strong>Office Resume Setup</strong> from the disk image and choose <strong>Remove Office Resume…</strong> to delete local recovery files, unregister Open at Login, and reset macOS privacy permissions.
+              </div>
+            </details>
+          </div>
+
+          <p class="support-contact">
+            Questions? Email <a href="mailto:contact@officeresume.com">contact@officeresume.com</a> or use <strong>Report a Problem…</strong> in the app. Billing help: <a href="mailto:billing@officeresume.com">billing@officeresume.com</a>.
+          </p>
+        </div>
+      </div>
     </div>
   </section>
 
-  <section id="support">
-    <div class="section-inner">
-      <h2 class="section-title">Set up Office Resume</h2>
-      <ol class="setup-steps">
-        <li>Open the downloaded disk image and run <strong>Office Resume Setup</strong>.</li>
-        <li>Keep <strong>Review permissions after installation</strong> selected. Approve Accessibility in System Settings and allow Automation for the Office apps you want to manage.</li>
-        <li>In the Office Resume menu, click <strong>Sign In…</strong> on the <strong>Access</strong> row and confirm your email.</li>
-      </ol>
-      <p class="support-contact">Need help? Email <a href="mailto:contact@officeresume.com">contact@officeresume.com</a>. For billing, email <a href="mailto:billing@officeresume.com">billing@officeresume.com</a>.</p>
+  <section class="band band-dark cta-band" id="download">
+    <div class="container cta-center">
+      <div class="cta-icons" aria-hidden="true">
+        <img src="/icons/outlook.png" width="40" height="40" alt="" loading="lazy" decoding="async">
+        <img src="/icons/word.png" width="40" height="40" alt="" loading="lazy" decoding="async">
+        <img src="/icons/excel.png" width="40" height="40" alt="" loading="lazy" decoding="async">
+        <img src="/icons/powerpoint.png" width="40" height="40" alt="" loading="lazy" decoding="async">
+      </div>
+      <h2 class="section-title">Pick up your Office work after a planned restart.</h2>
+      <p class="cta-meta">Requires macOS 13 or later &amp; Microsoft Office for Mac · Apple silicon &amp; Intel · 30-day free trial</p>
+      <a class="btn btn-primary" href="/downloads/Office-Resume.dmg" download>
+        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M10 3v9.5m0 0l3.5-3.5M10 12.5L6.5 9M4 15.5h12" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        Download OfficeResume.dmg
+      </a>
     </div>
   </section>
 </main>
 
 <footer>
-  <div class="footer-links">
-    <a href="#support">Support</a>
-    <a href="/privacy">Privacy</a>
-    <a href="/terms">Purchase terms</a>
+  <div class="footer-inner">
+    <div class="footer-top">
+      <a href="/" class="footer-brand">
+        <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <rect x="1" y="1" width="30" height="30" rx="7.5" fill="#181818" stroke="#2d2d2d" stroke-width="1"/>
+          <rect x="5.5" y="6.5" width="15" height="12" rx="2.5" fill="#e84057"/>
+          <rect x="9.5" y="10.5" width="17" height="14" rx="2.8" fill="#ffffff"/>
+          <path d="M21.4 18.4a3.7 3.7 0 1 1-1-3.3" stroke="#b92e47" stroke-width="2" stroke-linecap="round"/>
+          <path d="M21.5 13.3l.6 3.1-3-.6 2.4-2.5z" fill="#b92e47"/>
+        </svg>
+        <span>Office Resume</span>
+      </a>
+      <div class="footer-links">
+        <a href="#apps">Apps</a>
+        <a href="#how-it-works">How it works</a>
+        <a href="#privacy">Privacy</a>
+        <a href="#pricing">Pricing</a>
+        <a href="#support">Support</a>
+        <a href="/privacy">Privacy notice</a>
+        <a href="/terms">Purchase terms</a>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>&copy; 2026 Office Resume</span>
+      <span>contact@officeresume.com · billing@officeresume.com</span>
+    </div>
   </div>
-  <p>&copy; 2026 Office Resume</p>
 </footer>
 <script src="/launch-offers.js" defer></script>
 </body>

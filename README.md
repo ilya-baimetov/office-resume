@@ -65,7 +65,7 @@ The runtime stores monitor state in `~/.OfficeResume/Monitor/`. Use **Open at Lo
 
 ## Earlier Word prototype and compatible checkpoints
 
-**Resume Office** can read a legacy Word checkpoint in `~/.OfficeResume/Word/` when there is no newer planned session. The table and experiments below describe that earlier implementation. Its VBA source and macro template are archived in `AddIn/Reference/`. The shipping app runs without them.
+**Resume Office** can read a legacy Word checkpoint in `~/.OfficeResume/Word/` when there is no newer planned session. The table and experiments below describe that earlier implementation. The shipping app runs without VBA or macro templates.
 
 | Captured item | Resume behavior |
 | --- | --- |
@@ -101,18 +101,6 @@ The former Word integration on Word 16.119 and macOS 27.2.1 produced these resul
 The release monitor observed a newly opened Word window in 0.53 seconds in a disposable native run. An idle reconciliation for PowerPoint occurred after 60.6 seconds. These are individual observations. Event delivery still depends on the host and its Accessibility support.
 
 Run `uv run scripts/verify-word-session.py untitled-copy` with Word’s document windows closed to repeat the VBA-free capture experiment. Copying the main formatted range retained bold text and omitted a primary header. Copying that header separately produced a DOCX that restored as a distinct dirty, pathless document with the original template, bold body and header. Its first ⌘S opened a Save dialog. This fixture covers one section with one header. Fidelity for other document parts and protection against edits between capture and close remain open. A separate native quit experiment sent a noninteractive Apple event requesting Word’s normal save decision with one dirty disposable document. Word still displayed a Save/Cancel sheet. Cancelling returned error −128 and preserved the live edit. That experiment established why the current adapter saves individual documents before requesting normal host exit.
-
-## Test editable recovery copies
-
-Use Python 3.11 or later and a TLS certificate trusted by Office on this Mac for `localhost`. Run the service with its certificate and private key. It listens on IPv4 loopback and stores documents under `~/.OfficeResume/Documents/`. The generated manifest contains a local pairing token. Keep that manifest private.
-
-```sh
-python3 AddIn/serve.py --cert /path/to/localhost.crt --key /path/to/localhost.key
-```
-
-The historical Office.js task-pane test required sideloading an Office manifest. The profile-only installation omits that step. The service generates its private manifest inside the profile.
-
-Each open pane session gets its own folder. Successful exports run about a minute apart and retain the latest and previous distinct packages. Closing the pane stops capture. The prototype accepts packages up to 128 MiB and keeps completed session folders until the user removes them. The Office JavaScript runtime loads from Microsoft's hosting service. Document uploads go to the paired local service. Microsoft documents whole-document export for all three Mac editors and identifies limitations such as Excel VBA signatures. [Document API](https://learn.microsoft.com/en-us/javascript/api/office/office.document?view=office-js) · [File type details](https://learn.microsoft.com/en-us/javascript/api/office/office.filetype)
 
 ## Test Outlook
 
