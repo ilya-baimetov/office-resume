@@ -2,11 +2,17 @@
   "name": "office-resume",
   "main": "./worker.js",
   "compatibility_date": "2026-03-18",
+  "preview_urls": false,
   "d1_databases": [
     {
       "binding": "ENTITLEMENTS_DB",
-      "database_name": "office-resume-entitlements",
-      "database_id": "3526511a-8503-4e98-ab68-313c40db0c22"
+      "database_name": "office-resume-entitlements-v2",
+      "database_id": "6032189e-e013-40f8-ad28-f3fb94772dc7"
+    },
+    {
+      "binding": "STAGING_DB",
+      "database_name": "office-resume-entitlements-staging",
+      "database_id": "28fa46fc-8ab0-4cdc-a5c9-c8dbe19749bd"
     }
   ],
   "assets": {
@@ -32,6 +38,7 @@
     "NOTION_DOWNLOADS": "42fb73b9-298a-812d-aaac-000b19615f59",
     "NOTION_INSTALLS": "42fb73b9-298a-815b-a3bd-000bb4236336",
     "NOTION_FREE_USERS": "42fb73b9-298a-8147-a0fd-000be2b378da",
+    "NOTION_FREE_USERS_ACCEPT_AFTER": "2026-12-08T09:04:12Z",
     "NOTION_USERS": "42fb73b9-298a-815e-a2fd-000b78af0876",
     "NOTION_INCIDENTS": "42fb73b9-298a-81f9-8961-000b389ac343",
     "RESEND_FROM_EMAIL": "Office Resume <no-reply@notify.officeresume.com>",
@@ -42,5 +49,27 @@
     "STRIPE_LAUNCH_COUPON_YEARLY": "or-launch-v2-yearly",
     "STRIPE_LAUNCH_PRICE_LIFETIME": "price_1UkDlrJJ8IKXbjFWeC9x03vw",
     "STRIPE_LAUNCH_COUPON_LIFETIME": "or-launch-v2-lifetime"
+  },
+  "previews": {
+    "d1_databases": [
+      {
+        "binding": "ENTITLEMENTS_DB",
+        "database_name": "office-resume-entitlements-staging",
+        "database_id": "28fa46fc-8ab0-4cdc-a5c9-c8dbe19749bd"
+      }
+    ],
+    "vars": {
+      "SITE_ORIGIN": "https://staging.previews.officeresume.com",
+      "STRIPE_BILLING_RETURN_URL": "https://staging.previews.officeresume.com/",
+      "RESEND_FROM_EMAIL": "Office Resume <no-reply@notify.officeresume.com>",
+      "STAGING_OWNER_ONLY": "true",
+      "STRIPE_TEST_MODE_ONLY": "true",
+      "STRIPE_LAUNCH_PRICE_MONTHLY": "price_1UkIanJNFy30U0rKiMVUbes3",
+      "STRIPE_LAUNCH_COUPON_MONTHLY": "or-staging-launch-monthly",
+      "STRIPE_LAUNCH_PRICE_YEARLY": "price_1UkIcXJNFy30U0rKRIxHS2fn",
+      "STRIPE_LAUNCH_COUPON_YEARLY": "or-staging-launch-yearly",
+      "STRIPE_LAUNCH_PRICE_LIFETIME": "price_1UkIcfJNFy30U0rKwZIUDQQZ",
+      "STRIPE_LAUNCH_COUPON_LIFETIME": "or-staging-launch-lifetime"
+    }
   }
 }

@@ -1,4 +1,4 @@
-import { LaunchCheckouts, launchCatalog, plans, subscriptionFields } from "./launch-checkouts.js";
+import { LaunchCheckouts, launchCatalog, plans, stripeKeyFromEnvironment, subscriptionFields } from "./launch-checkouts.js";
 import { createDeviceRoutes, DeviceLoginStore, digest } from "./device-login.js";
 import { isDownloadID, markDownloadInstalled, recordInstallations } from "./downloads.js";
 import { createAdminRoutes, isAdminPath } from "./admin.js";
@@ -578,7 +578,7 @@ export function createApp(store = null, options = {}) {
     callbackScheme: options.callbackScheme ?? options.env?.DIRECT_APP_CALLBACK_SCHEME ?? "officeresume-direct",
     callbackHost: options.callbackHost ?? options.env?.DIRECT_VERIFY_REDIRECT_HOST ?? "auth",
     callbackPath: options.callbackPath ?? options.env?.DIRECT_VERIFY_REDIRECT_PATH ?? "/complete",
-    stripeSecretKey: options.stripeSecretKey ?? options.env?.STRIPE_SECRET_KEY ?? "",
+    stripeSecretKey: stripeKeyFromEnvironment(options.env, options.stripeSecretKey),
     stripePortalConfiguration: options.env?.STRIPE_PORTAL_CONFIGURATION ?? "",
     stripeBillingReturnURL: options.stripeBillingReturnURL ?? options.env?.STRIPE_BILLING_RETURN_URL ?? "",
     stripePriceMonthly: options.stripePriceMonthly ?? options.env?.STRIPE_PRICE_MONTHLY ?? "",
@@ -597,6 +597,8 @@ export function createApp(store = null, options = {}) {
   let deviceStore;
   let adminRoutes;
   const hasComplimentary = email => resolvedStore.d1 ? resolvedStore.complimentary(email) : freePassEmails.has(email);
+  const canSignIn = async email => options.env?.STAGING_OWNER_ONLY !== "true" ||
+    Boolean(await resolvedStore.d1?.prepare("SELECT 1 FROM accounts WHERE email = ? AND is_admin = 1").bind(email).first());
 
   async function ensureSession(request) {
     const sessionToken = parseBearerToken(request);
@@ -623,7 +625,7 @@ export function createApp(store = null, options = {}) {
     if (isAdminPath(path)) {
       const settings = options.env ?? env;
       adminRoutes ??= createAdminRoutes({
-        db: resolvedStore.d1, origin: options.adminOrigin ?? "https://officeresume.com",
+        db: resolvedStore.d1, origin: options.adminOrigin ?? settings.SITE_ORIGIN ?? "https://officeresume.com",
         clientID: settings.ADMIN_GOOGLE_CLIENT_ID, clientSecret: settings.ADMIN_GOOGLE_CLIENT_SECRET,
         helpers: { nowMillis, fetchImpl, escapeHTML, normalize, parseRequestBody, randomToken, timingSafeEqual, digest },
       });
@@ -681,6 +683,7 @@ export function createApp(store = null, options = {}) {
       deviceRoutes ??= createDeviceRoutes({
         store: () => resolvedStore,
         devices: deviceStore,
+        canSignIn,
         options: resolvedOptions,
         helpers: { json: jsonResponse, html: htmlResponse, body: parseRequestBody,
           send: message => sendMagicLinkEmail({ ...message, deviceSignIn: true }), random: randomToken, url: apiURL },
@@ -700,6 +703,7 @@ export function createApp(store = null, options = {}) {
       const allowedIP = await deviceStore.limit(await digest("IP:" + (request.headers.get("CF-Connecting-IP") ?? "local")), 18);
       if (!allowedEmail || !allowedIP) return jsonResponse({ error: "Try again in 15 minutes." }, 429);
 
+      if (!await canSignIn(email)) return jsonResponse({ ok: true }, 202);
       const token = await resolvedStore.createMagicLink(email);
       const verifyURL = apiURL("/auth/verify", url.origin, resolvedOptions);
       verifyURL.searchParams.set("token", token);
@@ -1000,6 +1004,10 @@ export function createApp(store = null, options = {}) {
       }
       if (!event || typeof event.type !== "string") {
         return jsonResponse({ error: "invalid webhook payload" }, 400);
+      }
+
+      if (options.env?.STRIPE_TEST_MODE_ONLY === "true" && event.livemode !== false) {
+        return jsonResponse({ error: "Test-mode Stripe events required." }, 400);
       }
 
       const object = event.data?.object ?? {};

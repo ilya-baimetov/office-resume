@@ -5,7 +5,7 @@ enum SupportOperation: String, Codable, Sendable {
 }
 
 enum SupportStage: String, Codable, Sendable {
-    case start, finish, permission, prepare, checkpoint, close, restore, refresh, signIn, check, install, relaunch
+    case start, finish, permission, capture, prepare, checkpoint, close, restore, refresh, signIn, check, install, relaunch
 }
 
 enum SupportOutcome: String, Codable, Sendable {
@@ -107,7 +107,8 @@ actor SupportLog {
     private let file: URL
     private let pendingUpdate: URL
     private let clock: @Sendable () -> Date
-    private var nextExpiry = Date.distantPast
+    private var expiry: Date?
+    private var expiryTask: Task<Void, Never>?
 
     init(directory: URL = officeSupportDirectory.appendingPathComponent("Diagnostics", isDirectory: true),
          clock: @escaping @Sendable () -> Date = { Date() }) {
@@ -115,6 +116,8 @@ actor SupportLog {
         pendingUpdate = directory.appendingPathComponent("pending-update.json")
         self.clock = clock
     }
+
+    deinit { expiryTask?.cancel() }
 
     func record(_ operation: SupportOperation, _ stage: SupportStage, _ outcome: SupportOutcome,
                 app: Office? = nil, error: (any Error)? = nil, started: ContinuousClock.Instant? = nil,
@@ -191,9 +194,29 @@ actor SupportLog {
         return true
     }
 
+    private func scheduleExpiry(for entries: [Entry]) {
+        let deadline = entries.first?.date.addingTimeInterval(Self.retention)
+        guard deadline != expiry else { return }
+        expiryTask?.cancel()
+        expiry = deadline
+        guard let deadline else { return }
+        let delay = max(0, deadline.timeIntervalSince(clock()))
+        expiryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) }
+            catch { return }
+            await self?.expire(deadline)
+        }
+    }
+
+    private func expire(_ deadline: Date) {
+        guard expiry == deadline else { return }
+        expiry = nil
+        _ = pruned(at: clock())
+    }
+
     func prune() {
         let now = clock()
-        guard nextExpiry <= now else { return }
+        guard expiry.map({ $0 <= now }) ?? true else { return }
         _ = pruned(at: now)
     }
 
@@ -217,7 +240,7 @@ actor SupportLog {
             let all = try read()
             let recent = Self.recent(all, at: now)
             if recent.count != all.count { try? write(recent) }
-            else { nextExpiry = recent.first?.date.addingTimeInterval(Self.retention) ?? .distantFuture }
+            else { scheduleExpiry(for: recent) }
             return recent
         } catch { return [] }
     }
@@ -266,7 +289,7 @@ actor SupportLog {
             guard data.count <= Self.maximumBytes else { throw CocoaError(.fileWriteOutOfSpace) }
             try Self.writePrivate(data, to: path)
         }
-        nextExpiry = entries.first?.date.addingTimeInterval(Self.retention) ?? .distantFuture
+        scheduleExpiry(for: entries)
     }
 
     private static func version(_ value: String?) -> String {

@@ -24,7 +24,11 @@ final class RecoveryHarnessTests: XCTestCase {
         let expected = Set([existing, first, second, cloud])
         var live = Set([existing]), pending: Set<URL> = []
         var localBatches: [[URL]] = [], cloudOpens: [URL] = [], retries: [URL] = [], confirmations = 0
-        let restored = try await replayNamedEditorFiles([existing, first, second, first, cloud], inventory: { live },
+        var inventoryReads = 0
+        let restored = try await replayNamedEditorFiles([existing, first, second, first, cloud], inventory: {
+            inventoryReads += 1
+            return live
+        },
             openLocal: { batch in
                 localBatches.append(batch)
                 pending.insert(first)
@@ -40,7 +44,57 @@ final class RecoveryHarnessTests: XCTestCase {
         XCTAssertEqual(cloudOpens, [cloud])
         XCTAssertEqual(retries, [second])
         XCTAssertEqual(confirmations, 1)
+        XCTAssertEqual(inventoryReads, 2)
         XCTAssertEqual(restored, expected)
+    }
+
+    func testImmediateQuitPreservesConfirmedFilesWhenEachEditorExitsMidRead() throws {
+        for app in [Office.word, .excel, .powerpoint] {
+            let prior = Window(file: URL(fileURLWithPath: "/fixture/previous"))
+            let immediate = Window(file: URL(fileURLWithPath: "/fixture/opened-just-before-quit"))
+            let interrupted = resolveEditorWindows(app, observations: [(immediate, nil), (Window(), "OneDrive")],
+                                                   documents: nil)
+            XCTAssertTrue(interrupted.incomplete)
+            XCTAssertEqual(interrupted.reconciling(with: [prior]), [immediate, prior])
+        }
+    }
+
+    func testFailedReplayRetriesOnceAndAllowsANewCaptureForEveryEditor() async throws {
+        for app in [Office.word, .excel, .powerpoint] {
+            let unavailable = URL(fileURLWithPath: "/fixture/a")
+            let recoverable = URL(fileURLWithPath: "/fixture/z")
+            let new = URL(fileURLWithPath: "/fixture/new")
+            var open = Set<URL>()
+            var retries: [URL] = []
+            let recovered = try await replayNamedEditorFiles([unavailable, recoverable], inventory: { open },
+                openLocal: { _ in throw Failure("No documents opened in the first attempt") },
+                openCloud: { _ in XCTFail("Only local fixture files were requested") },
+                confirm: { _ in open }, retry: { file in
+                    retries.append(file)
+                    if file == unavailable { throw Failure("The original no longer exists") }
+                    open.insert(file)
+                })
+            XCTAssertEqual(recovered, [recoverable])
+            XCTAssertEqual(retries, [unavailable, recoverable])
+            let capture = resolveEditorWindows(app, observations: [(Window(file: new), nil)], documents: [])
+            XCTAssertEqual(capture.reconciling(with: recovered.map { Window(file: $0) }), [Window(file: new)])
+        }
+    }
+
+    func testSmallAndLargeRestoreUseTheSameNumberOfCalls() async throws {
+        for count in [3, 50] {
+            let files = (0..<count).map { URL(fileURLWithPath: "/fixture/local-\($0)") }
+            let cloud = try XCTUnwrap(URL(string: "https://example.test/site/OneDrive"))
+            var open = Set<URL>()
+            var calls: [String] = []
+            let restored = try await replayNamedEditorFiles(files + [cloud], inventory: { calls.append("inventory"); return open },
+                openLocal: { calls.append("local"); open.formUnion($0) },
+                openCloud: { calls.append("cloud"); open.insert($0) },
+                confirm: { _ in calls.append("confirm"); return open },
+                retry: { _ in XCTFail("Every workspace item was confirmed") })
+            XCTAssertEqual(restored.count, count + 1)
+            XCTAssertEqual(calls, ["inventory", "local", "cloud", "confirm"])
+        }
     }
 
     func testReuseRequiresMatchingWindowsAndEveryNamedOriginalToBeSaved() {

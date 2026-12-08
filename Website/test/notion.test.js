@@ -4,7 +4,7 @@ import { expireIncidentLogs, LOG_RETENTION_AFTER_RESOLUTION } from "../src/incid
 import test from "node:test";
 import { syncNotion } from "../src/notion.js";
 
-test("Notion mirrors the D1 owner, grants and events without KV or granting access", async t => {
+test("Notion mirrors D1 records and applies only deliberate Free Users row additions and removals", async t => {
   const { db, sql } = database(t);
   const env = {
     NOTION_SYNC_TOKEN: "fixture-token", NOTION_HOME_PAGE: "home", NOTION_DOWNLOADS: "downloads",
@@ -18,6 +18,7 @@ test("Notion mirrors the D1 owner, grants and events without KV or granting acce
   });
   const pages = new Map();
   let time = Date.UTC(2026, 11, 6, 20, 0, 13);
+  env.NOTION_FREE_USERS_ACCEPT_AFTER = new Date(time + 1).toISOString();
   let nextID = 0;
   const newPage = (parent, properties) => {
     const id = `page-${++nextID}`;
@@ -75,7 +76,10 @@ test("Notion mirrors the D1 owner, grants and events without KV or granting acce
   await sync();
   const mirror = [...pages.values()].find(page => page.parent.data_source_id === "free");
   assert.equal(mirror.properties["Sync status"].rich_text[0].text.content, "Perpetual · active until revoked");
-  assert.equal(mirror.is_locked, true);
+  assert.notEqual(mirror.is_locked, true);
+  mirror.is_locked = true; // A mirror created by the previous Worker must become removable.
+  await sync();
+  assert.equal(mirror.is_locked, false);
   assert.match(blocks[0].callout.rich_text[1].text.content, /1 total · 1 website/);
   assert.match(blocks[2].callout.rich_text[1].text.content, /1 active/);
   const download = [...pages.values()].find(page => page.parent.data_source_id === "downloads");
@@ -120,17 +124,39 @@ test("Notion mirrors the D1 owner, grants and events without KV or granting acce
   assert.equal(incident.properties.Log.rich_text[0].text.link.url, detailURL);
   assert.deepEqual(incident.properties["Direct download"].rich_text, []);
 
-  newPage({ data_source_id: "free" }, { Email: { title: [{ text: { content: "uninvited@example.test" } }] } });
-  mirror.in_trash = true;
+  const rowFor = email => newPage({ data_source_id: "free" }, { Email: { title: [{ text: { content: email } }] } });
+  const lookup = email => sql.prepare("SELECT complimentary_enabled, complimentary_version, notion_grant_page_id FROM accounts WHERE email = ?").get(email);
+  const stale = rowFor("stale@example.test");
+  stale.created_time = new Date(Date.parse(env.NOTION_FREE_USERS_ACCEPT_AFTER) - 1).toISOString();
+  const invite = rowFor("  New@Example.Test  ");
+  const duplicate = rowFor("new@example.test");
+  mirror.hidden = true; // A 404 does not prove a row was intentionally removed.
   await sync();
-  assert.equal(sql.prepare("SELECT complimentary_enabled FROM accounts WHERE id = ?").get(user.id).complimentary_enabled, 1);
-  assert.equal(sql.prepare("SELECT id FROM accounts WHERE email = ?").get("uninvited@example.test"), undefined);
-  mirror.in_trash = false;
-
-  sql.prepare("UPDATE accounts SET complimentary_enabled = 0, complimentary_version = 2 WHERE id = ?").run(user.id);
+  assert.equal(lookup("user@example.test").complimentary_enabled, 1);
+  assert.equal(lookup("new@example.test"), undefined);
+  assert.equal(lookup("stale@example.test"), undefined);
+  mirror.hidden = false;
+  duplicate.in_trash = true;
   time += 120_000;
   await sync();
-  assert.equal(mirror.properties["Sync status"].rich_text[0].text.content, "Revoked");
+  assert.equal(lookup("new@example.test").complimentary_enabled, 1);
+  assert.equal(lookup("new@example.test").notion_grant_page_id, invite.id);
+  assert.equal(invite.is_locked, false);
+  invite.properties.Email.title[0].text.content = "different@example.test";
+  await sync();
+  assert.equal(invite.properties.Email.title[0].text.content, "new@example.test");
+  assert.equal(lookup("different@example.test"), undefined);
+  invite.in_trash = true;
+  await sync();
+  assert.equal(lookup("new@example.test").complimentary_enabled, 0);
+  assert.equal(lookup("new@example.test").complimentary_version, 2);
+  await sync();
+  assert.equal(lookup("new@example.test").complimentary_version, 2);
+
+  sql.prepare("UPDATE accounts SET complimentary_enabled = 0, complimentary_version = 2 WHERE id = ?").run(user.id);
+  time += 10 * 60_000;
+  await sync();
+  assert.equal(mirror.in_trash, true);
   assert.equal(summary.properties.Access.rich_text[0].text.content, "Lifetime");
   assert.match(blocks[2].callout.rich_text[1].text.content, /0 active/);
 });

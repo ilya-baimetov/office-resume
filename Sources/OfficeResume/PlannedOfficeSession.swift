@@ -400,6 +400,7 @@ func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.a
     var errors: [String] = []
     let processes = Dictionary(uniqueKeysWithValues: candidates)
     let previousHosts = saved.hosts
+    let preparationStarted = ContinuousClock.now
     try await runHostOperations(candidates.map { $0.0 }, perform: { app in
         guard let process = processes[app] else { throw Failure("The application closed before preparation.") }
         return try await prepareHost(app, process: process, previous: previousHosts[app.rawValue],
@@ -407,7 +408,7 @@ func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.a
     }) { app, outcome in
         switch outcome {
         case .success(let entry):
-            await supportLog?.record(.quitOffice, .prepare, .succeeded, app: app)
+            await supportLog?.record(.quitOffice, .prepare, .succeeded, app: app, started: preparationStarted)
             if app == .outlook, let prior = previousHosts[app.rawValue], prior.generation != entry.generation {
                 saved.outstandingOutlook = (saved.outstandingOutlook ?? []) + [prior]
             }
@@ -425,7 +426,7 @@ func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.a
                 candidate.hosts[app.rawValue] = entry
                 try saved.publish(candidate, to: root)
             }
-            await supportLog?.record(.quitOffice, .prepare, .failed, app: app, error: error)
+            await supportLog?.record(.quitOffice, .prepare, .failed, app: app, error: error, started: preparationStarted)
             errors.append("\(app): \(error.localizedDescription)")
         }
     }
@@ -450,6 +451,7 @@ func publishAndQuit(_ session: PlannedSession, ready: [Office], root: URL, suppo
     }
     var published = session
     var failures: [String] = []
+    let closeStarted = ContinuousClock.now
     try await runHostOperations(ready, perform: { app in
         guard let entry = session.hosts[app.rawValue] else { throw Failure("Missing host checkpoint.") }
         let stage = preparingFile(app, in: root)
@@ -463,7 +465,7 @@ func publishAndQuit(_ session: PlannedSession, ready: [Office], root: URL, suppo
     }) { app, outcome in
         switch outcome {
         case .success:
-            await supportLog?.record(.quitOffice, .close, .succeeded, app: app)
+            await supportLog?.record(.quitOffice, .close, .succeeded, app: app, started: closeStarted)
         case .failure(let error):
             if var entry = published.hosts[app.rawValue] {
                 entry.quitIncomplete = true
@@ -471,7 +473,7 @@ func publishAndQuit(_ session: PlannedSession, ready: [Office], root: URL, suppo
                 candidate.hosts[app.rawValue] = entry
                 try published.publish(candidate, to: root)
             }
-            await supportLog?.record(.quitOffice, .close, .failed, app: app, error: error)
+            await supportLog?.record(.quitOffice, .close, .failed, app: app, error: error, started: closeStarted)
             failures.append("\(app): \(error.localizedDescription)")
         }
     }
@@ -514,6 +516,7 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
     // Launch Services can start independent hosts in the background. Finish launching
     // before the first focus-sensitive restore. Each host still gets its own permission
     // check and receipt.
+    let restoreStarted = ContinuousClock.now
     let coldHosts = apps.filter { app in
         guard let entry = hosts[app.rawValue], app.running == nil,
               (try? profileDestination(entry.directory(app, in: root).path)) != nil else { return false }
@@ -566,9 +569,9 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
                 try FileManager.default.removeItem(at: preparingFile(app, in: root))
             }
             if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
-            await supportLog?.record(.resumeOffice, .restore, .succeeded, app: app)
+            await supportLog?.record(.resumeOffice, .restore, .succeeded, app: app, started: restoreStarted)
         } catch {
-            await supportLog?.record(.resumeOffice, .restore, .failed, app: app, error: error)
+            await supportLog?.record(.resumeOffice, .restore, .failed, app: app, error: error, started: restoreStarted)
             errors.append("\(app): \(error.localizedDescription)")
         }
     }

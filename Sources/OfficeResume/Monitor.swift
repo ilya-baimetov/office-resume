@@ -75,6 +75,7 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
     var emptySince: [Office: Date] = [:]
     var outlookCache: OutlookAutomaticCache?
     var preparedAttempts: [Office: Date] = [:]
+    var timedCapture: [Office: Date] = [:]
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
     let events = await MainActor.run { MonitorEvents() }
@@ -129,11 +130,18 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     let recipient = History(boot: boot, launch: launch, windows: host.windows,
                                             running: true, outlook: old?.outlook)
                     try encoder.encode(recipient).write(to: file, options: .atomic)
-                    let skipped = try await recoverPreparedHost(app, entry: host, process: process,
-                                                                 root: sessionsRoot, session: session)
-                    if skipped > 0 {
-                        await supportLog?.record(.monitoring, .restore, .failed, app: app,
-                                                 error: RecoveryItemsSkipped(count: skipped))
+                    let started = ContinuousClock.now
+                    do {
+                        let skipped = try await recoverPreparedHost(app, entry: host, process: process,
+                                                                     root: sessionsRoot, session: session)
+                        let error = skipped > 0 ? RecoveryItemsSkipped(count: skipped) : nil
+                        await supportLog?.record(.monitoring, .restore, error == nil ? .succeeded : .failed,
+                                                 app: app, error: error, started: started)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        await supportLog?.record(.monitoring, .restore, .failed, app: app, error: error, started: started)
+                        throw error
                     }
                     emptySince[app] = nil
                     if app == .outlook { outlookCache = nil }
@@ -146,6 +154,7 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     let state = Snapshot(version: 1, captured: Date(), apps: [app.rawValue: prior.windows], failures: [:])
                     let checkpoint = try prior.outlook ?? encoder.encode(state)
                     try persist(checkpoint, to: recoveryFile)
+                    let started = ContinuousClock.now
                     do {
                         if app == .outlook, prior.outlook != nil {
                             try await replayOutlook(recoveryFile)
@@ -153,11 +162,12 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                             try await restoreCheckpoint(state)
                         }
                         try Task.checkCancellation()
+                        await supportLog?.record(.monitoring, .restore, .succeeded, app: app, started: started)
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
                         print("\(app): previous checkpoint retained (\(error.localizedDescription))")
-                        await supportLog?.record(.monitoring, .restore, .failed, app: app, error: error)
+                        await supportLog?.record(.monitoring, .restore, .failed, app: app, error: error, started: started)
                         // Keep this failed attempt independent of both the live inventory and
                         // the next launch's before-restore file. Successful replays need no archive.
                         let archive = directory.appendingPathComponent(app.rawValue + "-partial-" + UUID().uuidString + ".json")
@@ -182,8 +192,10 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     }
                     continue
                 }
+                let captureStarted = ContinuousClock.now
                 let currentWindows = try windows(process)
                 let entries: [Window]
+                var captureIncomplete = false
                 var outlook: Data?
                 switch app {
                 case .outlook:
@@ -197,6 +209,7 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     outlookCache = captured.cache
                 default:
                     let capture = await captureEditorWindows(app, views: currentWindows, process: process)
+                    captureIncomplete = capture.incomplete
                     let previous = old?.launch == launch ? old?.windows ?? [] : []
                     entries = capture.reconciling(with: previous).filter { !isPrivateRecoveryFile($0.file) }
                     // Read editor document identities before registering layout notifications.
@@ -221,6 +234,11 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                 } else { emptySince[app] = nil }
                 let data = try encoder.encode(latest)
                 if data != oldData { try data.write(to: file, options: .atomic) }
+                if !openedForSetup, !currentWindows.isEmpty, timedCapture[app] != launch {
+                    timedCapture[app] = launch
+                    await supportLog?.record(.monitoring, .capture, captureIncomplete ? .failed : .succeeded,
+                                             app: app, started: captureStarted)
+                }
             } catch is CancellationError {
                 throw CancellationError()
             } catch { print("\(app): retained previous checkpoint (\(error.localizedDescription))") }

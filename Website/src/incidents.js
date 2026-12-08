@@ -7,7 +7,7 @@ const OFFICE_APPS = ["Word", "Excel", "PowerPoint", "Outlook"];
 const VERSION = /^(?:unknown|[0-9.]{1,24})$/;
 const UTC_TIMESTAMP = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
 const OPERATIONS = new Set(["app", "accessibility", "login", "monitoring", "quitOffice", "resumeOffice", "access", "update"]);
-const STAGES = new Set(["start", "finish", "permission", "prepare", "checkpoint", "close", "restore", "refresh", "signIn", "check", "install", "relaunch"]);
+const STAGES = new Set(["start", "finish", "permission", "capture", "prepare", "checkpoint", "close", "restore", "refresh", "signIn", "check", "install", "relaunch"]);
 const OUTCOMES = new Set(["started", "succeeded", "failed", "granted", "denied"]);
 const ERROR_KINDS = new Set(["cocoa", "posix", "network", "system", "office", "other"]);
 

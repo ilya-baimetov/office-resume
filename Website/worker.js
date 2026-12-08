@@ -1,4 +1,4 @@
-import { LaunchCheckouts, launchCatalog } from "./src/launch-checkouts.js";
+import { LaunchCheckouts, launchCatalog, stripeKeyFromEnvironment } from "./src/launch-checkouts.js";
 import { createApp } from "./src/billing.js";
 import { serveDownload, downloadSource } from "./src/downloads.js";
 import { syncNotion } from "./src/notion.js";
@@ -32,9 +32,13 @@ export default {
       ["temporary row cleanup", () => purgeExpired(db, now)],
       ["incident log expiration", () => expireIncidentLogs(db, now)],
     ];
-    if (env.STRIPE_SECRET_KEY) {
+    if (env.STAGING_DB) {
+      jobs.push(["staging temporary row cleanup", () => purgeExpired(env.STAGING_DB, now)]);
+    }
+    const stripeSecretKey = stripeKeyFromEnvironment(env);
+    if (stripeSecretKey) {
       const checkouts = new LaunchCheckouts(db, { nowMillis: Date.now, fetchImpl: fetch.bind(globalThis),
-        stripeSecretKey: env.STRIPE_SECRET_KEY, catalog: launchCatalog(env),
+        stripeSecretKey, catalog: launchCatalog(env),
         stripePriceMonthly: env.STRIPE_PRICE_MONTHLY, stripePriceYearly: env.STRIPE_PRICE_YEARLY });
       jobs.push(["checkout reconciliation", () => checkouts.reconcileExpired()]);
       jobs.push(["subscription reconciliation", () => checkouts.reconcileSubscriptions()]);

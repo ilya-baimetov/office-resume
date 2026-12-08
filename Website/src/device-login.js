@@ -136,7 +136,7 @@ function unavailablePage(siteOrigin, homeHref) {
     });
 }
 
-export function createDeviceRoutes({ store, options, devices, helpers }) {
+export function createDeviceRoutes({ store, options, devices, canSignIn, helpers }) {
     const { json, html, body, send, random, url } = helpers;
     const siteOrigin = options?.siteOrigin ?? "";
     const homeHref = escapeHTML(siteURL(siteOrigin, "/"));
@@ -154,6 +154,7 @@ export function createDeviceRoutes({ store, options, devices, helpers }) {
                 devices.limit(await digest("email:" + account), 3), devices.limit(await digest("IP:" + ip), 18),
             ]);
             if (!emailAllowed || !clientAllowed) return json({ error: "Wait 15 minutes before requesting another link." }, 429);
+            if (!await canSignIn(account)) return json({ ok: true }, 202);
             const token = random();
             await devices.put(token, account, challenge);
             const verify = url("/auth/device/verify", endpoint.origin, options);

@@ -7,6 +7,11 @@ export const plans = {
   lifetime: { label: "Lifetime", cents: 2999, discount: 1000, regular: "$29.99 once", introductory: "$19.99 once", terms: "Includes releases published within one year of purchase. Keep using eligible versions afterward. No automatic renewal." },
 };
 
+export function stripeKeyFromEnvironment(env = {}, key = env.STRIPE_SECRET_KEY ?? "") {
+  if (env.STRIPE_TEST_MODE_ONLY === "true" && !/^(sk|rk|rkcs)_test_/.test(key)) return "";
+  return key;
+}
+
 export function launchCatalog(env = {}) {
   return Object.fromEntries(Object.keys(plans).map(plan => [plan, {
     price: env["STRIPE_LAUNCH_PRICE_" + plan.toUpperCase()] || "",

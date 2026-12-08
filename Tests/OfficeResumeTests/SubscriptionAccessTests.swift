@@ -9,6 +9,7 @@ final class SubscriptionAccessTests: XCTestCase {
         let expiry = checked.addingTimeInterval(3600)
         let trial = SubscriptionAccess(isActive: true, plan: "trial", validUntil: expiry,
                                        trialEndsAt: expiry, lastValidatedAt: checked, freePass: nil)
+        XCTAssertEqual(trial.unrestrictedExpiry, expiry)
         XCTAssertTrue(trial.permitsUse(at: expiry.addingTimeInterval(-1)))
         XCTAssertFalse(trial.permitsUse(at: expiry))
         XCTAssertEqual(trial.status(at: expiry.addingTimeInterval(-1)), .trial(expiry))
@@ -21,6 +22,7 @@ final class SubscriptionAccessTests: XCTestCase {
                                       validUntil: checked.addingTimeInterval(365 * 24 * 3600),
                                       trialEndsAt: nil, lastValidatedAt: checked, freePass: nil)
         XCTAssertTrue(paid.permitsUse(at: checked.addingTimeInterval(86_399)))
+        XCTAssertEqual(paid.unrestrictedExpiry, checked.addingTimeInterval(86_400))
         XCTAssertEqual(paid.status(at: checked), .active)
         XCTAssertFalse(paid.permitsUse(at: checked.addingTimeInterval(86_400)))
         XCTAssertFalse(paid.permitsUse(at: checked.addingTimeInterval(-3600)))

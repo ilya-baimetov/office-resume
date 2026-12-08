@@ -16,19 +16,11 @@ The Cloudflare Worker serves the existing website and its `/api` routes. The mac
 | `RESEND_FROM_EMAIL` | Sign-in sender on the verified Resend domain. Defined in `wrangler.jsonc`. |
 | `ADMIN_GOOGLE_CLIENT_ID`, `ADMIN_GOOGLE_CLIENT_SECRET` | Google web OAuth credentials for dashboard sign-in. Keep the client secret in Cloudflare. |
 
-### Clean D1 cutover
+### Production D1
 
-Create a fresh D1 database, for example `office-resume-entitlements-v2`. Point `ENTITLEMENTS_DB` in `wrangler.jsonc` to its name and UUID before applying migrations or deploying the Worker. The existing binding in this checkout identifies the previous database. Keep the previous database available during the cutover.
+The production `ENTITLEMENTS_DB` binding points to `office-resume-entitlements-v2`. The `staging` Preview binds `ENTITLEMENTS_DB` to `office-resume-entitlements-staging`. The production cron uses its `STAGING_DB` binding to clear expired staging challenges, sessions, limits, and draft checkouts.
 
-Apply the new baseline with `npx wrangler d1 migrations apply office-resume-entitlements-v2 --remote --config Website/wrangler.jsonc` after updating the binding. It creates nine empty application tables. To find the owner values, read the sole admin and their active grant from the previous database with this read-only SQL:
-
-```sql
-SELECT a.email, COALESCE(c.enabled, 0) AS complimentary_enabled
-FROM admin_accounts a LEFT JOIN complimentary_access c ON c.email = a.email
-  AND (c.expires_at IS NULL OR c.expires_at > unixepoch() * 1000);
-```
-
-In the fresh database, seed only the owner. Set `complimentary_enabled` and `complimentary_version` to `1` for the existing owner grant.
+When provisioning a replacement database, set the new binding name and UUID first. Apply the baseline with `npx wrangler d1 migrations apply office-resume-entitlements-v2 --remote --config Website/wrangler.jsonc`, substituting the new database name. It creates nine empty application tables. Seed the verified owner email with the existing perpetual complimentary grant.
 
 ```sql
 INSERT INTO accounts (email, created_at, is_admin, complimentary_enabled, complimentary_version)
@@ -49,11 +41,11 @@ The last group records payment adjustments and revokes online lifetime access af
 
 Verify `notify.officeresume.com` for sending in Resend and leave click tracking off for sign-in links. Add the required sending records to the subdomain and its return path. [Resend domain verification](https://resend.com/docs/dashboard/domains/introduction)
 
-Run `npm test --prefix Website` to test the Worker. Use a separate Stripe sandbox and isolated test storage to verify sign-in, Checkout, portal cancellation, and the resulting macOS access changes.
+Run `npm test --prefix Website` to test the Worker. Deploy the named Preview with `npx wrangler preview --config Website/wrangler.jsonc --name staging --ignore-base-config`. Use its separate Stripe sandbox and D1 database to verify sign-in, Checkout, and the resulting entitlement. The Preview has its own Resend and Stripe secrets.
 
-After `scripts/build-package.sh` passes notarization and Gatekeeper checks, place `.build/distribution/release/Office Resume.dmg` at `Website/site/downloads/Office-Resume.dmg`. Deploy it with the landing page's download link and verify that the downloaded file matches the local release. Cloudflare serves the disk image as a static asset. Keep the current signed disk image in the assets directory when deploying website updates. [Cloudflare static asset limits](https://developers.cloudflare.com/workers/platform/limits/#account-plan-limits)
+Run `python3 scripts/publish-release.py --deploy` from the repository after signing, or supply the signed artifact directory with `--artifacts`. It checks the configured D1 binding against the active Worker, verifies the notarized DMG and Sparkle signatures with the app's public key, preserves the published archives, deploys the Worker and assets together, and compares the live files byte for byte. Run without a flag for preflight or with `--verify-live` to check an already published release. The command uses macOS signing tools and OpenSSL with Ed25519 support. [Cloudflare deployments](https://developers.cloudflare.com/workers/versions-and-deployments/)
 
-Copy the signed `appcast.xml` and versioned ZIP from `.build/distribution/release/updates/` to `Website/site/updates/` in the same deployment. Keep earlier versioned archives and signed feed entries available so lifetime buyers can install the highest eligible version. Increase `CFBundleVersion` for each public release and publish each versioned ZIP under its own URL. Verify the live feed and both binaries against the release output.
+Increase `CFBundleVersion` for each public Mac release. Keep the earlier signed appcast entries and ZIPs available so lifetime buyers can install their newest eligible build.
 
 ## Download attribution
 
@@ -61,7 +53,7 @@ The Worker issues a fresh download ID in the redirect URL. Each ID counts once w
 
 On macOS, Setup reads the ID from the browser's download-source metadata, keeps it temporarily under `~/.OfficeResume`, and reports installation after Setup succeeds. The first app sign-in with that ID links the download to the verified account. The app clears the local ID after the server confirms the link. Downloads without source metadata still install and sign in, and their reports can remain unmatched. A served response does not confirm the browser received every byte.
 
-In the Cloudflare D1 console for `office-resume-entitlements`, run these queries:
+In the Cloudflare D1 console for `office-resume-entitlements-v2`, run these queries:
 
 ```sql
 SELECT count(*) AS downloaded, count(installed_at) AS installed,
@@ -86,7 +78,7 @@ The installed app reports each observed build with a random installation ID and 
 
 ## Notion reporting
 
-Store `NOTION_SYNC_TOKEN` as an encrypted Worker secret and scope the connection to the private OfficeResume page and its databases. The Worker mirrors Downloads, Version Installs, Users, Free Users, and Incidents from D1. Use the web dashboard to change complimentary access. The scheduled Worker mirrors the committed decision to Free Users. Dashboard totals are computed in D1 and can lead the row views during a backfill.
+Store `NOTION_SYNC_TOKEN` as an encrypted Worker secret and scope the connection to the private OfficeResume page and its databases. D1 supplies Downloads, Installs, Users, Incidents, and the dashboard counters. For complimentary access, add an email as a new Free Users row and move that same row to Trash to revoke it. D1 applies requests during the scheduled sync and recipients still verify their email. Dashboard grants and revocations also appear in Notion. `NOTION_FREE_USERS_ACCEPT_AFTER` keeps pre-cutover rows from becoming new grant requests.
 
 ## Support incidents
 

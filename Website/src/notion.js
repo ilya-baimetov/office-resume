@@ -31,14 +31,14 @@ const title = value => ({ title: [richText(value)] });
 const date = value => ({ date: value == null ? null : { start: new Date(value).toISOString() } });
 const plain = runs => runs?.map(run => run.plain_text ?? run.text?.content ?? "").join("") ?? "";
 
-const updatePage = (notion, id, properties, lock = false) => notion("PATCH", `/pages/${id}`, {
-  properties, ...(lock ? { is_locked: true } : {}),
+const updatePage = (notion, id, properties, lock) => notion("PATCH", `/pages/${id}`, {
+  properties, is_locked: lock,
 });
 
-async function upsertPage(notion, source, key, value, id, properties) {
+async function upsertPage(notion, source, key, value, id, properties, lock = true) {
   if (id) {
     try {
-      return await updatePage(notion, id, properties, true);
+      return await updatePage(notion, id, properties, lock);
     } catch (error) {
       if (!(error instanceof NotionError) || error.status !== 404) throw error;
     }
@@ -47,9 +47,9 @@ async function upsertPage(notion, source, key, value, id, properties) {
     filter: { property: key, title: { equals: value } }, page_size: 2,
   });
   if (matches.results.length > 1) throw new Error("Duplicate Notion key");
-  if (matches.results.length === 1) return updatePage(notion, matches.results[0].id, properties, true);
+  if (matches.results.length === 1) return updatePage(notion, matches.results[0].id, properties, lock);
   const page = await notion("POST", "/pages", { parent: { type: "data_source_id", data_source_id: source }, properties });
-  return notion("PATCH", `/pages/${page.id}`, { is_locked: true });
+  return lock ? notion("PATCH", `/pages/${page.id}`, { is_locked: true }) : page;
 }
 
 async function syncRows(rows, sync, retry) {
@@ -119,27 +119,129 @@ async function syncIncidents(db, notion, source, now) {
   }, row => db.prepare("UPDATE incidents SET notion_retry_at = ? WHERE id = ?").bind(now + RETRY_MILLIS, row.id).run());
 }
 
-async function syncAccess(db, notion, source, now) {
+async function syncAccess(db, notion, source, now, roster = false) {
   const { results } = await db.prepare(`SELECT id, email, complimentary_enabled, complimentary_version, notion_grant_page_id
     FROM accounts WHERE complimentary_version > 0 AND complimentary_version IS NOT notion_grant_version
       AND COALESCE(notion_grant_retry_at, 0) <= ? ORDER BY email LIMIT ?`).bind(now, BATCH_SIZE).all();
   await syncRows(results, async row => {
-    const status = row.complimentary_enabled ? "Perpetual · active until revoked" : "Revoked";
-    const page = await upsertPage(notion, source, "Email", row.email, row.notion_grant_page_id, {
-      Email: title(row.email), "Grant term": { select: { name: "Perpetual" } }, Request: { select: null },
-      "Sync status": { rich_text: [richText(status)] },
-    });
+    let pageID = row.notion_grant_page_id;
+    if (roster && !row.complimentary_enabled) {
+      if (pageID) await notion("PATCH", `/pages/${pageID}`, { in_trash: true });
+    } else {
+      if (pageID && roster) {
+        try {
+          const page = await notion("GET", `/pages/${pageID}`);
+          if (page.in_trash || page.archived) pageID = null;
+        } catch (error) {
+          if (!(error instanceof NotionError) || error.status !== 404) throw error;
+          pageID = null;
+        }
+      }
+      const status = row.complimentary_enabled ? "Perpetual · active until revoked" : "Revoked";
+      const page = await upsertPage(notion, source, "Email", row.email, pageID, {
+        Email: title(row.email), "Grant term": { select: { name: "Perpetual" } }, Request: { select: null },
+        "Sync status": { rich_text: [richText(status)] },
+      }, !roster);
+      pageID = page.id;
+    }
     await db.prepare(`UPDATE accounts SET notion_grant_page_id = ?, notion_grant_retry_at = NULL,
-      notion_grant_version = CASE WHEN complimentary_version = ? THEN ? END WHERE id = ?`)
-      .bind(page.id, row.complimentary_version, row.complimentary_version, row.id).run();
+      notion_grant_version = ? WHERE id = ? AND complimentary_version = ?`)
+      .bind(pageID, row.complimentary_version, row.id, row.complimentary_version).run();
   }, row => db.prepare("UPDATE accounts SET notion_grant_retry_at = ? WHERE id = ? AND complimentary_version = ?")
     .bind(now + RETRY_MILLIS, row.id, row.complimentary_version).run());
+}
+
+function grantEmail(page) {
+  const email = plain(page.properties?.Email?.title).trim().toLowerCase();
+  return email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : null;
+}
+
+async function syncFreeUsers(db, notion, source, now, acceptAfter) {
+  const pages = new Map();
+  let cursor;
+  do {
+    const listing = await notion("POST", `/data_sources/${source}/query`, {
+      page_size: 100, ...(cursor && { start_cursor: cursor }),
+    });
+    for (const page of listing.results) {
+      if (!page.in_trash && !page.archived) pages.set(page.id, page);
+    }
+    if (listing.has_more && (!listing.next_cursor || listing.next_cursor === cursor)) {
+      throw new Error("Incomplete Free Users listing");
+    }
+    cursor = listing.has_more ? listing.next_cursor : null;
+  } while (cursor);
+
+  const { results: accounts } = await db.prepare(`SELECT id, email, complimentary_enabled, complimentary_version,
+    notion_grant_page_id, notion_grant_version, notion_grant_retry_at FROM accounts WHERE complimentary_version > 0
+    ORDER BY COALESCE(notion_grant_retry_at, 0), id`).all();
+  const byEmail = new Map(accounts.map(row => [row.email, row]));
+  const byPage = new Map(accounts.filter(row => row.notion_grant_page_id).map(row => [row.notion_grant_page_id, row]));
+  const emailCounts = new Map();
+  for (const page of pages.values()) {
+    const email = grantEmail(page);
+    if (email) emailCounts.set(email, (emailCounts.get(email) ?? 0) + 1);
+  }
+
+  let actions = 0;
+  for (const row of accounts) {
+    if (actions >= BATCH_SIZE) break;
+    if (!row.notion_grant_page_id || row.notion_grant_version !== row.complimentary_version ||
+        row.notion_grant_retry_at > now) continue;
+    const page = pages.get(row.notion_grant_page_id);
+    if (page && row.complimentary_enabled && (page.is_locked || grantEmail(page) !== row.email)) {
+      actions++;
+      // Notion disables Move to Trash for locked rows. Keep the roster
+      // removable and repair an edited email from D1's canonical identity.
+      await updatePage(notion, page.id, { Email: title(row.email) }, false);
+    } else if (!page && row.complimentary_enabled) {
+      actions++;
+      let missing = null;
+      try { missing = await notion("GET", `/pages/${row.notion_grant_page_id}`); }
+      catch (error) {
+        // A 404 can also mean that Notion changed the connection's permissions.
+        if (!(error instanceof NotionError) || error.status !== 404) throw error;
+      }
+      if (!missing?.in_trash && !missing?.archived) {
+        await db.prepare(`UPDATE accounts SET notion_grant_retry_at = ? WHERE id = ? AND complimentary_version = ?`)
+          .bind(now + RETRY_MILLIS, row.id, row.complimentary_version).run();
+        continue;
+      }
+      await db.prepare(`UPDATE accounts SET complimentary_enabled = 0,
+        complimentary_version = complimentary_version + 1, notion_grant_version = complimentary_version + 1,
+        notion_user_synced_at = NULL, notion_grant_retry_at = NULL
+        WHERE id = ? AND complimentary_version = ? AND notion_grant_page_id = ?`)
+        .bind(row.id, row.complimentary_version, row.notion_grant_page_id).run();
+    }
+  }
+
+  for (const page of pages.values()) {
+    if (actions >= BATCH_SIZE) break;
+    if (byPage.has(page.id) || !(Date.parse(page.created_time) >= acceptAfter) ||
+        plain(page.properties?.["Sync status"]?.rich_text)) continue;
+    const email = grantEmail(page);
+    const existing = byEmail.get(email);
+    if (!email || emailCounts.get(email) !== 1 || existing?.complimentary_enabled ||
+        (existing && existing.complimentary_version !== existing.notion_grant_version)) continue;
+    actions++;
+    // Remember the page in the same write as the grant. A failed Notion
+    // acknowledgement can be retried without granting twice or changing trial dates.
+    await db.prepare(`INSERT INTO accounts
+      (email, created_at, complimentary_enabled, complimentary_version, notion_grant_page_id)
+      VALUES (?, ?, 1, 1, ?) ON CONFLICT(email) DO UPDATE SET
+        complimentary_enabled = 1, complimentary_version = accounts.complimentary_version + 1,
+        notion_grant_page_id = excluded.notion_grant_page_id, notion_grant_version = NULL,
+        notion_grant_retry_at = NULL, notion_user_synced_at = NULL
+      WHERE accounts.complimentary_enabled = 0 AND accounts.complimentary_version = ?`)
+      .bind(email, now, page.id, existing?.complimentary_version ?? 0).run();
+  }
+  await syncAccess(db, notion, source, now, true);
 }
 
 async function syncUsers(db, notion, source, now) {
   const { results } = await db.prepare(`WITH users AS (
     SELECT id, email, email_verified_at, trial_ends_at, complimentary_enabled, notion_user_page_id
-    FROM accounts WHERE email_verified_at IS NOT NULL OR complimentary_enabled = 1
+    FROM accounts WHERE email_verified_at IS NOT NULL OR complimentary_enabled = 1 OR notion_user_page_id IS NOT NULL
     ORDER BY notion_user_synced_at, id LIMIT ?
   )
   SELECT users.*, sub.plan AS subscription_plan,
@@ -232,12 +334,14 @@ async function updateDashboard(db, notion, page, now) {
 
 export async function syncNotion(env, { fetchImpl = fetch.bind(globalThis), now = Date.now } = {}) {
   const { NOTION_SYNC_TOKEN, NOTION_HOME_PAGE, NOTION_DOWNLOADS, NOTION_INSTALLS, NOTION_FREE_USERS,
-    NOTION_USERS, NOTION_INCIDENTS, ENTITLEMENTS_DB: db } = env;
+    NOTION_FREE_USERS_ACCEPT_AFTER, NOTION_USERS, NOTION_INCIDENTS, ENTITLEMENTS_DB: db } = env;
   if (!NOTION_SYNC_TOKEN || !db) return;
   const notion = notionClient(NOTION_SYNC_TOKEN, fetchImpl);
   const stamp = now();
+  const cutoff = Date.parse(NOTION_FREE_USERS_ACCEPT_AFTER);
   const jobs = [
-    ["grants", NOTION_FREE_USERS, syncAccess],
+    ["grants", NOTION_FREE_USERS, Number.isFinite(cutoff)
+      ? (db, notion, source, now) => syncFreeUsers(db, notion, source, now, cutoff) : syncAccess],
     ["downloads", NOTION_DOWNLOADS, syncDownloads],
     ["installs", NOTION_INSTALLS, syncInstalls],
     ["users", NOTION_USERS, syncUsers],

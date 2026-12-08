@@ -21,7 +21,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
     private var operation: Operation?
     private var working: Bool { operation != nil }
     private var accessibilityTrusted = false
-    private var accessTimer: Timer?
+    private var entitlementDeadline: Task<Void, Never>?
     private var monitorError: String?
     private var issue: (title: String, details: String)?
 
@@ -51,12 +51,10 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         updates.start(supportLog: supportLog, coverage: { [subscription] in subscription.updateCoverage }) {
             [weak self] in self?.refresh()
         }
-        let timer = Timer(timeInterval: 60, target: self, selector: #selector(recheckAccess), userInfo: nil, repeats: true)
-        timer.tolerance = 3
-        accessTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(applicationDeactivated(_:)),
                                                           name: NSWorkspace.didDeactivateApplicationNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceWoke(_:)),
+                                                          name: NSWorkspace.didWakeNotification, object: nil)
         if ProcessInfo.processInfo.environment["OFFICE_RESUME_REVIEW_AUTOMATION"] == "1" {
             operation = .automation
             Task {
@@ -119,7 +117,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        accessTimer?.invalidate()
+        entitlementDeadline?.cancel()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
@@ -129,8 +127,6 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
     }
 
     @objc private func recheckAccess() {
-        Task { await supportLog.prune() }
-        updateSubscription()
         let granted = AXIsProcessTrusted()
         guard granted != accessibilityTrusted else { return }
         accessibilityTrusted = granted
@@ -146,6 +142,11 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
 
     func menuWillOpen(_ menu: NSMenu) {
         recheckAccess()
+        updateSubscription()
+    }
+
+    @objc private func workspaceWoke(_ notification: Notification) {
+        updateSubscription()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -478,6 +479,34 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         }
     }
 
+    private func scheduleEntitlementDeadline() {
+        entitlementDeadline?.cancel()
+        entitlementDeadline = nil
+        guard subscription.signedIn, let deadline = subscription.accessDeadline else { return }
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0 else { return }
+        entitlementDeadline = Task { [weak self] in
+            // Renew just before cached access expires. If that yields no new
+            // deadline, still apply the current one without a retry timer.
+            if remaining > 60 {
+                do { try await Task.sleep(for: .seconds(remaining - 60)) }
+                catch { return }
+                guard let self, self.subscription.accessDeadline == deadline else { return }
+                do { try await self.subscription.refresh() }
+                catch { await self.supportLog.record(.access, .refresh, .failed, error: error) }
+                guard !Task.isCancelled else { return }
+                self.reconcileSubscription()
+                if self.subscription.accessDeadline != deadline {
+                    self.scheduleEntitlementDeadline()
+                    return
+                }
+            }
+            do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) }
+            catch { return }
+            self?.reconcileSubscription()
+        }
+    }
+
     private func updateSubscription(force: Bool = false) {
         guard subscription.required, !force || (subscription.signedIn && !refreshingAccess) else { return }
         if force {
@@ -504,6 +533,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
                 }
             }
             reconcileSubscription()
+            scheduleEntitlementDeadline()
         }
     }
 
@@ -589,6 +619,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
                         showDetails("Couldn’t sign in", error.localizedDescription, offerReport: true)
                     }
                     reconcileSubscription()
+                    scheduleEntitlementDeadline()
                 }
             } else if parts.queryItems?.contains(where: { $0.name == "action" && $0.value == "billingRefresh" }) == true {
                 updateSubscription(force: true)
@@ -607,6 +638,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         do { try subscription.signOut() }
         catch { showDetails("Couldn’t sign out", error.localizedDescription) }
         reconcileSubscription()
+        scheduleEntitlementDeadline()
     }
 
     @objc private func closeApp() {
