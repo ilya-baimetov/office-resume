@@ -308,8 +308,9 @@ final class OutlookSessionTests: XCTestCase {
         try validateOutlookBeforeQuit(
             saved: entries,
             verifyMailbox: verify,
-            inspectLive: { [["kind": "draftText", "subject": "Proposal", "title": "Proposal • Work"]] },
-            isDraftSaved: { _ in true },
+            inspectLive: { ([["kind": "draftText", "subject": "Proposal", "title": "Proposal • Work"]], [1]) },
+            currentWindows: { [1] },
+            isDraftSaved: { _, _ in true },
             writeFinal: { finalized = $0 }
         )
         XCTAssertEqual(finalized?.count, 1)
@@ -320,8 +321,9 @@ final class OutlookSessionTests: XCTestCase {
         XCTAssertThrowsError(try validateOutlookBeforeQuit(
             saved: entries,
             verifyMailbox: verify,
-            inspectLive: { [["kind": "draftText", "subject": "Proposal", "title": "Proposal • Work"]] },
-            isDraftSaved: { _ in true },
+            inspectLive: { ([["kind": "draftText", "subject": "Proposal", "title": "Proposal • Work"]], [1]) },
+            currentWindows: { [1] },
+            isDraftSaved: { _, _ in true },
             writeFinal: { finalized = $0 }
         ))
         XCTAssertNil(finalized)
@@ -337,28 +339,72 @@ final class OutlookSessionTests: XCTestCase {
     func testFolderRestoreRequiresUniqueLiveAndSavedMailView() throws {
         let mail: OutlookEntry = ["kind": "mainWindow", "view": "mail view", "title": "Inbox", "bounds": bounds]
         let calendar: OutlookEntry = ["kind": "mainWindow", "view": "calendar view", "title": "Calendar", "bounds": ["x": 20.0, "y": 30.0, "width": 700.0, "height": 500.0]]
-        let compose: OutlookEntry = ["kind": "draftText", "title": "Draft", "bounds": ["x": 30.0, "y": 40.0, "width": 600.0, "height": 400.0]]
+
         XCTAssertThrowsError(try outlookFolderWindow(for: mail, saved: [mail], live: [calendar]))
         XCTAssertThrowsError(try outlookFolderWindow(for: mail, saved: [mail], live: [mail, mail]))
         XCTAssertThrowsError(try outlookFolderWindow(for: mail, saved: [mail, mail], live: [mail]))
         XCTAssertEqual(try outlookFolderWindow(for: mail, saved: [mail], live: [calendar, mail])["title"] as? String, "Inbox")
 
-        let mailKey = try XCTUnwrap(OutlookWindowKey(mail))
-        let calKey = try XCTUnwrap(OutlookWindowKey(calendar))
-        let composeKey = try XCTUnwrap(OutlookWindowKey(compose))
-        let extraKey = OutlookWindowKey(["title": "Extra", "bounds": ["x": 50.0, "y": 50.0, "width": 500.0, "height": 400.0]])!
-        XCTAssertTrue(canReuseOutlookMainWindows(liveMainWindows: [mail, calendar],
-                                                 liveWindowKeys: [mailKey, calKey, composeKey],
-                                                 composeKeys: [composeKey], outlineCount: 1, targetKey: mailKey))
-        XCTAssertFalse(canReuseOutlookMainWindows(liveMainWindows: [mail, calendar],
-                                                  liveWindowKeys: [mailKey, calKey],
-                                                  composeKeys: [], outlineCount: 2, targetKey: mailKey))
-        XCTAssertFalse(canReuseOutlookMainWindows(liveMainWindows: [mail, calendar],
-                                                  liveWindowKeys: [mailKey, calKey, nil],
-                                                  composeKeys: [], outlineCount: 1, targetKey: mailKey))
-        XCTAssertFalse(canReuseOutlookMainWindows(liveMainWindows: [mail, calendar],
-                                                  liveWindowKeys: [mailKey, calKey, extraKey],
-                                                  composeKeys: [], outlineCount: 1, targetKey: mailKey))
+    }
+
+    func testFolderSelectionOnlyWritesOnceAndRequiresCurrentSidebar() throws {
+        let path = ["Work", "Inbox"]
+        var writes = 0
+        for observed in [nil, ["Work", "Archive"]] as [[String]?] {
+            XCTAssertThrowsError(try selectOutlookFolder(path, select: { writes += 1; return true },
+                                                       selectedPath: { observed }, timeout: 0))
+        }
+        var reads = 0
+        try selectOutlookFolder(path, select: { writes += 1; return true }, selectedPath: {
+            reads += 1
+            return reads == 2 ? path : nil
+        })
+        XCTAssertEqual(writes, 3)
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testQuitWithholdsCheckpointWhenWindowOpensDuringLastDraftRead() {
+        var windows = [1], published = false
+        let entries: [OutlookEntry] = [["kind": "draftText", "subject": "Draft",
+                                        "title": "Draft • Work", "accountLabel": "Work", "verifiedInDrafts": true]]
+        XCTAssertThrowsError(try validateOutlookBeforeQuit(saved: entries, verifyMailbox: { _ in },
+            inspectLive: { (entries, windows) }, currentWindows: { windows }, isDraftSaved: { _, _ in
+                windows.append(2)
+                return true
+            }, writeFinal: { _ in published = true })) { error in
+                XCTAssertTrue(error.localizedDescription.contains("window opened or closed"))
+            }
+        XCTAssertFalse(published)
+    }
+
+    func testQuitRechecksMembershipAfterDurableWriteBeforeTerminating() throws {
+        let rows: [OutlookEntry] = [["kind": "mainWindow", "view": "mail view"]]
+        var windows = [1], reads = 0
+        let verifyBeforeTermination = try validateOutlookBeforeQuit(saved: rows, verifyMailbox: { _ in XCTFail() },
+            inspectLive: { (rows, windows) }, currentWindows: { reads += 1; return windows },
+            isDraftSaved: { _, _ in XCTFail(); return false }, writeFinal: { _ in windows.append(2) })
+        XCTAssertThrowsError(try verifyBeforeTermination())
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testFolderInventoryUsesOnlyTypedMainWindowsAndPropagatesAnUnreadableView() throws {
+        let script = try XCTUnwrap(Bundle.module.url(forResource: "outlook", withExtension: "js"))
+        let js = try XCTUnwrap(JSContext())
+        js.evaluateScript("var ObjC = { import() {} }")
+        js.evaluateScript(try String(contentsOf: script, encoding: .utf8))
+        js.evaluateScript("""
+            let fail = true, count = 0;
+            const mail = {name: () => 'Inbox', bounds: () => ({}), view: () => 'mail view'};
+            const second = {view() { if (fail) throw Error('unreadable'); return 'mail view'; }};
+            const app = {mainWindows() { count++; return [mail, second]; }};
+            const state = {version: 1, windows: [{kind: 'draftText', folderPath: ['Inbox']}]};
+            """)
+        XCTAssertEqual(js.evaluateScript("resume(app, state, 'planned-restore').restored")?.toInt32(), 0)
+        XCTAssertEqual(js.evaluateScript("count")?.toInt32(), 0)
+        XCTAssertEqual(js.evaluateScript("try { mailFolderWindows(app); false } catch (e) { true }")?.toBool(), true)
+        XCTAssertEqual(js.evaluateScript("fail=false; mailFolderWindows(app).length")?.toInt32(), 0)
+        XCTAssertEqual(js.evaluateScript("mailFolderWindows({mainWindows:()=>[mail]})[0].title")?.toString(), "Inbox")
+        XCTAssertNil(js.exception)
     }
 
     func testBatchFolderNavigationPreservesMostRecentUserSelection() {

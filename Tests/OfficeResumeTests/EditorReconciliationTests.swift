@@ -45,11 +45,36 @@ final class EditorReconciliationTests: XCTestCase {
         ])
     }
 
+    func testBothWindowReadersRejectContradictoryAndDirectoryRelativePaths() throws {
+        let rows = [
+            ["Budget.xlsx", "/client-a", "/client-b/Budget.xlsx"],
+            ["Budget.xlsx", "", "/client-a/Budget.xlsx"],
+            ["Budget.xlsx", "/client-a", "file:Budget.xlsx"],
+            ["Budget.xlsx", "/client-a", "/client-a/Budget.xlsx/"],
+            ["Budget.xlsx", "/client-a", "/client-a/Other.xlsx"],
+            ["Budget", "/client-a/", "Budget.xlsx"],
+            ["Budget.xlsx", "/client-a", "https://example.test/shared/Budget.xlsx"],
+            ["Book1", "", "Book1"],
+        ]
+        let expected: [EditorDocumentLocation] = [
+            .unresolved, .unresolved, .unresolved, .unresolved, .unresolved,
+            .named(URL(fileURLWithPath: "/client-a/Budget.xlsx")),
+            .named(try XCTUnwrap(URL(string: rows[6][2]))), .untitled
+        ]
+        let names = rows.map { $0[0] }
+        let direct = try editorWindowDocuments(.excel, names: names, parentPaths: rows.map { $0[1] },
+                                              fullNames: rows.map { $0[2] }, confirmedNames: names)
+        let scripted = try decodeEditorWindowRows(JSONEncoder().encode(rows), app: .excel)
+        XCTAssertEqual(direct.map(\.location), expected)
+        XCTAssertEqual(scripted.map(\.location), expected)
+        XCTAssertNil(editorDocumentURL("file:Budget.xlsx"))
+    }
+
     func testOnlyAConfirmedUntitledWindowCanBeDroppedFromACompleteCapture() {
         let local = Window(file: URL(fileURLWithPath: "/fixtures/open.docx"))
         let prior = Window(file: URL(fileURLWithPath: "/fixtures/previous.docx"))
         func capture(_ caption: String?, _ paths: [String]) -> EditorWindowCapture {
-            let rows = paths.map { EditorWindowDocument(EditorDocument(name: "Report", path: $0, saved: true)) }
+            let rows = paths.map { EditorWindowDocument(.word, name: "Report", parent: $0.isEmpty ? "" : "cloud", fullName: $0) }
             return resolveEditorWindows(.word, observations: [(local, nil), (Window(), caption)], documents: rows)
         }
         for partial in [capture(nil, [""]), capture("Unknown", [""]),

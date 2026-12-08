@@ -11,7 +11,7 @@ final class EditorPerformanceTests: XCTestCase {
     func testWorkerAcknowledgesFramedRequestsAndContinuesAfterCommandError() throws {
         let script = try String(contentsOf: resources.appendingPathComponent("editor.applescript"), encoding: .utf8)
         let protocolStart = try XCTUnwrap(script.range(of: "on encodeRows("))
-        let listStart = try XCTUnwrap(script.range(of: "on listDocuments()"))
+        let listStart = try XCTUnwrap(script.range(of: "on listDocuments("))
         let readStart = try XCTUnwrap(script.range(of: "on readBytes("))
         let encode = String(script[protocolStart.lowerBound..<listStart.lowerBound])
         let framing = String(script[readStart.lowerBound...])

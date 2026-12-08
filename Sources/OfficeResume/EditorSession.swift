@@ -338,6 +338,10 @@ private final class EditorAdapter {
         return try retryInventory ? retryTransient(read) : read()
     }
 
+    func windowDocuments() throws -> [EditorWindowDocument] {
+        try decodeEditorWindowRows(scriptSession.run(["window-documents"]), app: app)
+    }
+
     func act(_ verb: String, _ document: EditorDocument, _ extra: [String] = []) throws {
         _ = try scriptSession.run([verb, document.name, document.path] + extra)
     }
@@ -578,7 +582,10 @@ func editorDocumentURL(_ path: String) -> URL? {
         parsed = nil
     }
     guard let url = parsed else { return nil }
-    if url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost" { return url.standardizedFileURL }
+    if url.isFileURL {
+        guard url.path.hasPrefix("/"), url.host == nil || url.host == "" || url.host == "localhost" else { return nil }
+        return url.standardizedFileURL
+    }
     guard url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil,
           !url.absoluteString.lowercased().contains("%7c"), !url.absoluteString.contains("|") else { return nil }
     return url
@@ -646,15 +653,28 @@ struct EditorWindowDocument {
     let name: String
     let location: EditorDocumentLocation
 
-    init(name: String, location: EditorDocumentLocation) {
+    init(_ app: Office, name: String, parent: String, fullName: String) {
         self.name = name
-        self.location = location
-    }
-
-    init(_ document: EditorDocument) {
-        name = document.name
-        if document.path.isEmpty { location = .untitled }
-        else { location = editorDocumentURL(document.path).map(EditorDocumentLocation.named) ?? .unresolved }
+        guard !parent.isEmpty else {
+            location = fullName.isEmpty || (isSingleFilenameComponent(fullName) && fullName == name) ? .untitled : .unresolved
+            return
+        }
+        let directory = editorDocumentURL(parent)
+        let candidate = editorDocumentURL(fullName) ?? {
+            guard isSingleFilenameComponent(fullName), let directory, directory.isFileURL else { return nil }
+            return directory.appendingPathComponent(fullName, isDirectory: false)
+        }()
+        guard let url = candidate, !url.hasDirectoryPath, editorDocumentFilenameMatches(name, url: url, app: app) else {
+            location = .unresolved
+            return
+        }
+        // A cloud full name and a local File Provider parent can describe the same document.
+        if url.isFileURL, let directory, directory.isFileURL,
+           url.deletingLastPathComponent().standardizedFileURL.path != directory.standardizedFileURL.path {
+            location = .unresolved
+            return
+        }
+        location = .named(url)
     }
 
     func matches(_ caption: String, app: Office) -> Bool {
@@ -672,18 +692,14 @@ func editorWindowDocuments(_ app: Office, names: [String], parentPaths: [String]
           !names.contains("") else { throw Failure("Editor document list changed during read") }
     return zip(names, zip(parentPaths, fullNames)).map { name, pair in
         let (parent, raw) = pair
-        let location: EditorDocumentLocation
-        if parent.isEmpty {
-            location = .untitled
-        } else if let url = editorDocumentURL(raw) {
-            location = editorDocumentFilenameMatches(name, url: url, app: app) ? .named(url) : .unresolved
-        } else if parent.hasPrefix("/"), isSingleFilenameComponent(raw),
-                  let url = editorDocumentURL(parent + "/" + raw) {
-            location = editorDocumentFilenameMatches(name, url: url, app: app) ? .named(url) : .unresolved
-        } else {
-            location = .unresolved
-        }
-        return EditorWindowDocument(name: name, location: location)
+        return EditorWindowDocument(app, name: name, parent: parent, fullName: raw)
+    }
+}
+
+func decodeEditorWindowRows(_ data: Data, app: Office) throws -> [EditorWindowDocument] {
+    try JSONDecoder().decode([[String]].self, from: data).map { row in
+        guard row.count == 3, !row[0].isEmpty else { throw Failure("Incomplete editor window inventory") }
+        return EditorWindowDocument(app, name: row[0], parent: row[1], fullName: row[2])
     }
 }
 
@@ -781,8 +797,8 @@ func captureEditorWindows(_ app: Office, views: [AXUIElement], process: NSRunnin
     var documents: [EditorWindowDocument]?
     if sameProcess() {
         documents = try? directEditorDocuments(app, process: process)
-        if documents == nil, sameProcess(), let fallback = try? EditorAdapter(app, retryInventory: false).list() {
-            documents = fallback.map(EditorWindowDocument.init)
+        if documents == nil, sameProcess() {
+            documents = try? EditorAdapter(app, retryInventory: false).windowDocuments()
         }
     }
     // Two different files can have the same name. A caption from a window that disappeared

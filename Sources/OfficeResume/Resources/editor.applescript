@@ -56,7 +56,7 @@ on encodeRows(payload)
     return (current application's NSString's alloc()'s initWithData:encoded encoding:4) as text
 end encodeRows
 
-on listDocuments()
+on listDocuments(windowInventory)
     tell application id "__APP__"
         set officeNames to name of every __OBJECT__
         if (count officeNames) = 0 then return {}
@@ -64,13 +64,20 @@ on listDocuments()
         try
             set parents to path of every __OBJECT__
             set filenames to full name of every __OBJECT__
-            set flags to saved of every __OBJECT__
+            if not windowInventory then set flags to saved of every __OBJECT__
             set total to count officeNames
-            if total is not (count parents) or total is not (count filenames) or total is not (count flags) then error "Inventory changed"
+            if total is not (count parents) or total is not (count filenames) then error "Inventory changed"
+            if not windowInventory then
+                if total is not (count flags) then error "Inventory changed"
+            end if
             if not (my sameText(my encodeRows(officeNames), my encodeRows(name of every __OBJECT__))) then error "Inventory changed"
             set rowsFound to {}
             repeat with i from 1 to total
-                set end of rowsFound to {item i of officeNames as text, my resolvedPath(item i of parents as text, item i of filenames as text), item i of flags as boolean}
+                if windowInventory then
+                    set end of rowsFound to {item i of officeNames as text, item i of parents as text, item i of filenames as text}
+                else
+                    set end of rowsFound to {item i of officeNames as text, my resolvedPath(item i of parents as text, item i of filenames as text), item i of flags as boolean}
+                end if
             end repeat
             return rowsFound
         on error
@@ -78,7 +85,11 @@ on listDocuments()
             set rowsFound to {}
             repeat with i from 1 to count __OBJECT__s
                 set f to __OBJECT__ i
-                set end of rowsFound to {name of f as text, my localPath(f), saved of f as boolean}
+                if windowInventory then
+                    set end of rowsFound to {name of f as text, path of f as text, full name of f as text}
+                else
+                    set end of rowsFound to {name of f as text, my localPath(f), saved of f as boolean}
+                end if
             end repeat
             return rowsFound
         end try
@@ -91,8 +102,8 @@ on performCommand(argv)
     if actionName is "capture" then set destinationFile to POSIX file (item 4 of argv)
     with timeout of 20 seconds
         tell application id "__APP__"
-            if actionName is "list" then
-                set payloadRows to my listDocuments()
+            if actionName is "list" or actionName is "window-documents" then
+                set payloadRows to my listDocuments(actionName is "window-documents")
             else if actionName is "untitled-captions" then
                 set f to __OBJECT__ (item 2 of argv)
                 if path of f as text is not "" then error "Expected an untitled source"

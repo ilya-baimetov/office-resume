@@ -123,7 +123,7 @@ private func runningHost(_ app: Office) async throws -> (NSRunningApplication, D
 private struct OfficeHostAdapter {
     let prepareNew: (_ folder: URL, _ stagedURL: URL, _ entry: PlannedHost) async throws -> HostOperation<PlannedHost>
     let prepareExisting: (_ folder: URL) async throws -> Void
-    let closeBeforeQuit: (_ folder: URL) async throws -> Void
+    let closeBeforeQuit: (_ folder: URL) async throws -> (() throws -> Void)?
     let resume: (_ process: NSRunningApplication, _ launch: Date, _ folder: URL,
                  _ entry: PlannedHost, _ launchingWithoutWindows: Bool,
                  _ outstandingOutlook: [PlannedHost]) async throws -> HostOperation<(Date, Int)>
@@ -192,6 +192,7 @@ private struct OfficeHostAdapter {
                 },
                 closeBeforeQuit: { folder in
                     try await closeEditorDocuments(app, in: folder)
+                    return nil
                 },
                 resume: { process, launch, folder, entry, launchingWithoutWindows, _ in
                     func completed(_ skipped: Int) throws -> (Date, Int) {
@@ -221,7 +222,7 @@ private struct OfficeHostAdapter {
 private func quitCapturedHost(_ app: Office, entry: PlannedHost, root: URL) async throws {
     let (process, _) = try await runningHost(app)
     guard entry.matches(process) else { throw Failure("The application was restarted during capture. Its new windows were left open.") }
-    try await OfficeHostAdapter.forApp(app).closeBeforeQuit(entry.directory(app, in: root))
+    let verifyBeforeTermination = try await OfficeHostAdapter.forApp(app).closeBeforeQuit(entry.directory(app, in: root))
     // Launch Services can briefly omit a live host while its last window closes.
     // Keep checking the exact process captured before document close.
     if process.isTerminated { return }
@@ -233,6 +234,8 @@ private func quitCapturedHost(_ app: Office, entry: PlannedHost, root: URL) asyn
     DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
     defer { timeout.cancel(); exit.cancel(); completion.finish() }
     if process.isTerminated { return }
+    try verifyBeforeTermination?()
+    try Task.checkCancellation()
     guard process.terminate() else {
         if process.isTerminated || (kill(process.processIdentifier, 0) != 0 && errno == ESRCH) { return }
         throw Failure("The application declined to quit.")

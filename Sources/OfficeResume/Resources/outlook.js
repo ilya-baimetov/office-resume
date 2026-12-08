@@ -126,6 +126,20 @@ function resumeView(app, state, entry, mode, attempt) {
     return true;
 }
 
+// Query the typed main-window collection. A missing view invalidates the whole
+// result: it could be a second mail window. Compose and message bodies are never read.
+function mailFolderWindows(app) {
+    let mail;
+    for (const window of app.mainWindows()) {
+        const view = window.view();
+        if (typeof view !== "string" || !view) throw new Error("Unreadable Outlook main window");
+        if (view !== "mail view") continue;
+        if (mail) return [];
+        mail = window;
+    }
+    return mail ? [{kind: "mainWindow", view: "mail view", title: mail.name(), bounds: mail.bounds()}] : [];
+}
+
 function resume(app, state, mode) {
     if (state.version !== 1 || !Array.isArray(state.windows)) throw new Error("Unknown Outlook checkpoint");
     let restored = 0;
@@ -140,23 +154,22 @@ function resume(app, state, mode) {
         } catch (_) { skipped++; }
     }
     const needsFolders = state.windows.some(entry => Array.isArray(entry.folderPath) && entry.folderPath.length > 0);
-    if (!needsFolders) return {restored, skipped};
-    const mainWindows = [];
+    // Swift restores AX drafts after this script returns. Classify the mail windows
+    // after those mutations, once, rather than taking a snapshot that will be stale.
+    if (!needsFolders || state.windows.some(entry => entry.kind === "draftText")) return {restored, skipped};
     try {
-        for (const w of app.windows()) {
-            if (w.class() === "mainWindow") {
-                mainWindows.push({kind: "mainWindow", bounds: w.bounds(), view: w.view(), title: w.name()});
-            }
-        }
-        return {restored, skipped, mainWindows};
+        return {restored, skipped, mainWindows: mailFolderWindows(app)};
     } catch (_) {
-        // Return only complete main-window snapshots; fallback in Swift re-queries if needed.
         return {restored, skipped};
     }
 }
 
 function run(args) {
     const app = Application("com.microsoft.Outlook");
+    if (args[0] === "folder-windows") {
+        if (!app.running()) throw new Error("Outlook is closed");
+        return JSON.stringify({mainWindows: mailFolderWindows(app)});
+    }
     if (["capture", "prepare", "automatic-capture"].includes(args[0])) {
         if (!app.running()) throw new Error("Outlook is closed");
         return JSON.stringify({version: 1, windows: inspect(app, args[0] === "prepare", args[0] === "automatic-capture")});
