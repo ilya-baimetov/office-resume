@@ -33,30 +33,63 @@ func namedViewAssignments(saved: [Window], live: [Window]) throws -> [(saved: In
     return result
 }
 
-private func namedFrameMatches(_ saved: Window, _ live: Window) -> Bool {
-    if exactFrameMatches(saved, live) { return true }
-    guard let origin = saved.position, let size = saved.size,
-          let main = NSScreen.screens.first else { return false }
-    // AX uses global top-left coordinates. NSScreen uses bottom-left coordinates.
-    func axFrame(_ rect: CGRect) -> CGRect {
-        CGRect(x: rect.minX, y: main.frame.maxY - rect.maxY, width: rect.width, height: rect.height)
-    }
-    let frame = CGRect(origin: origin, size: size)
-    for screen in NSScreen.screens {
-        if let clipped = constrainedWindowFrame(frame, display: axFrame(screen.frame), visible: axFrame(screen.visibleFrame)) {
-            var expected = saved
-            expected.position = clipped.origin
-            expected.size = clipped.size
-            if exactFrameMatches(expected, live) { return true }
+private func screenBounds(from screens: [(display: CGRect, visible: CGRect)]? = nil) -> [(display: CGRect, visible: CGRect)] {
+    if let screens { return screens }
+    let read: () -> [(display: CGRect, visible: CGRect)] = {
+        guard let main = NSScreen.screens.first else { return [] }
+        // AX uses global top-left coordinates. NSScreen uses bottom-left coordinates.
+        func axFrame(_ rect: CGRect) -> CGRect {
+            CGRect(x: rect.minX, y: main.frame.maxY - rect.maxY, width: rect.width, height: rect.height)
         }
+        return NSScreen.screens.map { (axFrame($0.frame), axFrame($0.visibleFrame)) }
     }
-    return false
+    return Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read)
+}
+
+func namedFrameMatches(_ saved: Window, _ live: Window,
+                               screens: [(display: CGRect, visible: CGRect)]? = nil) -> Bool {
+    guard let origin = saved.position, let size = saved.size else { return exactFrameMatches(saved, live) }
+    let frame = CGRect(origin: origin, size: size)
+    let available = screenBounds(from: screens)
+    if let projected = projectedWindowFrame(frame, screens: available) {
+        var expected = saved
+        expected.position = projected.origin
+        expected.size = projected.size
+        return exactFrameMatches(expected, live)
+    }
+    return exactFrameMatches(saved, live)
 }
 
 // Some Office documents open over the Dock but macOS clamps a later AX resize to the
 // usable display area. Accept precisely that frame when the original was on one display.
 func constrainedWindowFrame(_ frame: CGRect, display: CGRect, visible: CGRect) -> CGRect? {
     guard !frame.isEmpty, !visible.isEmpty, display.contains(frame), !visible.contains(frame) else { return nil }
+    let width = min(frame.width, visible.width), height = min(frame.height, visible.height)
+    return CGRect(x: max(visible.minX, min(frame.minX, visible.maxX - width)),
+                  y: max(visible.minY, min(frame.minY, visible.maxY - height)), width: width, height: height)
+}
+
+/// Project a saved window frame onto the best currently connected display's visible area
+/// so unplugged monitors, spanning windows, or overhanging frames restore cleanly without failing.
+func projectedWindowFrame(_ frame: CGRect, screens: [(display: CGRect, visible: CGRect)]) -> CGRect? {
+    guard !frame.isEmpty, !screens.isEmpty else { return nil }
+    for screen in screens where screen.display.contains(frame) {
+        if screen.visible.contains(frame) { return frame }
+        return constrainedWindowFrame(frame, display: screen.display, visible: screen.visible)
+    }
+    let valid = screens.filter { !$0.visible.isEmpty }
+    guard !valid.isEmpty else { return nil }
+    let target = valid.max { lhs, rhs in
+        let lArea = lhs.display.intersection(frame)
+        let rArea = rhs.display.intersection(frame)
+        let lScore = lArea.isNull ? 0 : lArea.width * lArea.height
+        let rScore = rArea.isNull ? 0 : rArea.width * rArea.height
+        if lScore != rScore { return lScore < rScore }
+        let lDist = hypot(lhs.visible.midX - frame.midX, lhs.visible.midY - frame.midY)
+        let rDist = hypot(rhs.visible.midX - frame.midX, rhs.visible.midY - frame.midY)
+        return lDist > rDist
+    } ?? valid[0]
+    let visible = target.visible
     let width = min(frame.width, visible.width), height = min(frame.height, visible.height)
     return CGRect(x: max(visible.minX, min(frame.minX, visible.maxX - width)),
                   y: max(visible.minY, min(frame.minY, visible.maxY - height)), width: width, height: height)
@@ -74,12 +107,18 @@ func exactFrameMatches(_ saved: Window, _ live: Window) -> Bool {
 }
 
 private func addExcelView(file: URL, observed: Int) throws {
-    // Excel.sdef exposes "new window on workbook". Compare the full path and the
-    // workbook's own window count inside the script before requesting a single new view.
+    // Excel.sdef exposes "new window on workbook". Compare canonically normalized,
+    // symlink-resolved paths and the workbook's own window count before adding a view.
+    let canonical = file.isFileURL ? file.resolvingSymlinksInPath().path : file.absoluteString
     let script = """
         use framework "Foundation"
+        on canonicalPath(p)
+            set s to current application's NSString's stringWithString:p
+            if p starts with "/" then set s to s's stringByResolvingSymlinksInPath()
+            return s's precomposedStringWithCanonicalMapping()
+        end canonicalPath
         on run argv
-            set requestedFile to item 1 of argv
+            set requestedFile to my canonicalPath(item 1 of argv)
             set observedCount to (item 2 of argv) as integer
             if not (application id "com.microsoft.Excel" is running) then error "Excel has exited"
             with timeout of 8 seconds
@@ -94,7 +133,7 @@ private func addExcelView(file: URL, observed: Int) throws {
                                     set localName to POSIX path of (localName as alias)
                                 end try
                             end if
-                            if ((current application's NSString's stringWithString:localName)'s isEqualToString:requestedFile) as boolean then
+                            if ((my canonicalPath(localName))'s isEqualToString:requestedFile) as boolean then
                                 if matchedBook is not missing value then error "More than one workbook matches this path"
                                 set matchedBook to b
                             end if
@@ -108,40 +147,44 @@ private func addExcelView(file: URL, observed: Int) throws {
             return "ok"
         end run
         """
-    let task = Process(), output = Pipe()
-    task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-    task.arguments = ["-e", script, file.path, String(observed)]
-    task.standardOutput = output
-    task.standardError = output
-    try task.run()
-    let reply = output.fileHandleForReading.readDataToEndOfFile()
-    task.waitUntilExit()
-    guard task.terminationStatus == 0 else {
-        throw Failure(String(decoding: reply.prefix(1000), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
-    }
+    _ = try runSubprocess("/usr/bin/osascript", ["-e", script, canonical, String(observed)], timeout: .seconds(10))
 }
 
 func restoreNamedViews(app: Office, entry: PlannedHost, process captured: NSRunningApplication? = nil) async throws {
     guard app != .outlook else { return }  // Outlook's adapter verifies mailbox views.
     let groups = Dictionary(grouping: entry.windows.compactMap { view in
-        view.file.map { ($0.standardizedFileURL, view) }
+        view.file.map { ($0.isFileURL ? $0.standardizedFileURL : $0, view) }
     }, by: { $0.0 })
     guard !groups.isEmpty else { return }
     guard let process = captured ?? app.running, !process.isTerminated else { throw Failure("The editor closed before restoring its window layout.") }
 
-    let live = Dictionary(grouping: try windows(process).compactMap { element -> Window? in
-        guard let file = documentURL(element) else { return nil }
+    let screens = await MainActor.run { screenBounds() }
+    // Layout is optional once the documents have been recovered.
+    try Task.checkCancellation()
+    guard let visibleWindows = try? windows(process) else { return }
+    let live = Dictionary(grouping: visibleWindows.compactMap { element -> Window? in
+        guard let file = editorWindowURL(element) else { return nil }
         return record(element, file: file)
-    }, by: { $0.file?.standardizedFileURL })
-    var problems: [String] = []
+    }, by: { $0.file.map { $0.isFileURL ? $0.standardizedFileURL : $0 } })
     for (file, group) in groups {
         if group.count == 1, let views = live[file], views.count == 1,
-           namedFrameMatches(group[0].1, views[0]) { continue }
-        do { try await restoreViews(of: file, saved: group.map { $0.1 }, app: app, process: process) }
+           namedFrameMatches(group[0].1, views[0], screens: screens) { continue }
+        do { try await restoreViews(of: file, saved: group.map { $0.1 }, app: app, process: process, screens: screens) }
         catch is CancellationError { throw CancellationError() }
-        catch { problems.append(error.localizedDescription) }
+        catch {
+            // Window layout placement is best-effort: keep restoring remaining views without failing.
+            print("\(app): skipped layout for \(file.lastPathComponent) (\(error.localizedDescription))")
+        }
     }
-    if !problems.isEmpty { throw Failure(problems.joined(separator: "\n")) }
+}
+
+private func localizedMenuTitles(for key: String, fallback: String, in process: NSRunningApplication) -> Set<String> {
+    var titles: Set<String> = [fallback]
+    if let bundleURL = process.bundleURL, let bundle = Bundle(url: bundleURL) {
+        let localized = bundle.localizedString(forKey: key, value: fallback, table: nil)
+        if !localized.isEmpty { titles.insert(localized) }
+    }
+    return titles
 }
 
 private func addViewFromWindowMenu(file: URL, target: AXUIElement, process: NSRunningApplication,
@@ -150,12 +193,12 @@ private func addViewFromWindowMenu(file: URL, target: AXUIElement, process: NSRu
     func focusedFile() -> URL? {
         guard let focused = attribute(host, kAXFocusedWindowAttribute),
               CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
-        return documentURL(focused as! AXUIElement)
+        return editorWindowURL(focused as! AXUIElement)
     }
     func children(_ parent: AXUIElement) -> [AXUIElement] {
         attribute(parent, kAXChildrenAttribute) as? [AXUIElement] ?? []
     }
-    guard !process.isTerminated, documentURL(target) == file else { throw Failure("The source view changed.") }
+    guard !process.isTerminated, editorWindowURL(target) == file else { throw Failure("The source view changed.") }
     if attribute(target, kAXMinimizedAttribute) as? Bool == true {
         guard AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success else {
             throw Failure("Could not unminimize the source window.")
@@ -165,32 +208,39 @@ private func addViewFromWindowMenu(file: URL, target: AXUIElement, process: NSRu
     guard AXUIElementPerformAction(target, kAXRaiseAction as CFString) == .success else {
         throw Failure("Could not raise the source window.")
     }
-    for _ in 0..<15 where focusedFile() != file {
-        try await Task.sleep(nanoseconds: 100_000_000)
+    for _ in 0..<10 where focusedFile() != file {
+        try await Task.sleep(nanoseconds: 80_000_000)
     }
+    let windowTitles = localizedMenuTitles(for: "Window", fallback: "Window", in: process)
+    let newWindowTitles = localizedMenuTitles(for: "New Window", fallback: "New Window", in: process)
     guard let bar = attribute(host, kAXMenuBarAttribute), CFGetTypeID(bar) == AXUIElementGetTypeID(),
-          let windowMenu = children(bar as! AXUIElement).first(where: { attribute($0, kAXTitleAttribute) as? String == "Window" }),
+          let windowMenu = children(bar as! AXUIElement).first(where: {
+              (attribute($0, kAXTitleAttribute) as? String).map { windowTitles.contains($0) } == true
+          }),
           let menu = children(windowMenu).first,
-          let newWindow = children(menu).first(where: { attribute($0, kAXTitleAttribute) as? String == "New Window" }),
+          let newWindow = children(menu).first(where: {
+              (attribute($0, kAXTitleAttribute) as? String).map { newWindowTitles.contains($0) } == true
+          }),
           attribute(newWindow, kAXEnabledAttribute) as? Bool == true else {
         throw Failure("The editor's New Window command is unavailable.")
     }
-    guard try windows(process).filter({ documentURL($0) == file }).count == observed,
+    guard try windows(process).filter({ editorWindowURL($0) == file }).count == observed,
           process.isActive, focusedFile() == file else { throw Failure("The active document changed before adding a view.") }
     guard AXUIElementPerformAction(newWindow, kAXPressAction as CFString) == .success else {
         throw Failure("The editor declined to create a view.")
     }
 }
 
-private func restoreViews(of file: URL, saved: [Window], app: Office, process: NSRunningApplication) async throws {
+private func restoreViews(of file: URL, saved: [Window], app: Office, process: NSRunningApplication,
+                          screens: [(display: CGRect, visible: CGRect)]) async throws {
     func views() throws -> [AXUIElement] {
         guard !process.isTerminated else { throw Failure("The editor restarted while restoring windows.") }
-        return try windows(process).filter { documentURL($0) == file }
+        return try windows(process).filter { editorWindowURL($0) == file }
     }
 
     var live = try views()
-    // The document adapter may have just opened this file. AX can initially lag its model.
-    for _ in 0..<15 where live.isEmpty {
+    // The document adapter may have just opened this file. Wait briefly for AX to register it.
+    for _ in 0..<8 where live.isEmpty {
         try await Task.sleep(nanoseconds: 100_000_000)
         live = try views()
     }
@@ -202,24 +252,23 @@ private func restoreViews(of file: URL, saved: [Window], app: Office, process: N
         } else {
             try await addViewFromWindowMenu(file: file, target: live[0], process: process, observed: previous)
         }
-        for _ in 0..<25 where live.count == previous {
+        for _ in 0..<15 where live.count == previous {
             try await Task.sleep(nanoseconds: 100_000_000)
             live = try views()
         }
-        guard live.count == previous + 1 else { throw Failure("The editor did not confirm exactly one new view of \(file.lastPathComponent).") }
+        guard live.count == previous + 1 else { break }
     }
-    let assignments = try namedViewAssignments(saved: saved, live: live.map(record))
+    let liveRecords = live.map { record($0, file: file) }
+    guard let assignments = try? namedViewAssignments(saved: saved, live: liveRecords) else { return }
     for pair in assignments {
         let target = live[pair.live]
-        guard documentURL(target) == file else { throw Failure("The window changed document during restore.") }
-        let frame = saved[pair.saved]
-        if !exactFrameMatches(frame, record(target)) { try place(target, frame) }
-    }
-    for attempt in 0..<15 {
-        let current = try views().map(record)
-        if let confirmed = try? namedViewAssignments(saved: saved, live: current),
-           confirmed.allSatisfy({ namedFrameMatches(saved[$0.saved], current[$0.live]) }) { break }
-        guard attempt < 14 else { throw Failure("Could not verify the restored views of \(file.lastPathComponent).") }
-        try await Task.sleep(nanoseconds: 100_000_000)
+        guard editorWindowURL(target) == file else { continue }
+        var frame = saved[pair.saved]
+        if let origin = frame.position, let size = frame.size,
+           let projected = projectedWindowFrame(CGRect(origin: origin, size: size), screens: screens) {
+            frame.position = projected.origin
+            frame.size = projected.size
+        }
+        if !exactFrameMatches(frame, record(target, file: file)) { try? place(target, frame) }
     }
 }

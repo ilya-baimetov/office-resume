@@ -42,6 +42,7 @@ private struct EditorItem: Codable {
     var beforeRestore: [String]?
     var newName: String?
     var newWindow: LiveWindow?
+    var clearingMarker: EditorInstance?
 
     func captureURL(_ directory: URL, _ format: String) -> URL {
         directory.appendingPathComponent(id.uuidString).appendingPathExtension(format)
@@ -67,27 +68,9 @@ private struct EditorInventory: Codable {
     }
 }
 
-func editorTool(_ path: String, _ args: [String], input: String? = nil, work: URL? = nil) throws -> Data {
-    let task = Process()
-    let output = Pipe()
-    task.executableURL = URL(fileURLWithPath: path)
-    task.arguments = args
-    task.currentDirectoryURL = work
-    task.standardOutput = output
-    task.standardError = output
-    let pipe = Pipe()
-    if input != nil { task.standardInput = pipe }
-    try task.run()
-    if let input {
-        try pipe.fileHandleForWriting.write(contentsOf: Data(input.utf8))
-        try pipe.fileHandleForWriting.close()
-    }
-    let data = output.fileHandleForReading.readDataToEndOfFile()
-    task.waitUntilExit()
-    guard task.terminationStatus == 0 else {
-        throw Failure(String(decoding: data.prefix(1024), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
-    }
-    return data
+func editorTool(_ path: String, _ args: [String], input: String? = nil, work: URL? = nil,
+                timeout: DispatchTimeInterval = .seconds(20)) throws -> Data {
+    try runSubprocess(path, args, input: input, work: work, timeout: timeout)
 }
 
 func confirmedEditorWindow<T>(_ identity: LiveWindow?, find: (LiveWindow) throws -> T?) throws -> T {
@@ -153,12 +136,18 @@ func templateWorkbookViewIndices(file: URL, recordedName: String, beforeRestore:
     return try untitledCaptionIndices(captions, titles: pathlessTitles)
 }
 
+private func sameEditorPath(_ lhs: String, _ rhs: String) -> Bool {
+    if lhs == rhs { return true }
+    guard let a = editorDocumentURL(lhs), let b = editorDocumentURL(rhs) else { return false }
+    return a == b
+}
+
 func namedEditorDocument(_ path: String, live: [EditorDocument], reopen: (String) async throws -> EditorDocument) async throws -> EditorDocument {
-    let matches = live.filter { $0.path == path }
+    let matches = live.filter { sameEditorPath($0.path, path) }
     guard !path.isEmpty, matches.count <= 1 else { throw Failure("Ambiguous original document") }
     if let document = matches.first { return document }
     let document = try await reopen(path)
-    guard document.path == path else { throw Failure("The editor opened a different original") }
+    guard sameEditorPath(document.path, path) else { throw Failure("The editor opened a different original") }
     return document
 }
 
@@ -167,8 +156,10 @@ private struct EditorAdapter {
     let ext: String
     let scriptSession: EditorScriptSession
     let seed: URL
+    let retryInventory: Bool
 
-    init(_ app: Office) throws {
+    init(_ app: Office, retryInventory: Bool = true) throws {
+        self.retryInventory = retryInventory
         let kind: String, capture: String, fragment: String
         switch app {
         case .word:
@@ -252,13 +243,16 @@ private struct EditorAdapter {
     }
 
     func list() throws -> [EditorDocument] {
-        let data = try scriptSession.run(["list"])
-        guard let rows = try JSONSerialization.jsonObject(with: data) as? [[Any]] else { throw Failure("Invalid editor document list") }
-        return try rows.map { row in
-            guard row.count == 3, let name = row[0] as? String, !name.isEmpty, let path = row[1] as? String,
-                  let saved = row[2] as? Bool else { throw Failure("Incomplete editor document identity") }
-            return EditorDocument(name: name, path: path, saved: saved)
+        func read() throws -> [EditorDocument] {
+            let data = try scriptSession.run(["list"])
+            guard let rows = try JSONSerialization.jsonObject(with: data) as? [[Any]] else { throw Failure("Invalid editor document list") }
+            return try rows.map { row in
+                guard row.count == 3, let name = row[0] as? String, !name.isEmpty, let path = row[1] as? String,
+                      let saved = row[2] as? Bool else { throw Failure("Incomplete editor document identity") }
+                return EditorDocument(name: name, path: path, saved: saved)
+            }
         }
+        return try retryInventory ? retryTransient(read) : read()
     }
 
     func act(_ verb: String, _ document: EditorDocument, _ extra: [String] = []) throws {
@@ -321,12 +315,18 @@ private struct EditorAdapter {
     }
 
     struct WindowSnapshot {
+        let app: Office
         let window: AXUIElement
         let file: URL?
         let title: String?
 
         func matches(_ document: EditorDocument) -> Bool {
-            if let file { return !document.path.isEmpty && file.path == document.path }
+            if let file {
+                guard !document.path.isEmpty else { return false }
+                if file.isFileURL { return file.path == document.path }
+                return editorDocumentURL(document.path) == file
+            }
+            if editorCaptionMatches(window, document, app: app) { return true }
             return title == document.name || title?.hasPrefix(document.name + " — ") == true
                 || title?.hasPrefix(document.name + "  -  ") == true
         }
@@ -335,9 +335,9 @@ private struct EditorAdapter {
     func windowSnapshot() -> [WindowSnapshot] {
         guard let process = app.running, let views = try? windows(process) else { return [] }
         return views.map { view in
-            let file = documentURL(view)
+            let file = editorWindowURL(view)
             let title = file == nil ? attribute(view, kAXTitleAttribute) as? String : nil
-            return WindowSnapshot(window: view, file: file, title: title)
+            return WindowSnapshot(app: app, window: view, file: file, title: title)
         }
     }
 
@@ -401,10 +401,20 @@ private struct EditorAdapter {
     }
 
     func restoredView(_ item: EditorItem, instance: EditorInstance, temp: URL) throws -> AXUIElement {
-        if app != .excel { return try confirmedEditorWindow(item.newWindow, find: view) }
         if let existing = try view(item.newWindow) { return existing }
         guard item.restoreStarted == instance, let name = item.newName, let process = app.running else {
             throw Failure("Cannot verify the recovered document window")
+        }
+        if app != .excel {
+            guard item.newWindow == nil, try list().filter({ $0.path.isEmpty && $0.name == name }).count == 1 else {
+                throw Failure("Cannot verify the recovered document window")
+            }
+            if let captions = try? untitledCaptions(name), let matched = (try? captionedViews(captions))?.first {
+                return matched
+            }
+            let doc = EditorDocument(name: name, path: "", saved: false)
+            if let matched = window(doc) { return matched }
+            return try confirmedEditorWindow(item.newWindow, find: view)
         }
         let live = try list()
         let captions = try untitledCaptions(name)
@@ -498,12 +508,27 @@ private struct EditorAdapter {
     }
 }
 
+private let cloudURLAllowedCharacters: CharacterSet = {
+    var set = CharacterSet(charactersIn: UnicodeScalar(0x21)!...UnicodeScalar(0x7E)!)
+    set.remove(charactersIn: "|\"<> ")
+    return set
+}()
+
 func editorDocumentURL(_ path: String) -> URL? {
     if path.hasPrefix("/") { return URL(fileURLWithPath: path).standardizedFileURL }
-    guard let url = URL(string: path) else { return nil }
+    let parsed: URL?
+    if let direct = URL(string: path) {
+        parsed = direct
+    } else if path.hasPrefix("https://"),
+              let encoded = path.addingPercentEncoding(withAllowedCharacters: cloudURLAllowedCharacters) {
+        parsed = URL(string: encoded)
+    } else {
+        parsed = nil
+    }
+    guard let url = parsed else { return nil }
     if url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost" { return url.standardizedFileURL }
-    guard url.scheme == "https", url.host != nil, url.user == nil, url.password == nil,
-          !url.absoluteString.contains("%7C"), !url.absoluteString.contains("|") else { return nil }
+    guard url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil,
+          !url.absoluteString.lowercased().contains("%7c"), !url.absoluteString.contains("|") else { return nil }
     return url
 }
 
@@ -540,11 +565,12 @@ private func editorCaptionMatches(_ view: AXUIElement, _ doc: EditorDocument, ap
     return [doc.name, base].contains { caption == $0 || caption.hasPrefix($0 + " — ") || caption.hasPrefix($0 + "  -  ") }
 }
 
-@MainActor
 func captureEditorWindows(_ app: Office, views: [AXUIElement], process: NSRunningApplication) async throws -> [Window] {
     let direct = views.map(editorWindowURL)
     let needsInventory = direct.contains(nil)
-    let permitted = needsInventory ? await AutomationSetup().probe(process.processIdentifier, false) : .closed
+    let permitted: AutomationAccess = if needsInventory {
+        await MainActor.run { AutomationSetup().probe } (process.processIdentifier, false)
+    } else { .closed }
     let docs = permitted == .allowed ? try EditorAdapter(app).list() : []
     guard app.running?.processIdentifier == process.processIdentifier else {
         throw Failure("Editor relaunched during capture")
@@ -558,16 +584,10 @@ func captureEditorWindows(_ app: Office, views: [AXUIElement], process: NSRunnin
     }
 }
 
-@MainActor
 func restoreEditorWindow(_ app: Office, original: URL, saved: Window) async throws {
-    let setup = AutomationSetup()
-    if app.running == nil {
-        guard let application = setup.installed(app) else { throw Failure("Editor is unavailable") }
-        _ = try await setup.open(application)
-    }
+    try await AutomationSetup().requireForCommand(app)
     guard let process = app.running else { throw Failure("Editor did not open") }
-    try await setup.requireForCommand(app, capturedPID: process.processIdentifier)
-    let host = try EditorAdapter(app)
+    let host = try EditorAdapter(app, retryInventory: false)
     let current = try host.list().filter { editorDocumentURL($0.path) == original }
     guard current.count <= 1 else { throw Failure("Document identity is ambiguous") }
     let document: EditorDocument
@@ -577,7 +597,7 @@ func restoreEditorWindow(_ app: Office, original: URL, saved: Window) async thro
     let exact = views.filter { editorWindowURL($0) == original }
     let match = exact.isEmpty ? views.filter { editorWindowURL($0) == nil && editorCaptionMatches($0, document, app: app) } : exact
     guard match.count == 1, let view = match.first else { throw Failure("Editor window could not be identified") }
-    try place(view, saved)
+    try? place(view, saved)
 }
 
 func prepareEditorSession(_ app: Office, in directory: URL) async throws {
@@ -618,14 +638,18 @@ func prepareEditorSession(_ app: Office, in directory: URL) async throws {
                     if item.protected { continue }
                     throw Failure("Original is no longer open")
                 }
-                if !doc.saved { try host.act("save", doc) }
+                if !doc.saved { try retryTransient { try host.act("save", doc) } }
             } else if let rebound = live.first(where: { $0.path == capture.path }), host.isCaptured(capture) {
-                try host.act("save", rebound)
+                try retryTransient { try host.act("save", rebound) }
             } else if let doc = live.first(where: { $0.path.isEmpty && $0.name == item.name }) {
-                let captions = try? host.untitledCaptions(doc.name)
-                state.items[i].untitledViewCount = captions?.count ?? 0
-                if let captions, captions.count > 1 {
-                    state.items[i].untitledFrames = try? host.captionedViews(captions).map(record)
+                // Only Excel recreates multi-view untitled workbooks; avoid persisting 0 or mismatched frames.
+                if app == .excel, let captions = try? host.untitledCaptions(doc.name), captions.count > 1,
+                   let frames = try? host.captionedViews(captions).map(record), frames.count == captions.count {
+                    state.items[i].untitledViewCount = captions.count
+                    state.items[i].untitledFrames = frames
+                } else {
+                    state.items[i].untitledViewCount = nil
+                    state.items[i].untitledFrames = nil
                 }
                 state.items[i].originalWindow = host.identity(doc)
                 try state.write(directory)
@@ -669,7 +693,7 @@ func closeEditorDocuments(_ app: Office, in directory: URL) async throws {
             guard matches.count <= 1 else { throw Failure("Ambiguous document path before close") }
             if let live = matches.first {
                 if item.path.isEmpty && !host.isCaptured(capture) { throw Failure("Capture is unavailable") }
-                try host.act("close", live)
+                try retryTransient { try host.act("close", live) }
             }
             state.items[i].closed = true
             try state.write(directory)
@@ -788,18 +812,20 @@ private func prepareTransfer(_ file: URL, host: EditorAdapter, package: URL, tem
     else { try editorTemplate(host.app, package: package, output: file, staging: temp, marker: try transferToken(file)) }
 }
 
-private func editorTransfer(_ file: URL, host: EditorAdapter) async throws -> EditorDocument {
-    let before = Set(try host.list().filter { $0.path.isEmpty }.map(\.name))
-    try await host.open(file)
+private func editorTransfer(_ file: URL, host: EditorAdapter, before: Set<String>) async throws -> EditorDocument {
+    try Task.checkCancellation()
     if host.app == .word {
-        _ = try await host.exact(file)
         guard let script = Bundle.module.url(forResource: "word_resume", withExtension: "applescript") else {
             throw Failure("Missing Word template restore adapter")
         }
         let result = try editorTool("/usr/bin/osascript", [script.path, "new-from-capture", file.path])
-        let name = String(decoding: result, as: UTF8.self).components(separatedBy: "\n")[0]
-        return try await host.wait { try createdEditorDocument(name, excluding: before, in: $0) }
+        let name = try createdWordWindow(String(decoding: result, as: UTF8.self)).name
+        // Word has verified the new document's path, body and template. Journal its
+        // returned name before a separate inventory or AX read can fail.
+        guard !before.contains(name) else { throw Failure("Word did not identify a new document") }
+        return EditorDocument(name: name, path: "", saved: false)
     }
+    try await host.open(file)
     if host.app == .excel {
         return try await host.wait { try templateWorkbook(file: file, before: before, live: $0) }
     }
@@ -834,9 +860,59 @@ private func dismissStartupGallery(_ process: NSRunningApplication, host: Editor
     _ = try windows(process)
 }
 
+/// Each attempt reconciles current host state with the item's journal before issuing any mutation.
+func restoreEditorItems(_ indices: Range<Int>, restore: (Int) async throws -> Void,
+                        onSkip: (Int, Error) -> Void) async throws {
+    var skipped = 0
+    for index in indices {
+        try Task.checkCancellation()
+        do {
+            try await retryTransientAsync { try await restore(index) }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            skipped += 1
+            onSkip(index, error)
+        }
+    }
+    try Task.checkCancellation()
+    if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
+}
+
+func cleanEditorTransfer(_ transfer: URL, wordPackage: URL?, liveSource: () throws -> EditorDocument?,
+                         closeSource: (EditorDocument) throws -> Void) throws {
+    let files = FileManager.default
+    guard files.fileExists(atPath: transfer.path) else { return }
+    func checkContents() throws {
+        if let wordPackage, !files.contentsEqual(atPath: wordPackage.path, andPath: transfer.path) {
+            throw Failure("The transfer document has newer saved edits")
+        }
+    }
+    if wordPackage != nil {
+        try checkContents()
+        if let source = try liveSource() { try closeSource(source) }
+    }
+    guard try liveSource() == nil else { throw Failure("The editor still has the transfer file open") }
+    try checkContents()
+    try files.removeItem(at: transfer)
+}
+
+/// A missing marker can confirm an interrupted deletion only for the same proven destination.
+func clearEditorMarker(owner: String, previouslyVerified: Bool, find: () throws -> String?,
+                       beforeClearing: () throws -> Void, clear: () throws -> String?) throws {
+    guard let found = try find() else {
+        guard previouslyVerified else { throw Failure("Cannot verify the recovered presentation marker") }
+        return
+    }
+    guard found == owner else { throw Failure("The marker belongs to a different presentation") }
+    try beforeClearing()
+    guard try clear() == owner else { throw Failure("Could not confirm removal of the presentation marker") }
+}
+
 func resumeEditorSession(_ app: Office, from directory: URL, capturedWithoutWindows: Bool = false) async throws {
     var state = try EditorInventory.load(directory, app)
-    let host = try EditorAdapter(app)
+    let host = try EditorAdapter(app, retryInventory: false)
     if app.running == nil {
         guard let bundle = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.rawValue) else { throw Failure("Editor unavailable") }
         let config = NSWorkspace.OpenConfiguration()
@@ -848,8 +924,8 @@ func resumeEditorSession(_ app: Office, from directory: URL, capturedWithoutWind
         try await dismissStartupGallery(process, host: host)
     }
     let localPaths = state.items.map(\.path).filter { $0.hasPrefix("/") }
-    if localPaths.count > 1 {
-        let livePaths = Set(try host.list().map(\.path))
+    if localPaths.count > 1, let live = try? host.list() {
+        let livePaths = Set(live.map(\.path))
         let missing = localPaths.filter { !livePaths.contains($0) && FileManager.default.fileExists(atPath: $0) }
         if missing.count > 1, Set(missing).count == missing.count {
             do {
@@ -857,6 +933,8 @@ func resumeEditorSession(_ app: Office, from directory: URL, capturedWithoutWind
                 _ = try await host.wait { docs in
                     Set(missing).isSubset(of: Set(docs.map(\.path))) ? docs.first : nil
                 }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 // Office may accept only part of an open request. Reconcile each exact path below.
             }
@@ -864,130 +942,143 @@ func resumeEditorSession(_ app: Office, from directory: URL, capturedWithoutWind
     }
     // A fresh AX document URL confirms each cached native identity just before placement.
     // Ambiguous, missing and cloud windows use the ordinary live reconciliation path.
-    let named = localPaths.count > 1 ? Dictionary(grouping: try host.list(), by: \.path) : [:]
+    let named = localPaths.count > 1 ? Dictionary(grouping: (try? host.list()) ?? [], by: \.path) : [:]
     let views = named.isEmpty ? [:] : Dictionary(grouping: host.windowSnapshot(), by: { $0.file?.path })
     let temp = try officeTemporaryDirectory()
-    var issues: [String] = []
-    var untitledIssue = false
-    for i in state.items.indices {
+    try await restoreEditorItems(state.items.indices) { i in
         let item = state.items[i]
-        do {
-            if item.path.isEmpty && item.restored == instance {
-                _ = try host.restoredView(item, instance: instance, temp: temp)
-                continue
-            }
-            guard try EditorInstance(app) == instance else { throw Failure("Editor relaunched during restore") }
-            var view: AXUIElement?
-            if !item.path.isEmpty {
-                if named[item.path]?.count == 1, let matches = views[item.path], matches.count == 1,
-                   documentURL(matches[0].window)?.path == item.path {
-                    view = matches[0].window
-                } else {
-                    let document = try await namedEditorDocument(item.path, live: host.list(), reopen: host.openOriginal)
-                    view = host.window(document)
-                }
+        if item.path.isEmpty && item.restored == instance {
+            _ = try host.restoredView(item, instance: instance, temp: temp)
+            return
+        }
+        guard try EditorInstance(app) == instance else { throw Failure("Editor relaunched during restore") }
+        var view: AXUIElement?
+        if !item.path.isEmpty {
+            if named[item.path]?.count == 1, let matches = views[item.path], matches.count == 1,
+               documentURL(matches[0].window)?.path == item.path {
+                view = matches[0].window
             } else {
-                let live = try host.list()
-                let capture = item.captureURL(directory, host.ext)
-                if instance == state.instance && !item.closed,
-                   let original = live.first(where: { $0.path.isEmpty && $0.name == item.name }) {
-                    guard let expected = item.originalWindow, host.identity(original) == expected else {
-                        throw Failure("Original untitled identity is unresolved")
-                    }
-                    continue
+                let document = try await namedEditorDocument(item.path, live: host.list(), reopen: host.openOriginal)
+                view = host.window(document)
+            }
+        } else {
+            let live = try host.list()
+            let capture = item.captureURL(directory, host.ext)
+            if instance == state.instance && !item.closed,
+               let original = live.first(where: { $0.path.isEmpty && $0.name == item.name }) {
+                guard let expected = item.originalWindow, host.identity(original) == expected else {
+                    throw Failure("Original untitled identity is unresolved")
                 }
-                let fragment = directory.appendingPathComponent(item.id.uuidString + "-fragment." + host.ext)
-                let package: URL
-                if item.protected && host.isCaptured(capture) {
-                    package = capture
-                } else {
-                    guard host.isCaptured(fragment) else { throw Failure("Untitled capture is unavailable") }
-                    package = fragment
-                }
-                let transfer = transferURL(item, host: host, temp: temp)
-                if let rebound = live.first(where: { $0.path == capture.path }) {
-                    guard instance == state.instance && !item.closed else { throw Failure("Capture has an unexpected live window") }
+                return
+            }
+            let fragment = directory.appendingPathComponent(item.id.uuidString + "-fragment." + host.ext)
+            let transfer = transferURL(item, host: host, temp: temp)
+            if let rebound = live.first(where: { $0.path == capture.path }) {
+                guard instance == state.instance && !item.closed else { throw Failure("Capture has an unexpected live window") }
+                // Preserve a full-fidelity rebound document: never close it only to restore a stale fragment.
+                if host.isCaptured(capture) {
                     try host.act("close", rebound)
                     state.items[i].closed = true
+                    state.items[i].protected = true
                     try state.write(directory)
+                } else {
+                    throw Failure("Rebound capture is incomplete; leaving live window open")
                 }
-                if item.restoreStarted != instance || item.newName == nil || (item.newWindow == nil && app != .excel) {
-                    var recovered: EditorDocument?
-                    if item.restoreStarted == instance {
-                        let prior = Set(item.beforeRestore ?? [])
-                        let oldNames = Set(prior.filter { $0.hasPrefix("untitled:") }.map { String($0.dropFirst(9)) })
-                        if app == .excel {
-                            recovered = try templateWorkbook(file: transfer, before: oldNames, live: live)
-                        } else if app == .powerpoint, let name = try host.markedPresentation(transfer) {
-                            recovered = try createdEditorDocument(name, excluding: oldNames, in: live)
-                        }
-                        let current = Set(live.filter { $0.path != transfer.path && $0.path != capture.path }.map(\.key))
-                        guard recovered != nil || (item.newName == nil && item.beforeRestore != nil && current.isSubset(of: prior)) else {
-                            throw Failure("An interrupted restore may already have opened an untitled window")
-                        }
+            }
+            let package: URL
+            if (state.items[i].protected || item.protected) && host.isCaptured(capture) {
+                package = capture
+            } else {
+                guard host.isCaptured(fragment) else { throw Failure("Untitled capture is unavailable") }
+                package = fragment
+            }
+            if item.restoreStarted != instance || item.newName == nil {
+                var recovered: EditorDocument?
+                if item.restoreStarted == instance {
+                    let prior = Set(item.beforeRestore ?? [])
+                    let oldNames = Set(prior.filter { $0.hasPrefix("untitled:") }.map { String($0.dropFirst(9)) })
+                    if app == .excel {
+                        recovered = try templateWorkbook(file: transfer, before: oldNames, live: live)
+                    } else if app == .powerpoint, let name = try host.markedPresentation(transfer) {
+                        recovered = try createdEditorDocument(name, excluding: oldNames, in: live)
                     }
-                    let document: EditorDocument
-                    if let recovered {
-                        document = recovered
-                    } else {
-                        try prepareTransfer(transfer, host: host, package: package, temp: temp)
-                        state.items[i].restoreStarted = instance
-                        state.items[i].beforeRestore = try host.list().filter { $0.path != transfer.path }.map(\.key)
-                        state.items[i].newName = nil
-                        state.items[i].newWindow = nil
-                        try state.write(directory)
-                        document = try await editorTransfer(transfer, host: host)
-                    }
-                    state.items[i].newName = document.name
-                    state.items[i].newWindow = host.identity(document)
-                    try state.write(directory)
-                    // Office's native document can precede its accessibility window.
-                    for _ in 0..<12 where state.items[i].newWindow == nil {
-                        if app == .excel, host.window(document) != nil { break }
-                        try await Task.sleep(nanoseconds: 150_000_000)
-                        if let anchor = host.identity(document) {
-                            state.items[i].newWindow = anchor
-                            try state.write(directory)
-                        }
+                    guard recovered != nil else {
+                        throw Failure("An interrupted restore has no confirmed destination")
                     }
                 }
-                guard let name = state.items[i].newName else { throw Failure("Missing restored document name") }
-                let confirmedView = try host.restoredView(state.items[i], instance: instance, temp: temp)
-                view = confirmedView
-                try host.restoreAdditionalViews(item, name: name, anchor: confirmedView)
-                if app == .powerpoint {
-                    let currentPath = view.flatMap(documentURL)?.path
-                    let owner = currentPath.flatMap { path in live.first(where: { $0.path == path })?.name } ?? name
-                    _ = try host.markedPresentation(transfer, clearFrom: owner)
-                }
-                if FileManager.default.fileExists(atPath: transfer.path) {
+                let document: EditorDocument
+                if let recovered {
+                    document = recovered
+                } else {
+                    try prepareTransfer(transfer, host: host, package: package, temp: temp)
                     if app == .word {
-                        guard FileManager.default.contentsEqual(atPath: package.path, andPath: transfer.path) else {
-                            throw Failure("The transfer document has newer saved edits")
+                        if try !host.list().contains(where: { $0.path == transfer.path }) {
+                            try await host.open(transfer)
                         }
-                        if let source = try host.list().first(where: { $0.path == transfer.path }) {
-                            try host.act("close-seed", source)
-                        }
+                        _ = try await host.exact(transfer)
                     }
-                    guard try !host.list().contains(where: { $0.path == transfer.path }) else {
-                        throw Failure("The transfer file still has a live window")
+                    let before = try host.list().filter { $0.path != transfer.path }
+                    var started = state
+                    started.items[i].restoreStarted = instance
+                    started.items[i].beforeRestore = before.map(\.key)
+                    started.items[i].newName = nil
+                    started.items[i].newWindow = nil
+                    started.items[i].clearingMarker = nil
+                    try started.write(directory)
+                    state = started
+                    document = try await editorTransfer(transfer, host: host, before: Set(before.filter { $0.path.isEmpty }.map(\.name)))
+                }
+                state.items[i].newName = document.name
+                state.items[i].newWindow = host.identity(document)
+                try state.write(directory)
+                // Office's native document can precede its accessibility window.
+                for _ in 0..<8 where state.items[i].newWindow == nil {
+                    if app == .excel, host.window(document) != nil { break }
+                    try await Task.sleep(nanoseconds: 120_000_000)
+                    if let anchor = host.identity(document) {
+                        state.items[i].newWindow = anchor
+                        try state.write(directory)
                     }
-                    try FileManager.default.removeItem(at: transfer)
                 }
             }
-            if !item.path.isEmpty || (item.untitledViewCount ?? 1) == 1,
-               let frame = item.frame, let view, !exactFrameMatches(frame, record(view)) {
-                try place(view, frame)
+            guard let name = state.items[i].newName else { throw Failure("Missing restored document name") }
+            let confirmedView = try host.restoredView(state.items[i], instance: instance, temp: temp)
+            view = confirmedView
+            try? host.restoreAdditionalViews(state.items[i], name: name, anchor: confirmedView)
+            if app == .powerpoint {
+                var owner = name
+                if let path = editorWindowURL(confirmedView) {
+                    let matches = try host.list().filter { editorDocumentURL($0.path) == path }
+                    guard matches.count == 1 else { throw Failure("Cannot identify the recovered presentation") }
+                    owner = matches[0].name
+                }
+                // Only an exact, journaled window can witness a prior deletion on a repeat.
+                let previouslyVerified = try item.clearingMarker == instance && host.view(item.newWindow).map { CFEqual($0, confirmedView) } == true
+                try clearEditorMarker(owner: owner, previouslyVerified: previouslyVerified,
+                                      find: { try host.markedPresentation(transfer) }, beforeClearing: {
+                    if state.items[i].clearingMarker != instance {
+                        var clearing = state
+                        clearing.items[i].clearingMarker = instance
+                        try clearing.write(directory)
+                        state = clearing
+                    }
+                }, clear: { try host.markedPresentation(transfer, clearFrom: owner) })
             }
-            if item.restored != instance {
-                state.items[i].restored = instance
-                try state.write(directory)
-            }
-        } catch {
-            if item.path.isEmpty { untitledIssue = true }
-            else { issues.append("\(item.name): \(error.localizedDescription)") }
+            try cleanEditorTransfer(transfer, wordPackage: app == .word ? package : nil, liveSource: {
+                try host.list().first { $0.path == transfer.path }
+            }, closeSource: { try host.act("close-seed", $0) })
         }
+        if !item.path.isEmpty || (item.untitledViewCount ?? 1) == 1,
+           let frame = item.frame, let view, !exactFrameMatches(frame, record(view)) {
+            try? place(view, frame)
+        }
+        if item.restored != instance {
+            var completed = state
+            completed.items[i].restored = instance
+            try completed.write(directory)
+            state = completed
+        }
+    } onSkip: { index, error in
+        print("\(app): skipped restoring \(state.items[index].name) (\(error.localizedDescription))")
     }
-    if untitledIssue { issues.append("Some work is still pending in the editor.") }
-    if !issues.isEmpty { throw Failure(issues.joined(separator: "\n")) }
 }

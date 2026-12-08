@@ -16,9 +16,16 @@ private struct CapturedDocument: Decodable {
     let state: Int
 }
 
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
+
 struct LiveWindow: Codable, Equatable {
     let launch: Double
     let number: Int
+
+    static func == (lhs: LiveWindow, rhs: LiveWindow) -> Bool {
+        lhs.number == rhs.number && abs(lhs.launch - rhs.launch) < 0.001
+    }
 }
 
 struct WindowReceipt: Codable {
@@ -95,17 +102,31 @@ private func resource(_ name: String, _ ext: String) throws -> URL {
 }
 
 private func call(_ bin: String, _ args: [String]) throws -> String {
-    let process = Process(), pipe = Pipe()
-    process.executableURL = URL(fileURLWithPath: bin)
-    process.arguments = args
-    process.standardOutput = pipe
-    process.standardError = pipe
-    try process.run()
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    let output = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-    guard process.terminationStatus == 0 else { throw Failure(output) }
-    return output
+    let data = try runSubprocess(bin, args, timeout: .seconds(30))
+    return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// Locate a real python3 interpreter without invoking macOS's xcrun stub (which pops a CLT install dialog).
+private func availablePython() -> String? {
+    let fm = FileManager.default
+    let candidates = [
+        "/Library/Developer/CommandLineTools/usr/bin/python3",
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3"
+    ]
+    if let found = candidates.first(where: { fm.isExecutableFile(atPath: $0) }) { return found }
+    if (try? runSubprocess("/usr/bin/xcode-select", ["-p"], timeout: .seconds(2))) != nil,
+       fm.isExecutableFile(atPath: "/usr/bin/python3") {
+        return "/usr/bin/python3"
+    }
+    return nil
+}
+
+private func wordBodyPython(_ args: [String]) throws -> String {
+    guard let python = availablePython() else {
+        throw Failure("Python runtime unavailable for in-place attachment")
+    }
+    return try call(python, [resource("word_body", "py").path] + args)
 }
 
 private func word(_ args: [String]) throws -> String {
@@ -118,12 +139,14 @@ private func inspect(_ url: URL) throws -> String {
 }
 
 private func openWordFile(_ url: URL) async throws {
+    try Task.checkCancellation()
     guard try inspect(url) == "closed" else { return }
     guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Office.word.rawValue) else {
         throw Failure("Word is unavailable")
     }
     let config = NSWorkspace.OpenConfiguration()
     config.activates = false
+    try Task.checkCancellation()
     _ = try await NSWorkspace.shared.open([url], withApplicationAt: app, configuration: config)
     for _ in 0..<40 {
         if try inspect(url) != "closed" { return }
@@ -153,6 +176,10 @@ private func waitForIdentity(_ url: URL, expected: LiveWindow? = nil) async thro
 }
 
 func windowNumber(_ view: AXUIElement, process: NSRunningApplication, launch: Date) -> LiveWindow? {
+    var cgWindowID: CGWindowID = 0
+    if _AXUIElementGetWindow(view, &cgWindowID) == .success, cgWindowID != 0 {
+        return LiveWindow(launch: launch.timeIntervalSince1970, number: Int(cgWindowID))
+    }
     guard let position: CGPoint = geometry(view, kAXPositionAttribute, .cgPoint, .zero),
           let size: CGSize = geometry(view, kAXSizeAttribute, .cgSize, .zero) else { return nil }
     let title = attribute(view, kAXTitleAttribute) as? String
@@ -196,49 +223,67 @@ private func transferSource(package: URL, work: URL, ordinal: Int) -> URL {
     work.appendingPathComponent("Source-\(package.deletingLastPathComponent().lastPathComponent)-\(ordinal).docx")
 }
 
-private func closeTransferSource(_ source: URL, hash: String) throws {
-    guard FileManager.default.fileExists(atPath: source.path) else { return }
-    guard try digest(source) == hash else { throw Failure("The recovery source has changed and was preserved") }
-    let status = try inspect(source)
-    if status != "closed" {
-        guard status == "clean", try word(["close-source", source.path]) == "closed" else {
+func removeUnchangedWordSource(_ source: URL, unchanged: () throws -> Bool,
+                               status: () throws -> String, closeSource: () throws -> String) throws {
+    guard try unchanged() else { throw Failure("The recovery source has changed and was preserved") }
+    let statusBeforeClose = try status()
+    if statusBeforeClose != "closed" {
+        guard statusBeforeClose == "clean", try closeSource() == "closed" else {
             throw Failure("The recovery source has live edits and was preserved")
         }
     }
+    guard try status() == "closed", try unchanged() else { throw Failure("The recovery source could not be safely removed") }
     try FileManager.default.removeItem(at: source)
 }
 
+private func closeTransferSource(_ source: URL, hash: String) throws {
+    guard FileManager.default.fileExists(atPath: source.path) else { return }
+    try removeUnchangedWordSource(source, unchanged: { try digest(source) == hash },
+                                  status: { try inspect(source) }, closeSource: { try word(["close-source", source.path]) })
+}
+
 private func requestWordProof(original: URL, source: String, attempt: AttachmentAttempt, root: URL) throws {
-    // LaunchServices grants Word access to this one scratch file. Keep it
-    // separate from the durable proof until the live export has succeeded.
+    // LaunchServices grants Word access to this one disposable scratch file. Seed from
+    // blank.docx to avoid copying large originals or triggering Read-Only Recommended prompts.
     let scratch = try officeTemporaryDirectory().appendingPathComponent("Verify-" + UUID().uuidString + ".docx")
-    try editCopy(of: original, at: scratch)
-    let seedHash = try digest(scratch)
+    let seed = Bundle.module.url(forResource: "blank", withExtension: "docx", subdirectory: "EditorSeeds") ?? original
+    let seedHash = try digest(seed)
+    try editCopy(of: seed, at: scratch)
+    guard let identity = wordFileID(scratch) else { throw Failure("Cannot identify the Word verification file") }
+    func unchangedSeed() throws -> Bool {
+        guard wordFileID(scratch) == identity else { return false }
+        return try digest(scratch) == seedHash
+    }
+    var settled = false
     defer {
-        // A failure before export can leave the unmodified seed open. Preserve
-        // any file or window whose contents subsequently changed.
-        if FileManager.default.fileExists(atPath: scratch.path) {
-            try? closeTransferSource(scratch, hash: seedHash)
+        if settled && FileManager.default.fileExists(atPath: scratch.path) {
+            try? removeUnchangedWordSource(scratch, unchanged: unchangedSeed, status: { try inspect(scratch) },
+                                           closeSource: { try word(["close-source", scratch.path]) })
         }
     }
     _ = try call("/usr/bin/open", ["-g", "-b", Office.word.rawValue, scratch.path])
-    for _ in 0..<40 {
+    for _ in 0..<25 {
         if try inspect(scratch) != "closed" { break }
-        Thread.sleep(forTimeInterval: 0.15)
+        Thread.sleep(forTimeInterval: 0.12)
     }
-    guard try inspect(scratch) == "clean", try word(["close-source", scratch.path]) == "closed" else {
+    guard try unchangedSeed(), try inspect(scratch) == "clean", try word(["close-source", scratch.path]) == "closed",
+          try inspect(scratch) == "closed", try unchangedSeed() else {
         throw Failure("Could not prepare the disposable verification file")
     }
+    settled = true
     _ = try requireRestoreIdentity(liveIdentity(original), expected: attempt.target.window)
     let operation = source == "verify" ? "verify" : "apply"
+    // A timed-out command can still own its destination. Leave the scratch file in place.
+    settled = false
     guard try word([operation, original.path, source, scratch.path]) == "ok",
           try inspect(scratch) == "closed" else { throw Failure("Word did not finish the live export") }
+    settled = true
     _ = try requireRestoreIdentity(liveIdentity(original), expected: attempt.target.window)
     try publishFile(scratch, to: root.appendingPathComponent(attempt.proofName))
 }
 
 private func verifyWordProof(package: URL, proof: URL) throws {
-    _ = try call("/usr/bin/python3", [resource("word_body", "py").path, "verify", package.path, proof.path])
+    _ = try wordBodyPython(["verify", package.path, proof.path])
 }
 
 private func resumeAttachmentAttempt(_ doc: CapturedDocument, package: URL, work: URL, root: URL) throws -> URL? {
@@ -268,8 +313,7 @@ private func resumeAttachmentAttempt(_ doc: CapturedDocument, package: URL, work
         guard let path = doc.original, let fingerprint = doc.originalSHA256,
               current.resolvingSymlinksInPath() == URL(fileURLWithPath: path).resolvingSymlinksInPath(),
               try digest(current) == fingerprint else { return false }
-        return try call("/usr/bin/python3", [resource("word_body", "py").path, "eligible",
-                                             current.path, package.path]) == "attach"
+        return try wordBodyPython(["eligible", current.path, package.path]) == "attach"
     }, verifyCurrent: {
         // A dirty window is only inspected; a mismatch leaves its edits intact.
         if manager.fileExists(atPath: proof.path) { try manager.removeItem(at: proof) }
@@ -294,8 +338,7 @@ private func attachEdits(_ doc: CapturedDocument, _ original: URL, package: URL,
                          work: URL, root: URL) async throws {
     guard let oldFingerprint = doc.originalSHA256 else { throw Failure("Missing original fingerprint") }
     try secureLocalOriginal(original)
-    let script = try resource("word_body", "py").path
-    let strategy = try call("/usr/bin/python3", [script, "eligible", original.path, package.path])
+    let strategy = try wordBodyPython(["eligible", original.path, package.path])
     try await openWordFile(original)
     let window = try await waitForIdentity(original)
 
@@ -308,13 +351,14 @@ private func attachEdits(_ doc: CapturedDocument, _ original: URL, package: URL,
     }
     let status = try inspect(original)
     if status == "dirty" {
-        // Word may already have the exact captured edits, e.g. after relaunch
-        // without a receipt. Verify in place; this path cannot overwrite live work.
+        // Verify an already-dirty window read-only without persisting attaching.json first,
+        // so divergent user edits never poison retries and can fall back to copy recovery.
         let attempt = AttachmentAttempt(id: UUID(), target: receipt)
-        try persist(JSONEncoder().encode(attempt), to: work.appendingPathComponent("attaching.json"))
-        guard try resumeAttachmentAttempt(doc, package: package, work: work, root: root) != nil else {
-            throw Failure("The already-open Word window disappeared during verification")
-        }
+        let proof = root.appendingPathComponent(attempt.proofName)
+        defer { try? FileManager.default.removeItem(at: proof) }
+        try requestWordProof(original: original, source: "verify", attempt: attempt, root: root)
+        try verifyWordProof(package: package, proof: proof)
+        try persist(JSONEncoder().encode(receipt), to: receiptURL)
         return
     }
     guard status == "clean" else { throw Failure("Original is unavailable or read-only") }
@@ -345,13 +389,47 @@ private func attachEdits(_ doc: CapturedDocument, _ original: URL, package: URL,
 
 // Persist the intent before creating a pathless document. It has no URL to use
 // for deduplication if the command is interrupted before Word returns its name.
-private struct UntitledRestore: Codable {
+struct UntitledRestore: Codable {
     let launch: Double
     var window: LiveWindow?
     var name: String?
+
+    func owns(_ currentName: String, window current: LiveWindow) -> Bool {
+        name == currentName && abs(launch - current.launch) < 0.001 && window == current
+    }
+
 }
 
-private func restoreUntitled(_ doc: CapturedDocument, package: URL, work: URL, legacyCopy: URL) async throws {
+func recordedWordWindowIndex(_ expected: LiveWindow, among windows: [LiveWindow?]) throws -> Int? {
+    if let index = windows.firstIndex(of: expected) { return index }
+    guard !windows.contains(nil) else { throw Failure("Cannot identify an existing Word window while resuming untitled work") }
+    return nil
+}
+
+private func verifiedUntitledOwner(name: String, app: NSRunningApplication, journals: [URL]) throws -> Bool {
+    guard let launch = app.launchDate else { return false }
+    let caption = try word(["untitled-caption", name])
+    let matches = try windows(app).filter {
+        documentURL($0) == nil && (attribute($0, kAXTitleAttribute) as? String) == caption
+    }
+    guard matches.count == 1, let current = windowNumber(matches[0], process: app, launch: launch) else { return false }
+    return journals.contains { file in
+        guard let data = try? Data(contentsOf: file),
+              let prior = try? JSONDecoder().decode(UntitledRestore.self, from: data) else { return false }
+        return prior.owns(name, window: current)
+    }
+}
+
+func createdWordWindow(_ acknowledgement: String) throws -> (name: String, caption: String) {
+    let fields = acknowledgement.trimmingCharacters(in: .newlines).components(separatedBy: "\n")
+    guard fields.count == 2, !fields[0].isEmpty, !fields[1].isEmpty else {
+        throw Failure("Cannot identify the new untitled Word document")
+    }
+    return (fields[0], fields[1])
+}
+
+private func restoreUntitled(_ doc: CapturedDocument, package: URL, work: URL, legacyCopy: URL,
+                             untitledJournals: [URL]) async throws {
     let manager = FileManager.default
     let journal = work.appendingPathComponent("untitled.json")
     let source = transferSource(package: package, work: work, ordinal: doc.ordinal)
@@ -361,22 +439,19 @@ private func restoreUntitled(_ doc: CapturedDocument, package: URL, work: URL, l
     let placement = [doc.left, doc.top, doc.width, doc.height].map { String(Int($0.rounded())) } + [String(doc.state)]
     if manager.fileExists(atPath: journal.path) {
         let prior = try JSONDecoder().decode(UntitledRestore.self, from: Data(contentsOf: journal))
-        if let app = Office.word.running, let launch = app.launchDate,
-           prior.launch == launch.timeIntervalSince1970 {
-            guard let expected = prior.window, let name = prior.name else {
-                throw Failure("Word may have created an untitled document during an interrupted restore. Its windows were preserved.")
-            }
-            for view in try windows(app) {
-                guard let actual = windowNumber(view, process: app, launch: launch) else {
-                    throw Failure("Cannot identify an existing Word window while resuming untitled work")
+        if let app = Office.word.running {
+            guard let launch = app.launchDate else { throw Failure("Cannot identify the running Word process") }
+            if abs(prior.launch - launch.timeIntervalSince1970) < 0.001 {
+                guard let expected = prior.window, let name = prior.name else {
+                    throw Failure("Word may have created an untitled document during an interrupted restore. Its windows were preserved.")
                 }
-                if actual == expected {
+                let views = try windows(app)
+                let identities = views.map { windowNumber($0, process: app, launch: launch) }
+                if let index = try recordedWordWindowIndex(expected, among: identities) {
                     // A first Save As can give this same window a user-chosen path.
                     try closeTransferSource(source, hash: fingerprint)
-                    if documentURL(view) == nil {
-                        guard try word(["place-untitled", name] + placement) == "ok" else {
-                            throw Failure("Cannot place the existing untitled window")
-                        }
+                    if documentURL(views[index]) == nil {
+                        _ = try? word(["place-untitled", name] + placement)
                     }
                     return
                 }
@@ -386,40 +461,55 @@ private func restoreUntitled(_ doc: CapturedDocument, package: URL, work: URL, l
         if existing.resolvingSymlinksInPath() != legacyCopy.resolvingSymlinksInPath() { return }
         throw Failure("An older recovered file is still open. Close it after preserving any edits to resume it as untitled.")
     }
-    if Office.word.running != nil, try word(["has-untitled", doc.name]) == "yes" {
+    if let app = Office.word.running, try word(["has-untitled", doc.name]) == "yes",
+       try !verifiedUntitledOwner(name: doc.name, app: app, journals: untitledJournals) {
         throw Failure("A matching untitled Word window is already open and its identity is uncertain")
     }
     if input == legacyCopy, try inspect(input) != "closed" {
         throw Failure("The previous recovery file is open and may contain newer edits")
     }
     try editCopy(of: input, at: source)
-    defer { try? closeTransferSource(source, hash: fingerprint) }
     guard try digest(source) == fingerprint else { throw Failure("Transfer source differs from the recovery package") }
     try await openWordFile(source)
     guard let app = Office.word.running, let launch = app.launchDate else { throw Failure("Cannot identify Word") }
     var receipt = UntitledRestore(launch: launch.timeIntervalSince1970)
     try persist(JSONEncoder().encode(receipt), to: journal)
-    let result = try word(["new-from-capture", source.path]).components(separatedBy: "\n")
-    guard result.count == 2, !result[0].isEmpty, !result[1].isEmpty else {
-        throw Failure("Cannot identify the new untitled Word document")
-    }
-    for _ in 0..<30 {
-        let matches = try windows(app).filter { (attribute($0, kAXTitleAttribute) as? String) == result[1] && documentURL($0) == nil }
+    try Task.checkCancellation()
+    let result = try createdWordWindow(word(["new-from-capture", source.path]))
+    for _ in 0..<20 {
+        let matches = try windows(app).filter { (attribute($0, kAXTitleAttribute) as? String) == result.caption && documentURL($0) == nil }
         if matches.count == 1, let identity = windowNumber(matches[0], process: app, launch: launch) {
             receipt.window = identity
-            receipt.name = result[0]
+            receipt.name = result.name
             try persist(JSONEncoder().encode(receipt), to: journal)
             try closeTransferSource(source, hash: fingerprint)
-            guard try word(["place-untitled", result[0]] + placement) == "ok" else { throw Failure("Cannot place untitled window") }
-            print("\(doc.name) → \(result[0]) (untitled)")
+            _ = try? word(["place-untitled", result.name] + placement)
+            print("\(doc.name) → \(result.name) (untitled)")
             return
         }
-        try await Task.sleep(nanoseconds: 150_000_000)
+        try await Task.sleep(nanoseconds: 120_000_000)
     }
     throw Failure("Cannot identify the newly created untitled Word window")
 }
 
-private func restoreDocument(_ doc: CapturedDocument, generation: URL, work: URL, root: URL) async throws {
+func attachWordOrRecoverCopy(original: URL, copy: URL, journal: URL, attach: () async throws -> Void,
+                             openCopy: () async throws -> Void) async throws -> URL {
+    try Task.checkCancellation()
+    do {
+        try await attach()
+        return original
+    } catch is CancellationError {
+        throw CancellationError()
+    } catch {
+        try Task.checkCancellation()
+        guard !FileManager.default.fileExists(atPath: journal.path) else { throw error }
+        try await openCopy()
+        return copy
+    }
+}
+
+private func restoreDocument(_ doc: CapturedDocument, generation: URL, work: URL, root: URL,
+                             untitledJournals: [URL]) async throws {
     let manager = FileManager.default
     try manager.createDirectory(at: work, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     let package = generation.appendingPathComponent(doc.filename)
@@ -427,7 +517,7 @@ private func restoreDocument(_ doc: CapturedDocument, generation: URL, work: URL
     let name = (doc.name as NSString).deletingPathExtension
     let copy = work.appendingPathComponent("Recovered \(name.prefix(70)) (\(doc.ordinal)).docx")
     if doc.original == nil {
-        try await restoreUntitled(doc, package: package, work: work, legacyCopy: copy)
+        try await restoreUntitled(doc, package: package, work: work, legacyCopy: copy, untitledJournals: untitledJournals)
         return
     }
     let receipt = work.appendingPathComponent("attached.json")
@@ -450,8 +540,13 @@ private func restoreDocument(_ doc: CapturedDocument, generation: URL, work: URL
            try liveIdentity(original) == existing.window {
             target = original
         } else if try digest(original) == doc.originalSHA256 {
-            try await attachEdits(doc, original, package: package, work: work, root: root)
-            target = original
+            target = try await attachWordOrRecoverCopy(original: original, copy: copy,
+                                                       journal: work.appendingPathComponent("attaching.json"), attach: {
+                try await attachEdits(doc, original, package: package, work: work, root: root)
+            }, openCopy: {
+                try editCopy(of: package, at: copy)
+                try await openWordFile(copy)
+            })
         } else {
             target = copy
             try editCopy(of: package, at: copy)
@@ -469,10 +564,10 @@ private func restoreDocument(_ doc: CapturedDocument, generation: URL, work: URL
     let identity = try await waitForIdentity(target)
     try persist(JSONEncoder().encode(WindowReceipt(path: target.path, window: identity)), to: restoredReceipt)
     let placement = [doc.left, doc.top, doc.width, doc.height].map { String(Int($0.rounded())) }
-    guard try word(["place", target.path] + placement + [String(doc.state)]) == "ok" else {
-        throw Failure("Recovered window unavailable for placement")
+    _ = try? word(["place", target.path] + placement + [String(doc.state)])
+    if doc.state != 2 {
+        _ = try? await waitForIdentity(target, expected: identity)
     }
-    _ = try await waitForIdentity(target, expected: identity)
     print("\(doc.name) → \(target.path)")
 }
 
@@ -484,7 +579,7 @@ private func previouslyRestoredURL(receipt file: URL) throws -> URL? {
 private func previouslyRestoredURL(_ receipt: WindowReceipt) throws -> URL? {
     guard let process = Office.word.running else { return nil }
     guard let launch = process.launchDate else { throw Failure("Cannot identify the running Word process") }
-    guard launch.timeIntervalSince1970 == receipt.window.launch else { return nil }
+    guard abs(launch.timeIntervalSince1970 - receipt.window.launch) < 0.001 else { return nil }
     var uncertain = false
     for view in try windows(process) {
         guard let number = windowNumber(view, process: process, launch: launch) else {
@@ -502,11 +597,92 @@ private func previouslyRestoredURL(_ receipt: WindowReceipt) throws -> URL? {
     return nil
 }
 
+private struct WordFileID: Hashable {
+    let device: dev_t
+    let inode: ino_t
+}
+
+private func wordFileID(_ url: URL) -> WordFileID? {
+    var info = stat()
+    guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
+    return WordFileID(device: info.st_dev, inode: info.st_ino)
+}
+
+private func volumeCaseSensitivity(_ url: URL) -> Bool? {
+    var candidate = url
+    while true {
+        if let value = try? candidate.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames {
+            return value
+        }
+        let parent = candidate.deletingLastPathComponent()
+        guard candidate.path != parent.path else { return nil }
+        candidate = parent
+    }
+}
+
+func distinctWordOriginals(_ paths: [String], caseSensitive: (URL) -> Bool? = volumeCaseSensitivity) -> Bool {
+    var ids = Set<WordFileID>()
+    var missing = Set<String>()
+    for path in paths {
+        let url = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+        if let id = wordFileID(url) {
+            guard ids.insert(id).inserted else { return false }
+        } else {
+            let key = caseSensitive(url) == false ? url.path.lowercased() : url.path
+            guard missing.insert(key).inserted else { return false }
+        }
+    }
+    return true
+}
+
+struct WordRecoveryOutcome: Codable {
+    enum Status: String, Codable { case restored, skipped }
+    let ordinal: Int
+    let status: Status
+    let reason: String?
+}
+
+func completeWordRecovery(documents: [(ordinal: Int, name: String)], state: [String: Any], stateFile: URL,
+                          outcomesFile: URL, restore: (Int) async throws -> Void,
+                          runningLaunch: () async throws -> Date?) async throws {
+    var outcomes: [WordRecoveryOutcome] = []
+    for doc in documents {
+        try Task.checkCancellation()
+        do {
+            try await retryTransientAsync { try await restore(doc.ordinal) }
+            outcomes.append(WordRecoveryOutcome(ordinal: doc.ordinal, status: .restored, reason: nil))
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            outcomes.append(WordRecoveryOutcome(ordinal: doc.ordinal, status: .skipped, reason: error.localizedDescription))
+            print("Word: skipped restoring \(doc.name) (\(error.localizedDescription))")
+        }
+    }
+    let launch = try await runningLaunch()
+    try Task.checkCancellation()
+    if launch == nil {
+        outcomes = outcomes.map {
+            $0.status == .skipped ? $0 : WordRecoveryOutcome(ordinal: $0.ordinal, status: .skipped, reason: "Word launch could not be confirmed")
+        }
+    }
+    let skipped = outcomes.filter { $0.status == .skipped }.count
+    try FileManager.default.createDirectory(at: outcomesFile.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                            attributes: [.posixPermissions: 0o700])
+    try persist(JSONEncoder().encode(outcomes), to: outcomesFile)
+    var terminal = state
+    terminal["resumedLaunch"] = launch?.timeIntervalSince1970
+    terminal["pending"] = false
+    terminal["skippedCount"] = skipped
+    try persist(JSONSerialization.data(withJSONObject: terminal), to: stateFile)
+    if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
+}
+
 func resumeWordSession(root: URL) async throws {
     let stateFile = root.appendingPathComponent("state.json")
     guard FileManager.default.fileExists(atPath: stateFile.path) else { throw Failure("No complete Word session to resume") }
     guard AXIsProcessTrusted() else { throw Failure("Accessibility permission is required for Word recovery") }
-    guard var state = try JSONSerialization.jsonObject(with: Data(contentsOf: stateFile)) as? [String: Any],
+    guard let state = try JSONSerialization.jsonObject(with: Data(contentsOf: stateFile)) as? [String: Any],
           state["pending"] is Bool, let id = state["generation"] as? String, UUID(uuidString: id) != nil else {
         throw Failure("Invalid complete-session pointer")
     }
@@ -515,7 +691,7 @@ func resumeWordSession(root: URL) async throws {
     let docs = manifest.documents
     guard manifest.version == 1, manifest.generation == id, !docs.isEmpty,
           docs.map(\.ordinal).sorted() == Array(1...docs.count),
-          Set(docs.compactMap(\.original)).count == docs.compactMap(\.original).count,
+          distinctWordOriginals(docs.compactMap(\.original)),
           docs.allSatisfy({ doc in
               doc.filename == "\(doc.ordinal).docx" && !doc.name.isEmpty &&
               !doc.name.contains("/") && !doc.name.contains("\n") &&
@@ -523,25 +699,20 @@ func resumeWordSession(root: URL) async throws {
               (0...2).contains(doc.state) && doc.width > 0 && doc.height > 0 &&
               [doc.left, doc.top, doc.width, doc.height].allSatisfy { $0.isFinite && abs($0) < 100_000 }
           }) else { throw Failure("Ambiguous or invalid Word session manifest") }
-    var failed: [String] = []
-    for doc in docs {
-        do {
-            let work = root.appendingPathComponent("restores/\(id)/\(doc.ordinal)")
-            try await restoreDocument(doc, generation: generation, work: work, root: root)
-        } catch {
-            failed.append("\(doc.name): \(error.localizedDescription)")
+    let work = root.appendingPathComponent("restores/\(id)")
+    let untitledJournals = docs.filter { $0.original == nil }.map { work.appendingPathComponent("\($0.ordinal)/untitled.json") }
+    let byOrdinal = Dictionary(uniqueKeysWithValues: docs.map { ($0.ordinal, $0) })
+    try await completeWordRecovery(documents: docs.map { ($0.ordinal, $0.name) }, state: state, stateFile: stateFile,
+                                   outcomesFile: work.appendingPathComponent("outcomes.json"), restore: { ordinal in
+        guard let doc = byOrdinal[ordinal] else { throw Failure("Missing Word document ordinal") }
+        try await restoreDocument(doc, generation: generation, work: work.appendingPathComponent(String(ordinal)),
+                                  root: root, untitledJournals: untitledJournals)
+    }, runningLaunch: {
+        // LaunchServices can briefly lack a launch identity just after a native open.
+        for _ in 0..<10 {
+            if let launch = Office.word.running?.launchDate { return launch }
+            try await Task.sleep(nanoseconds: 100_000_000)
         }
-    }
-    guard failed.isEmpty else { throw Failure(failed.joined(separator: "\n")) }
-    // LaunchServices can momentarily return an incomplete record immediately after
-    // a native open/activation. Never release monitor suppression without a launch identity.
-    var launch = Office.word.running?.launchDate
-    for _ in 0..<10 where launch == nil {
-        try await Task.sleep(nanoseconds: 100_000_000)
-        launch = Office.word.running?.launchDate
-    }
-    guard let launch else { throw Failure("Could not confirm the running Word process after recovery") }
-    state["resumedLaunch"] = launch.timeIntervalSince1970
-    state["pending"] = false
-    try persist(JSONSerialization.data(withJSONObject: state), to: stateFile)
+        return Office.word.running?.launchDate
+    })
 }

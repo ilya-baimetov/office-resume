@@ -8,6 +8,12 @@ struct PlannedHost: Codable {
     let pid: Int32
     var windows: [Window]
     var resumedLaunch: Date?
+    var skippedItems: Int?
+    var quitIncomplete: Bool?
+
+    func canMonitorOpenHost(_ process: NSRunningApplication?) -> Bool {
+        quitIncomplete == true && process != nil
+    }
 
     func matches(_ process: NSRunningApplication?) -> Bool {
         guard let process, let date = process.launchDate else { return false }
@@ -53,6 +59,13 @@ struct PlannedSession: Codable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         try persist(encoder.encode(self), to: root.appendingPathComponent("current.json"))
+    }
+
+    // Publish only after the on-disk replacement succeeded. Another host can
+    // finish even if this write fails, without inheriting an uncommitted receipt.
+    mutating func publish(_ candidate: PlannedSession, to root: URL) throws {
+        try candidate.write(root)
+        self = candidate
     }
 
     // A second Quit should retain an unopened host from a partially restored session.
@@ -125,11 +138,16 @@ private func quitCapturedHost(_ app: Office, entry: PlannedHost, root: URL) asyn
     DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
     defer { timeout.cancel(); exit.cancel(); completion.finish() }
     if process.isTerminated { return }
-    guard process.terminate() else { throw Failure("The application declined to quit.") }
+    guard process.terminate() else {
+        if process.isTerminated || (kill(process.processIdentifier, 0) != 0 && errno == ESRCH) { return }
+        throw Failure("The application declined to quit.")
+    }
     for await exited in events {
         if exited || process.isTerminated { return }
         break
     }
+    try Task.checkCancellation()
+    if process.isTerminated || (kill(process.processIdentifier, 0) != 0 && errno == ESRCH) { return }
     throw Failure("The application is still open. Its checkpoint was retained.")
 }
 
@@ -175,9 +193,10 @@ private func prepareHost(_ app: Office, process: NSRunningApplication, previous:
     try await AutomationSetup().requireForCommand(app, capturedPID: process.processIdentifier)
     // Preserve the only copy of pending work, even after a manual relaunch.
     let stagedURL = preparingFile(app, in: root)
-    if app != .outlook, var old = previous {
+    if app != .outlook, var old = previous, old.quitIncomplete != true || old.matches(process) {
+        old.quitIncomplete = nil
         guard old.matches(process) else { throw Failure("Resume the saved session first.") }
-        old.refreshEditorViews(try windows(process).map(record), captureDirectory: old.directory(app, in: root))
+        old.refreshEditorViews(try windows(process).map { record($0, file: editorWindowURL($0)) }, captureDirectory: old.directory(app, in: root))
         try await prepareEditorSession(app, in: old.directory(app, in: root))
         return .finished(old)
     } else {
@@ -190,17 +209,18 @@ private func prepareHost(_ app: Office, process: NSRunningApplication, previous:
         } else { staged = nil }
         let entry: PlannedHost
         if var staged, staged.matches(process) {
+            staged.quitIncomplete = nil
             if app != .outlook {
-                staged.refreshEditorViews(try windows(process).map(record), captureDirectory: staged.directory(app, in: root))
+                staged.refreshEditorViews(try windows(process).map { record($0, file: editorWindowURL($0)) }, captureDirectory: staged.directory(app, in: root))
                 try persist(JSONEncoder().encode(staged), to: stagedURL)
             }
             entry = staged
         } else {
-            if let staged, FileManager.default.fileExists(atPath: preparedInventory(staged, app: app, in: root).path) {
+            if let staged, staged.quitIncomplete != true, FileManager.default.fileExists(atPath: preparedInventory(staged, app: app, in: root).path) {
                 throw Failure("Resume the interrupted session first.")
             }
             entry = PlannedHost(generation: generation, launch: launch, pid: process.processIdentifier,
-                                windows: try windows(process).map(record), resumedLaunch: nil)
+                                windows: try windows(process).map { record($0, file: editorWindowURL($0)) }, resumedLaunch: nil)
             try persist(JSONEncoder().encode(entry), to: stagedURL)
         }
         let folder = entry.directory(app, in: root)
@@ -238,6 +258,18 @@ private func prepareHost(_ app: Office, process: NSRunningApplication, previous:
 func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.allCases, supportLog: SupportLog? = nil) async throws -> String {
     let lock = try checkpointLock(root)
     defer { withExtendedLifetime(lock) {} }
+    var legacyWordLock: WordCommandLock?
+    if root == plannedSessionRoot && apps.contains(.word) &&
+       FileManager.default.fileExists(atPath: wordSessionRoot.appendingPathComponent("state.json").path) {
+        guard let wordLock = try WordCommandLock(wordSessionRoot) else {
+            throw Failure("Word recovery is in progress.")
+        }
+        legacyWordLock = wordLock
+        if try wordMonitorState(wordSessionRoot)?.pending == true {
+            throw Failure("Resume the pending Word session before quitting Word again.")
+        }
+    }
+    defer { withExtendedLifetime(legacyWordLock) {} }
     let previous = try PlannedSession.read(root)
     let candidates = apps.compactMap { app in app.running.map { (app, $0) } }
     guard !candidates.isEmpty else { return "Office is already closed" }
@@ -262,6 +294,17 @@ func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.a
             saved.hosts[app.rawValue] = entry
             ready.append(app)
         case .failure(let error):
+            let stage = preparingFile(app, in: root)
+            if var staged = try interruptedHost(app, in: root), staged.matches(processes[app]) {
+                staged.quitIncomplete = true
+                try persist(JSONEncoder().encode(staged), to: stage)
+            }
+            if var entry = saved.hosts[app.rawValue], entry.matches(processes[app]) {
+                entry.quitIncomplete = true
+                var candidate = saved
+                candidate.hosts[app.rawValue] = entry
+                try saved.publish(candidate, to: root)
+            }
             await supportLog?.record(.quitOffice, .prepare, .failed, app: app, error: error)
             errors.append("\(app): \(error.localizedDescription)")
         }
@@ -282,6 +325,7 @@ func publishAndQuit(_ session: PlannedSession, ready: [Office], root: URL, suppo
         await supportLog?.record(.quitOffice, .checkpoint, .failed, error: error)
         throw error
     }
+    var published = session
     var failures: [String] = []
     try await runHostOperations(ready, perform: { app in
         guard let entry = session.hosts[app.rawValue] else { throw Failure("Missing host checkpoint.") }
@@ -298,6 +342,12 @@ func publishAndQuit(_ session: PlannedSession, ready: [Office], root: URL, suppo
         case .success:
             await supportLog?.record(.quitOffice, .close, .succeeded, app: app)
         case .failure(let error):
+            if var entry = published.hosts[app.rawValue] {
+                entry.quitIncomplete = true
+                var candidate = published
+                candidate.hosts[app.rawValue] = entry
+                try published.publish(candidate, to: root)
+            }
             await supportLog?.record(.quitOffice, .close, .failed, app: app, error: error)
             failures.append("\(app): \(error.localizedDescription)")
         }
@@ -322,7 +372,7 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
             let completed = Office.word.running?.launchDate.flatMap { date in
                 state?.resumedLaunch.map { abs($0 - date.timeIntervalSince1970) < 0.001 }
             } ?? false
-            if state?.pending == true || (saved.hosts.isEmpty && !completed) {
+            if state?.pending == true || (saved.hosts.isEmpty && !completed && (state?.skippedCount ?? 0) == 0) {
                 guard let wordLock = try WordCommandLock(wordSessionRoot) else { throw Failure("Word recovery is in progress.") }
                 defer { withExtendedLifetime(wordLock) {} }
                 try await authorize(.word)
@@ -332,11 +382,17 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
     }
     guard !saved.hosts.isEmpty || legacyAvailable else { throw Failure("No saved Office session.") }
     let outstandingOutlook = saved.outstandingOutlook ?? []
+    let hosts = saved.hosts
+    let hasPending = hosts.values.contains { $0.resumedLaunch == nil } || !outstandingOutlook.isEmpty
+    let apps = Office.allCases.filter { app in
+        guard let entry = hosts[app.rawValue] else { return false }
+        return !hasPending || entry.resumedLaunch == nil
+    }
     // Launch Services can start independent hosts in the background. Finish launching
     // before the first focus-sensitive restore. Each host still gets its own permission
     // check and receipt.
-    let coldHosts = Office.allCases.filter { app in
-        guard let entry = saved.hosts[app.rawValue], app.running == nil,
+    let coldHosts = apps.filter { app in
+        guard let entry = hosts[app.rawValue], app.running == nil,
               (try? profileDestination(entry.directory(app, in: root).path)) != nil else { return false }
         return FileManager.default.fileExists(atPath: preparedInventory(entry, app: app, in: root).path)
     }
@@ -350,18 +406,16 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
             }
         }
     }
-    let hosts = saved.hosts
-    let apps = Office.allCases.filter { hosts[$0.rawValue] != nil }
-    try await runHostOperations(apps, perform: { app -> HostOperation<Date> in
+    try await runHostOperations(apps, perform: { app -> HostOperation<(Date, Int)> in
         guard let entry = hosts[app.rawValue] else { throw Failure("Missing host checkpoint.") }
         let folder = entry.directory(app, in: root)
         _ = try profileDestination(folder.path)
         let launchingWithoutWindows = entry.windows.isEmpty && (coldHosts.contains(app) || app.running == nil)
         try await authorize(app)
         let (process, launch) = try await runningHost(app)
-        func confirmLaunch() throws -> Date {
+        func completed(_ skipped: Int) throws -> (Date, Int) {
             guard !process.isTerminated else { throw Failure("The application closed during recovery.") }
-            return launch
+            return (launch, skipped)
         }
         if app == .outlook {
             let file = folder.appendingPathComponent("outlook.json")
@@ -369,55 +423,63 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
             // Finish older generations before restoring the latest Outlook state.
             if !outstandingOutlook.isEmpty {
                 return .foreground {
-                    try await restoreOutlookSession(from: file)
-                    return try confirmLaunch()
+                    do { try await restoreOutlookSession(from: file) }
+                    catch let partial as RecoveryItemsSkipped { return try completed(partial.count) }
+                    return try completed(0)
                 }
             }
             let finish = try await beginOutlookRestore(from: file)
             return .foreground {
-                try finish()
-                return try confirmLaunch()
+                do { try finish() }
+                catch let partial as RecoveryItemsSkipped { return try completed(partial.count) }
+                return try completed(0)
             }
         }
-        try await resumeEditorSession(app, from: folder, capturedWithoutWindows: launchingWithoutWindows)
+        let skipped: Int
+        do {
+            try await resumeEditorSession(app, from: folder, capturedWithoutWindows: launchingWithoutWindows)
+            skipped = 0
+        } catch let partial as RecoveryItemsSkipped { skipped = partial.count }
         let paths = entry.windows.compactMap { $0.file?.standardizedFileURL }
         if app != .excel, Set(paths).count < paths.count {
             return .foreground {
                 try await restoreNamedViews(app: app, entry: entry, process: process)
-                return try confirmLaunch()
+                return try completed(skipped)
             }
         }
         try await restoreNamedViews(app: app, entry: entry, process: process)
-        return .finished(try confirmLaunch())
+        return .finished(try completed(skipped))
     }, beforeForeground: {
         for prior in outstandingOutlook {
             do {
                 let folder = prior.directory(.outlook, in: root)
                 _ = try profileDestination(folder.path)
                 try await authorize(.outlook)
-                try await restoreOutlookSession(from: folder.appendingPathComponent("outlook.json"))
-                saved.outstandingOutlook?.removeAll { $0.generation == prior.generation }
-                try saved.write(root)
+                do { try await restoreOutlookSession(from: folder.appendingPathComponent("outlook.json")) }
+                catch let partial as RecoveryItemsSkipped { errors.append("Outlook: " + partial.localizedDescription) }
+                var candidate = saved
+                candidate.outstandingOutlook?.removeAll { $0.generation == prior.generation }
+                try saved.publish(candidate, to: root)
             } catch { errors.append("Outlook: " + error.localizedDescription) }
         }
     }) { app, result in
         guard var entry = hosts[app.rawValue] else { return }
         do {
-            entry.resumedLaunch = try result.get()
-            saved.hosts[app.rawValue] = entry
-            try saved.write(root)
+            let (launch, skipped) = try result.get()
+            entry.resumedLaunch = launch
+            entry.skippedItems = skipped > 0 ? skipped : nil
+            entry.quitIncomplete = nil
+            var candidate = saved
+            candidate.hosts[app.rawValue] = entry
+            try saved.publish(candidate, to: root)
             if interrupted[app.rawValue]?.generation == entry.generation {
                 try FileManager.default.removeItem(at: preparingFile(app, in: root))
             }
+            if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
             await supportLog?.record(.resumeOffice, .restore, .succeeded, app: app)
         } catch {
             await supportLog?.record(.resumeOffice, .restore, .failed, app: app, error: error)
             errors.append("\(app): \(error.localizedDescription)")
-            if entry.resumedLaunch != nil {
-                entry.resumedLaunch = nil
-                saved.hosts[app.rawValue] = entry
-                try saved.write(root)
-            }
         }
     }
     if !errors.isEmpty { throw Failure(errors.joined(separator: "\n")) }

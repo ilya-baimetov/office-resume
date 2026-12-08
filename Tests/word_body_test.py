@@ -29,7 +29,7 @@ class WordBodyTest(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
 
-    def package(self, name, document, style='same', explicit_types=False):
+    def package(self, name, document, style='same', explicit_types=False, style_xml=None):
         path = self.root / name
         with zipfile.ZipFile(path, 'w') as z:
             types = ('<Override PartName="/word/styles.xml" ContentType="application/xml"/>'
@@ -37,7 +37,7 @@ class WordBodyTest(unittest.TestCase):
             z.writestr('[Content_Types].xml', f'<Types xmlns="{CT}">{types}'
                        f'<Override PartName="/word/document.xml" ContentType="{MIME}"/></Types>')
             z.writestr('word/document.xml', document)
-            z.writestr('word/styles.xml', f'<w:styles xmlns:w="{WORD}"><w:name w:val="{style}"/></w:styles>')
+            z.writestr('word/styles.xml', style_xml or f'<w:styles xmlns:w="{WORD}"><w:name w:val="{style}"/></w:styles>')
         return path
 
     def test_clean_and_formatted_edits(self):
@@ -93,6 +93,51 @@ class WordBodyTest(unittest.TestCase):
             proof = self.package("proof.docx", xml)
             with self.assertRaises(ValueError):
                 verify_live(captured, proof)
+
+    def test_ooxml_boolean_toggle_normalization(self):
+        explicit_true = (f'<w:document xmlns:w="{WORD}"><w:body><w:p>'
+                         '<w:pPr><w:rPr><w:b w:val="1"/><w:i w:val="0"/></w:rPr></w:pPr>'
+                         '<w:r><w:rPr><w:b w:val="true"/><w:i w:val="false"/></w:rPr><w:t>Hi</w:t></w:r>'
+                         '</w:p><w:sectPr/></w:body></w:document>')
+        shorthand_true = main_xml("Hi", bold=True, terminal=True).replace('<w:b/>', '<w:b/><w:i w:val="off"/>')
+        captured = self.package("cap_bool.docx", shorthand_true)
+        proof = self.package("proof_bool.docx", explicit_true)
+        verify_live(captured, proof)
+
+    def test_explicit_off_differs_from_inherited_emphasis(self):
+        styles = (f'<w:styles xmlns:w="{WORD}"><w:style w:type="paragraph" w:styleId="Emphasis">'
+                  '<w:rPr><w:i/><w:b/></w:rPr></w:style></w:styles>')
+        for toggle in ("b", "i"):
+            off = f'<w:rPr><w:{toggle} w:val="0"/></w:rPr>'
+            inherited = main_xml("Hi").replace("<w:p>", '<w:p><w:pPr><w:pStyle w:val="Emphasis"/></w:pPr>')
+            proof = self.package("inherited.docx", inherited, style_xml=styles)
+            for explicit in (inherited.replace("<w:r>", "<w:r>" + off),
+                             inherited.replace("</w:pPr>", off + "</w:pPr>")):
+                captured = self.package("explicit-off.docx", explicit, style_xml=styles)
+                with self.assertRaisesRegex(ValueError, "differs"):
+                    verify_live(captured, proof)
+
+    def test_part_types_handles_percent_encoded_and_extensionless_parts(self):
+        a = self.package("enc_a.docx", main_xml("base"))
+        b = self.package("enc_b.docx", main_xml("final"))
+        for path in (a, b):
+            with zipfile.ZipFile(path, "a") as z:
+                z.writestr("word/media/image 1.png", b"\x89PNG")
+                z.writestr("word/media/blob", b"data")
+            # Rewrite [Content_Types].xml with percent-encoded Override and Default for png.
+            with zipfile.ZipFile(path, "r") as zin:
+                items = {name: zin.read(name) for name in zin.namelist()}
+            items["[Content_Types].xml"] = (
+                f'<Types xmlns="{CT}">'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Override PartName="/word/document.xml" ContentType="' + MIME + '"/>'
+                '<Override PartName="/word/media/image%201.png" ContentType="image/png"/>'
+                '</Types>'
+            ).encode()
+            with zipfile.ZipFile(path, "w") as zout:
+                for name, data in items.items():
+                    zout.writestr(name, data)
+        self.assertEqual(restore_strategy(a, b), "attach")
 
 
 if __name__ == '__main__':

@@ -6,25 +6,35 @@ function readCheckpoint(path) {
     return JSON.parse(ObjC.unwrap(text));
 }
 
-function describe(w, saveDraft, app, automatic) {
+function describe(w, saveDraft, app, automatic, attempt) {
     const kind = w.class();
     const bounds = w.bounds();
     if (kind === "mainWindow") return {kind, bounds, view: w.view(), title: w.name()};
-    const item = w.object();
+    let item = w.object();
     const type = item.class();
     if (!["incomingMessage", "outgoingMessage", "message"].includes(type)) {
         throw new Error("Window has no scriptable mail item");
     }
+    const draft = kind === "draftWindow" || (type === "outgoingMessage" && item.wasSent() === false);
+    if (draft && saveDraft) {
+        if (attempt.saveFailed) throw new Error("Outlook did not confirm saving the draft");
+        if (!attempt.requested) {
+            attempt.requested = true;
+            try { app.save(w); } catch (error) {
+                attempt.saveFailed = true;
+                throw error;
+            }
+        }
+        item = w.object();
+    }
     const accountID = item.account().id();
     const id = item.id();
     if (!Number.isInteger(id) || !Number.isInteger(accountID)) throw new Error("Missing mail identity");
-    const draft = kind === "draftWindow" || (type === "outgoingMessage" && item.wasSent() === false);
     const result = {kind: draft ? "draft" : "message", id, accountID, bounds};
     if (draft) {
-        if (saveDraft) app.save(w);
         if (item.wasSent() !== false || item.folder().id() !== item.account().drafts().id()) {
             if (automatic) throw new Error("The draft item is not available in its account's Drafts yet");
-            return {kind: "unprotected", reason: "The original unsent item was not found in its account's Drafts"};
+            return {kind: "unprotected", bounds, title: readProperty(() => w.name()), reason: "The original unsent item was not found in its account's Drafts"};
         }
         result.subject = item.subject();
         result.body = item.content();
@@ -41,6 +51,17 @@ function readProperty(read) {
     try { return read(); } catch (_) { return undefined; }
 }
 
+// Retry a quick read failure once. The caller carries mutation state across
+// attempts because Outlook can accept an open/save before reporting an error.
+function retryOutlookRead(operation) {
+    const start = Date.now();
+    try { return operation(); } catch (error) {
+        if (Date.now() - start >= 2000 || /timed out|permission|not authorized|cancell?ed|unavailable/i.test(String(error))) throw error;
+        delay(0.25);
+        return operation();
+    }
+}
+
 function inspect(app, saveDraft, automatic) {
     const entries = [];
     for (const w of app.windows()) {
@@ -50,13 +71,59 @@ function inspect(app, saveDraft, automatic) {
         if (windowClass === "window" && bounds && bounds.width === 0 && bounds.height === 0 &&
             minimized === false && readProperty(() => w.visible()) === false &&
             readProperty(() => w.object()) === null) continue;
-        try { entries.push(describe(w, saveDraft, app, automatic)); }
+        const attempt = {requested: false};
+        const inspectOne = () => describe(w, saveDraft, app, automatic, attempt);
+        try { entries.push(saveDraft && windowClass === "draftWindow" ? retryOutlookRead(inspectOne) : inspectOne()); }
         catch (_) {
-            entries.push({kind: "unresolved", windowClass, bounds, minimized,
+            entries.push({kind: attempt.requested ? "unprotected" : "unresolved", windowClass, bounds, minimized,
                 title: readProperty(() => w.name()), reason: "Outlook did not expose a usable item identity"});
         }
     }
     return entries;
+}
+
+function resumeView(app, state, entry, mode, attempt) {
+    let matches;
+    if (entry.kind === "mainWindow") {
+        if (state.windows.filter(w => w.kind === "mainWindow" && w.view === entry.view).length !== 1) return false;
+        const matching = () => app.windows().filter(w => w.class() === "mainWindow" && w.view() === entry.view);
+        matches = matching();
+        if (!matches.length && mode !== "restore") {
+            if (!attempt.requested) {
+                attempt.requested = true;
+                app.mainWindows.push(app.MainWindow({view: entry.view}));
+            }
+            for (let i = 0; i < 20 && !matches.length; i++) {
+                delay(0.2); matches = matching();
+            }
+        }
+    } else {
+        if (!["draft", "message"].includes(entry.kind)) return false;
+        const item = app.messages.byId(entry.id);
+        if (!item.exists() || item.account().id() !== entry.accountID) return false;
+        if (entry.kind === "draft" && (item.folder().id() !== item.account().drafts().id() || item.wasSent() !== false)) return false;
+        const matching = () => app.windows().filter(w => {
+            const type = w.class();
+            if (type === "mainWindow") return false;
+            // New Outlook also exposes generic, AX-only windows without an item.
+            const object = type === "window" ? readProperty(() => w.object()) : w.object();
+            return !!object && object.id() === entry.id && object.account().id() === entry.accountID;
+        });
+        matches = matching();
+        if (!matches.length) {
+            if (!attempt.requested) {
+                attempt.requested = true;
+                app.open(item);
+            }
+            for (let i = 0; i < 20 && !matches.length; i++) {
+                delay(0.2); matches = matching();
+            }
+        }
+        if (matches.length === 1 && entry.kind === "draft" && matches[0].class() !== "draftWindow") return false;
+    }
+    if (matches.length !== 1) return false;
+    matches[0].bounds = entry.bounds;
+    return true;
 }
 
 function resume(app, state, mode) {
@@ -64,49 +131,12 @@ function resume(app, state, mode) {
     let restored = 0;
     let skipped = 0;
     for (const entry of state.windows) {
+        // Swift reports the terminal result for every native AX compose entry.
+        if (entry.kind === "draftText" && (mode === "automatic-restore" || mode === "planned-restore")) continue;
+        const attempt = {requested: false};
         try {
-            if (entry.kind === "draftText" && (mode === "automatic-restore" ||
-                (mode === "planned-restore" && entry.verifiedInDrafts === true))) continue;
-            if (entry.kind === "unresolved") { skipped++; continue; }
-            let live = app.windows();
-            if (entry.kind === "mainWindow") {
-                const matchingViews = () => app.windows().filter(w => w.class() === "mainWindow" && w.view() === entry.view);
-                let matches = matchingViews();
-                if (mode !== "restore" && !matches.length && state.windows.filter(w =>
-                    w.kind === "mainWindow" && w.view === entry.view).length === 1) {
-                    app.mainWindows.push(app.MainWindow({view: entry.view}));
-                    for (let attempt = 0; attempt < 20 && !matches.length; attempt++) {
-                        delay(0.2); matches = matchingViews();
-                    }
-                }
-                if (matches.length !== 1 || state.windows.filter(w =>
-                    w.kind === "mainWindow" && w.view === entry.view).length !== 1) { skipped++; continue; }
-                matches[0].bounds = entry.bounds;
-            } else {
-                if (!["draft", "message"].includes(entry.kind)) { skipped++; continue; }
-                const item = app.messages.byId(entry.id);
-                if (!item.exists() || item.account().id() !== entry.accountID) { skipped++; continue; }
-                if (entry.kind === "draft" && (item.folder().id() !== item.account().drafts().id() ||
-                    item.wasSent() !== false)) { skipped++; continue; }
-                const matching = () => app.windows().filter(w => {
-                    try {
-                        const o = w.object();
-                        return o.id() === entry.id && o.account().id() === entry.accountID;
-                    } catch (_) { return false; }
-                });
-                let matches = matching();
-                if (matches.length === 0) {
-                    app.open(item);
-                    for (let attempt = 0; attempt < 20 && !matches.length; attempt++) {
-                        delay(0.2); matches = matching();
-                    }
-                }
-                if (matches.length !== 1 || (entry.kind === "draft" && matches[0].class() !== "draftWindow")) {
-                    skipped++; continue;
-                }
-                matches[0].bounds = entry.bounds;
-            }
-            restored++;
+            if (retryOutlookRead(() => resumeView(app, state, entry, mode, attempt))) restored++;
+            else skipped++;
         } catch (_) { skipped++; }
     }
     return {restored, skipped};

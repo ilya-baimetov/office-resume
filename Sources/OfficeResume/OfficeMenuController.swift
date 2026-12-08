@@ -144,6 +144,10 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         refresh()
     }
 
+    func menuWillOpen(_ menu: NSMenu) {
+        recheckAccess()
+    }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         refresh()
     }
@@ -153,7 +157,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         monitor = Task {
             do {
                 try await watch(officeSupportDirectory.appendingPathComponent("Monitor", isDirectory: true),
-                                setupLaunches: setupLaunches)
+                                setupLaunches: setupLaunches, supportLog: supportLog)
             } catch is CancellationError {
                 // Recovery and permission changes can cancel the observer loop.
             } catch {
@@ -382,6 +386,10 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
     @objc private func showIssue() {
         guard let current = currentIssue else { return }
         issue = nil
+        if monitorError != nil {
+            monitorError = nil
+            startMonitorIfReady()
+        }
         showDetails(current.title, current.details, offerReport: true)
         refresh()
     }
@@ -446,10 +454,11 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
                 _ = quit ? try await quitPlannedOffice(supportLog: supportLog) : try await resumePlannedOffice(supportLog: supportLog)
                 await supportLog.record(command, .finish, .succeeded, started: started)
             } catch {
+                if quit { issue = ("Quit Office was incomplete", error.localizedDescription) }
                 await supportLog.record(command, .finish, .failed, error: error, started: started)
-                issue = (quit ? "Quit Office needs attention" : "Restore needs attention", error.localizedDescription)
             }
             operation = nil
+            monitorError = nil
             startMonitorIfReady()
             refresh()
         }

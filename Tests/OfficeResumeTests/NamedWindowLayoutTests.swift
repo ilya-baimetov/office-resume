@@ -39,6 +39,33 @@ final class NamedWindowLayoutTests: XCTestCase {
                                             display: secondary, visible: visible))
     }
 
+    func testProjectedWindowFrameHandlesDisconnectedAndSpanningDisplays() {
+        let laptop = (display: CGRect(x: 0, y: 0, width: 1440, height: 900),
+                      visible: CGRect(x: 0, y: 25, width: 1440, height: 830))
+        // Window previously on an unplugged 4K external monitor to the right.
+        let disconnected = CGRect(x: 1600, y: 100, width: 1800, height: 1000)
+        let projected = projectedWindowFrame(disconnected, screens: [laptop])
+        XCTAssertEqual(projected, CGRect(x: 0, y: 25, width: 1440, height: 830))
+        // Window overhanging the left edge of the only connected display.
+        let overhanging = CGRect(x: -100, y: 100, width: 600, height: 400)
+        XCTAssertEqual(projectedWindowFrame(overhanging, screens: [laptop]),
+                       CGRect(x: 0, y: 100, width: 600, height: 400))
+    }
+
+    func testLargestVisibleIntersectionWinsInEitherDisplayOrder() {
+        let left = (display: CGRect(x: 0, y: 0, width: 1000, height: 800),
+                    visible: CGRect(x: 0, y: 20, width: 1000, height: 780))
+        let right = (display: left.display.offsetBy(dx: 1000, dy: 0),
+                     visible: left.visible.offsetBy(dx: 1000, dy: 0))
+        let spanning = CGRect(x: 900, y: 100, width: 600, height: 400)
+        for screens in [[left, right], [right, left]] {
+            XCTAssertEqual(projectedWindowFrame(spanning, screens: screens),
+                           CGRect(x: 1000, y: 100, width: 600, height: 400))
+        }
+        let offscreen = view(1500)
+        XCTAssertFalse(namedFrameMatches(offscreen, offscreen, screens: [left]))
+    }
+
     func testNativeSecondViewsReturnOnce() async throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["OFFICE_RESUME_TEST_SECOND_VIEWS"] == "1",
                           "Requires the interactive Office fixture run")

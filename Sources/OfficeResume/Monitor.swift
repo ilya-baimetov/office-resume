@@ -34,13 +34,15 @@ private func isPrivateRecoveryFile(_ url: URL?) -> Bool {
     return url.standardizedFileURL.path.hasPrefix(officeSupportDirectory.standardizedFileURL.path + "/")
 }
 
-@MainActor
 func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Office: Date] = [:],
+           supportLog: SupportLog? = nil,
+           replayOutlook: (URL) async throws -> Void = { try await restoreOutlookSession(from: $0, automatic: true) },
            restoreCheckpoint: (Snapshot) async throws -> Void = restore) async throws {
     guard AXIsProcessTrusted() else { throw Failure("Accessibility access is required for monitoring") }
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                             attributes: [.posixPermissions: 0o700])
-    let lock = open(directory.appendingPathComponent("monitor.lock").path, O_CREAT | O_RDWR, 0o600)
+    let lock = open(directory.appendingPathComponent("monitor.lock").path,
+                    O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
     guard lock >= 0 else { throw Failure("Cannot lock the monitor directory") }
     defer { close(lock) }
     guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw Failure("Monitor already running") }
@@ -48,12 +50,14 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
     var emptySince: [Office: Date] = [:]
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
-    let events = MonitorEvents()
-    defer { events.stop() }
-    for await _ in events.stream {
+    let events = await MainActor.run { MonitorEvents() }
+    let stream = await MainActor.run { events.stream }
+    defer { Task { @MainActor in events.stop() } }
+    for await _ in stream {
         try Task.checkCancellation()
-        let pending = events.takePending()
+        let pending = await MainActor.run { events.takePending() }
         for app in Office.allCases where pending.contains(app) {
+            try Task.checkCancellation()
             let file = directory.appendingPathComponent(app.rawValue + ".json")
             do {
                 let sessionsRoot = wordRoot.deletingLastPathComponent().appendingPathComponent("Sessions")
@@ -65,11 +69,12 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                 defer { withExtendedLifetime(commandLock) {} }
                 if app == .word && commandLock == nil { continue }
                 let process = app.running
-                events.track(app, process: process)
-                if try interruptedHost(app, in: sessionsRoot) != nil { continue }
+                await MainActor.run { events.track(app, process: process) }
+                let staged = try interruptedHost(app, in: sessionsRoot)
+                if let staged, !staged.canMonitorOpenHost(process) { continue }
                 let session = try PlannedSession.read(sessionsRoot)
                 let host = session?.hosts[app.rawValue]
-                if let host, host.resumedLaunch == nil { continue }
+                if let host, host.resumedLaunch == nil, !host.canMonitorOpenHost(process) { continue }
                 let planned = app == .word ? try wordMonitorState(wordRoot) : nil
                 if planned?.pending == true { continue }
                 let oldData = FileManager.default.fileExists(atPath: file.path) ? try Data(contentsOf: file) : nil
@@ -84,24 +89,33 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     || session?.outstandingOutlook?.isEmpty == false
                 // A receipt is for one launch. While a sibling is pending, it must not
                 // authorize replay of a captured editor after a crash or another boot.
-                let holdReplay = pendingSession && (host != nil || newBoot)
+                let holdReplay = staged != nil || (pendingSession && (host != nil || newBoot))
                 let openedForSetup = process?.launchDate.map { date in
                     old?.openedForSetup(launch: date, observedSetupLaunch: setupLaunches[app]) ?? false
                 } ?? false
                 if let prior = old, prior.hasRecovery, !explicitResume, !holdReplay, !openedForSetup,
                    (newBoot && prior.running || process != nil && relaunched) {
                     let recoveryFile = directory.appendingPathComponent(app.rawValue + "-before-restore.json")
+                    let state = Snapshot(version: 1, captured: Date(), apps: [app.rawValue: prior.windows], failures: [:])
+                    let checkpoint = try prior.outlook ?? encoder.encode(state)
+                    try persist(checkpoint, to: recoveryFile)
                     do {
-                        if app == .outlook, let data = prior.outlook {
-                            try persist(data, to: recoveryFile)
-                            try await restoreOutlookSession(from: recoveryFile, automatic: true)
+                        if app == .outlook, prior.outlook != nil {
+                            try await replayOutlook(recoveryFile)
                         } else {
-                            let state = Snapshot(version: 1, captured: Date(), apps: [app.rawValue: prior.windows], failures: [:])
-                            try encoder.encode(state).write(to: recoveryFile, options: .atomic)
                             try await restoreCheckpoint(state)
                         }
+                        try Task.checkCancellation()
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        print("\(app): previous checkpoint retained (\(error.localizedDescription))")
+                        await supportLog?.record(.monitoring, .restore, .failed, app: app, error: error)
+                        // Keep this failed attempt independent of both the live inventory and
+                        // the next launch's before-restore file. Successful replays need no archive.
+                        let archive = directory.appendingPathComponent(app.rawValue + "-partial-" + UUID().uuidString + ".json")
+                        try persist(checkpoint, to: archive)
                     }
-                    catch { print("\(app): \(error.localizedDescription). Previous checkpoint retained.") }
                     guard let launch = app.running?.launchDate else {
                         let suspended = History(boot: boot, launch: prior.launch, windows: prior.windows, running: false, outlook: prior.outlook)
                         try encoder.encode(suspended).write(to: file, options: .atomic)
@@ -121,7 +135,7 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     continue
                 }
                 let currentWindows = try windows(process)
-                events.update(app, windows: currentWindows)
+                await MainActor.run { events.update(app, windows: currentWindows) }
                 let entries: [Window]
                 var outlook: Data?
                 switch app {
@@ -134,6 +148,7 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     entries = try await captureEditorWindows(app, views: currentWindows, process: process)
                         .filter { !isPrivateRecoveryFile($0.file) }
                 }
+                try Task.checkCancellation()
                 let latest = History(boot: boot, launch: launch, windows: entries, running: true, outlook: outlook)
                 // Opening an editor only to review permission must not replay or clear its prior files.
                 if openedForSetup, !latest.hasRecovery, let prior = old, prior.hasRecovery {
@@ -146,12 +161,14 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     // Office can drop its windows before its process exits.
                     if emptySince[app] == nil {
                         emptySince[app] = Date()
-                        events.confirmEmptyLater(app)
+                        await MainActor.run { events.confirmEmptyLater(app) }
                     }
                     if Date().timeIntervalSince(emptySince[app]!) < 20 { continue }
                 } else { emptySince[app] = nil }
                 let data = try encoder.encode(latest)
                 if data != oldData { try data.write(to: file, options: .atomic) }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch { print("\(app): retained previous checkpoint (\(error.localizedDescription))") }
         }
     }

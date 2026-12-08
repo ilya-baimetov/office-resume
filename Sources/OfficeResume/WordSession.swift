@@ -57,6 +57,7 @@ final class WordCommandLock {
 struct WordMonitorState: Decodable {
     let pending: Bool
     let resumedLaunch: Double?
+    let skippedCount: Int?
 }
 
 func wordMonitorState(_ root: URL) throws -> WordMonitorState? {

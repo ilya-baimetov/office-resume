@@ -37,7 +37,11 @@ final class AutomationSetupTests: XCTestCase {
     func testExplicitResumeWaitsForTheNewHostIdentityBeforeSilentPreflight() async throws {
         var setup = AutomationSetup()
         var launched = false, readyChecks = 0
-        setup.installed = { _ in self.officeURL }
+        var lookups = 0
+        setup.installed = { _ in
+            lookups += 1
+            return lookups == 1 ? self.officeURL : nil
+        }
         setup.pid = { _ in launched ? 42 : nil }
         setup.open = { _ in launched = true; return 42 }
         setup.ready = { _, _ in readyChecks += 1; return readyChecks >= 2 }
@@ -49,6 +53,7 @@ final class AutomationSetupTests: XCTestCase {
         }
         try await setup.requireForCommand(.word)
         XCTAssertTrue(launched)
+        XCTAssertEqual(lookups, 1)
     }
 
     func testStagingOnlyHoldsClosedHostsOnceInventoryExists() throws {

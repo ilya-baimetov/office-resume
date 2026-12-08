@@ -111,6 +111,10 @@ struct AutomationSetup {
                 guard allowLaunch else { return .closed }
                 let launched = try await open(url)
                 guard pid(app) == launched else { return .closed }
+                for _ in 0..<20 where !ready(app, launched) {
+                    try? await Task.sleep(nanoseconds: 50_000_000)
+                }
+                guard pid(app) == launched else { return .closed }
                 didLaunch(app, launched)
                 process = launched
             } catch { return .unavailable(error.localizedDescription) }

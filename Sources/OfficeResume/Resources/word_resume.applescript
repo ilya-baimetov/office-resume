@@ -1,13 +1,33 @@
+use framework "Foundation"
+use scripting additions
+
+on canonicalPath(p)
+    set s to current application's NSString's stringWithString:p
+    if p starts with "/" then set s to s's stringByResolvingSymlinksInPath()
+    return s's precomposedStringWithCanonicalMapping()
+end canonicalPath
+
+on resolvedDocPath(parentPath, nativeName)
+    if parentPath is "" or nativeName contains "://" then return ""
+    if nativeName starts with "/" then return nativeName
+    try
+        return POSIX path of (nativeName as alias)
+    on error
+        if parentPath starts with "/" then return parentPath & "/" & nativeName
+        return ""
+    end try
+end resolvedDocPath
+
 on documentAt(filePath)
-    set expected to (POSIX file filePath) as alias
-    set wantedName to name of (info for expected)
+    set expectedPath to my canonicalPath(filePath)
+    set wantedName to ((current application's NSString's stringWithString:filePath)'s lastPathComponent()) as text
     set matchedDocument to missing value
     tell application "Microsoft Word"
         repeat with i from 1 to (count documents)
             set d to document i
             if name of d is wantedName and path of d is not "" then
-                set actual to (full name of d) as alias
-                if actual = expected then
+                set resolved to my resolvedDocPath(path of d as text, full name of d as text)
+                if resolved is not "" and ((my canonicalPath(resolved))'s isEqualToString:expectedPath) as boolean then
                     if matchedDocument is not missing value then error "Ambiguous Word document path"
                     set matchedDocument to d
                 end if
@@ -83,6 +103,13 @@ on run argv
             end tell
             return "no"
         end if
+        if operation is "untitled-caption" then
+            tell application "Microsoft Word"
+                set d to document (item 2 of argv)
+                if path of d is not "" or (count of windows of d) is not 1 then error "Cannot identify the matching untitled window"
+                return caption of window 1 of d
+            end tell
+        end if
         if operation is "place-untitled" then
             tell application "Microsoft Word"
                 set d to document (item 2 of argv)
@@ -95,13 +122,16 @@ on run argv
         tell application "Microsoft Word"
             if operation is "new-from-capture" then
                 if not saved of d then error "Capture source has live edits"
-                set originalTemplate to full name of attached template of d
-                if originalTemplate is "" or originalTemplate is full name of d then error "Unresolved source template"
+                -- Resolve source properties before creation changes Word's document indices.
+                set expectedTemplate to full name of attached template of d as text
+                if expectedTemplate is "" or expectedTemplate is (full name of d as text) then error "Unresolved source template"
+                set expectedBody to current application's NSString's stringWithString:(content of text object of d as text)
                 set dest to create new document attached template (item 2 of argv)
-                set saved of dest to false
                 if path of dest is not "" or (count of windows of dest) is not 1 then error "Word did not create an untitled document"
-                if full name of attached template of dest is not originalTemplate then error "Restored template differs from the source"
-                if content of text object of dest is not content of text object of d then error "Restored document text differs"
+                set restoredTemplate to full name of attached template of dest as text
+                if not (((my canonicalPath(expectedTemplate))'s isEqualToString:(my canonicalPath(restoredTemplate))) as boolean) then error "Restored template differs from the source"
+                if not ((expectedBody's isEqualToString:(content of text object of dest as text)) as boolean) then error "Restored document text differs"
+                set saved of dest to false
                 return (name of dest) & linefeed & (caption of window 1 of dest)
             else if operation is "inspect" then
                 if read only of d then return "read-only"
@@ -125,13 +155,6 @@ on run argv
                 set top of w to y
                 if mode = 1 then set window state of w to window state maximize
                 if mode = 2 then set window state of w to window state minimize
-                if mode = 0 then
-                    if (left position of w is not x) or (top of w is not y) or (width of w is not wide) or (height of w is not tall) then error "Word could not restore the captured frame"
-                else if mode = 1 and window state of w is not window state maximize then
-                    error "Word could not maximize this window"
-                else if mode = 2 and window state of w is not window state minimize then
-                    error "Word could not minimize this window"
-                end if
                 return "ok"
             end if
         end tell

@@ -3,6 +3,7 @@ import os
 import sys
 import zipfile
 from pathlib import Path
+from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -12,7 +13,40 @@ MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Ignorable"
 WORD14 = "{http://schemas.microsoft.com/office/word/2010/wordml}"
 DOC = "word/document.xml"
 IGNORED_ATTR = {WORD14 + "paraId", WORD14 + "textId", MC}
+TOGGLE_PROPS = {W + "b", W + "bCs", W + "i", W + "iCs"}
 MAX_EXPANDED = 512 * 1024 * 1024
+
+
+def toggle_enabled(elem):
+    val = elem.attrib.get(W + "val")
+    if val is None:
+        return True
+    return val.lower() not in ("false", "0", "off")
+
+
+def normalize_run_props(props):
+    if props is None:
+        return ()
+    result = []
+    for p in props:
+        if p.tag not in {W + "b", W + "bCs", W + "i", W + "iCs", W + "lang", W + "noProof"} or len(p):
+            raise ValueError("unsupported character formatting")
+        if p.tag in TOGGLE_PROPS:
+            result.append((p.tag, toggle_enabled(p)))
+        elif p.tag == W + "noProof":
+            if toggle_enabled(p):
+                result.append((p.tag, ()))
+        else:
+            result.append((p.tag, tuple(sorted(p.attrib.items()))))
+    return tuple(sorted(result))
+
+
+def read_bounded(package, name, budget):
+    with package.open(name) as stream:
+        data = stream.read(budget + 1)
+    if len(data) > budget:
+        raise ValueError("document exceeds package verification limits")
+    return data
 
 
 def semantic(element):
@@ -46,17 +80,30 @@ def simple_body(root):
         runs = []
         for run in item:
             if run.tag == W + "pPr":
-                paragraphs_props[-1] = semantic(run)
+                normalized = []
+                for child in run:
+                    if child.tag == W + "rPr":
+                        # Normalize toggle values in terminal paragraph mark properties.
+                        items = []
+                        for p in child:
+                            if p.tag in TOGGLE_PROPS and not len(p):
+                                items.append((p.tag, [(W + "val", str(toggle_enabled(p)))], "", []))
+                            else:
+                                items.append(semantic(p))
+                        if items:
+                            normalized.append((W + "rPr", [], "", sorted(items)))
+                    else:
+                        normalized.append(semantic(child))
+                paragraphs_props[-1] = (run.tag, sorted((k, v) for k, v in run.attrib.items()
+                                                        if k not in IGNORED_ATTR and not k.startswith(W + "rsid")),
+                                        "", normalized) if normalized or run.attrib else None
                 continue
             if run.tag == W + "proofErr":
                 continue
             if run.tag != W + "r":
                 raise ValueError("paragraph contains fields, references, revisions or other markup")
             props = run.find(W + "rPr")
-            style = tuple(sorted((p.tag, tuple(sorted(p.attrib.items()))) for p in props)) if props is not None else ()
-            if props is not None and any(p.tag not in {W + "b", W + "bCs", W + "i", W + "iCs",
-                                                         W + "lang", W + "noProof"} or len(p) for p in props):
-                raise ValueError("unsupported character formatting")
+            style = normalize_run_props(props)
             segment = ""
             for part in run:
                 if part is props:
@@ -125,18 +172,26 @@ def part_signature(name, data):
 
 def part_types(package, names):
     ct = "{http://schemas.openxmlformats.org/package/2006/content-types}"
-    root = ET.fromstring(package.read("[Content_Types].xml"))
+    root = ET.fromstring(read_bounded(package, "[Content_Types].xml", MAX_EXPANDED))
     defaults = {e.attrib["Extension"].lower(): e.attrib["ContentType"] for e in root.findall(ct + "Default")}
-    overrides = {e.attrib["PartName"].lstrip("/"): e.attrib["ContentType"] for e in root.findall(ct + "Override")}
-    return {n: overrides.get(n) or defaults[n.rsplit(".", 1)[-1].lower()]
-            for n in names - {"[Content_Types].xml"}}
+    overrides = {unquote(e.attrib["PartName"]).lstrip("/").casefold(): e.attrib["ContentType"]
+                 for e in root.findall(ct + "Override")}
+    result = {}
+    for n in names - {"[Content_Types].xml"}:
+        override = overrides.get(unquote(n).lstrip("/").casefold())
+        if override is not None:
+            result[n] = override
+        elif "." in n.rsplit("/", 1)[-1]:
+            result[n] = defaults[n.rsplit(".", 1)[-1].lower()]
+        else:
+            result[n] = defaults.get("", "")
+    return result
 
 
 def paragraph_formats_match(before, after):
     def mark_only(props):
         return props is None or (len(props[3]) == 1 and props[3][0][0] == W + "rPr" and
-                                 all(x[0] in {W + "b", W + "bCs", W + "i", W + "iCs"}
-                                     for x in props[3][0][3]))
+                                 all(x[0] in TOGGLE_PROPS for x in props[3][0][3]))
     return before == after or (all(mark_only(p) for p in before) and all(mark_only(p) for p in after))
 
 
@@ -146,14 +201,17 @@ def restore_strategy(original, captured):
             names = package_names(base)
             if names != package_names(snapshot) or part_types(base, names) != part_types(snapshot, names):
                 return None
+            remaining = MAX_EXPANDED
             for name in names - {DOC, "[Content_Types].xml"}:
-                a, b = base.read(name), snapshot.read(name)
+                a = read_bounded(base, name, remaining)
+                remaining -= len(a)
+                b = read_bounded(snapshot, name, MAX_EXPANDED)
                 if a == b:
                     continue
                 if not name.endswith((".xml", ".rels")) or part_signature(name, a) != part_signature(name, b):
                     return None
-            base_doc = ET.fromstring(base.read(DOC))
-            snapshot_doc = ET.fromstring(snapshot.read(DOC))
+            base_doc = ET.fromstring(read_bounded(base, DOC, MAX_EXPANDED))
+            snapshot_doc = ET.fromstring(read_bounded(snapshot, DOC, MAX_EXPANDED))
             if semantic(base_doc) == semantic(snapshot_doc):
                 return "clean"
             before = simple_body(base_doc)
@@ -182,7 +240,7 @@ def verify_live(captured, reply):
     if zipfile.is_zipfile(reply):
         with zipfile.ZipFile(reply) as exported, zipfile.ZipFile(captured) as expected:
             package_names(exported)
-            if simple_body(ET.fromstring(exported.read(DOC))) != simple_body(ET.fromstring(expected.read(DOC))):
+            if simple_body(ET.fromstring(read_bounded(exported, DOC, MAX_EXPANDED))) != simple_body(ET.fromstring(read_bounded(expected, DOC, MAX_EXPANDED))):
                 raise ValueError("live Word text, formatting or layout differs from the capture")
         return
     # Interrupted restores from earlier versions can carry a Flat OPC proof.

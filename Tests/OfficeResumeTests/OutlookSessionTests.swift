@@ -8,7 +8,7 @@ final class OutlookSessionTests: XCTestCase {
         let script = try XCTUnwrap(Bundle.module.url(forResource: "outlook", withExtension: "js"))
         let js = try XCTUnwrap(JSContext())
         js.exceptionHandler = { _, error in XCTFail(error?.toString() ?? "Script exception") }
-        js.evaluateScript("var ObjC = { import: function() {} };")
+        js.evaluateScript("var ObjC = { import: function() {} }; function delay(_) {}")
         js.evaluateScript(try String(contentsOf: script, encoding: .utf8))
         js.evaluateScript("""
             let folder = 99, windowClass = 'draftWindow';
@@ -20,9 +20,50 @@ final class OutlookSessionTests: XCTestCase {
             const state = {version: 1, windows: [{kind: 'draft', id: 10, accountID: 5, bounds: {}}]};
             """)
         XCTAssertEqual(js.evaluateScript("inspect(app, false)[0].kind")?.toString(), "unprotected")
-        XCTAssertEqual(js.evaluateScript("resume(app, state, true).skipped")?.toInt32(), 1)
-        XCTAssertEqual(js.evaluateScript("folder = 11; windowClass = 'window'; resume(app, state, true).skipped")?.toInt32(), 1)
-        XCTAssertEqual(js.evaluateScript("windowClass = 'draftWindow'; resume(app, state, true).restored")?.toInt32(), 1)
+        XCTAssertEqual(js.evaluateScript("resume(app, state, 'planned-restore').skipped")?.toInt32(), 1)
+        XCTAssertEqual(js.evaluateScript("folder = 11; windowClass = 'window'; resume(app, state, 'planned-restore').skipped")?.toInt32(), 1)
+        XCTAssertEqual(js.evaluateScript("windowClass = 'draftWindow'; resume(app, state, 'planned-restore').restored")?.toInt32(), 1)
+        // Automatic restore skips draftText entries for the native Swift AX restorer.
+        XCTAssertEqual(js.evaluateScript("resume(app, {version: 1, windows: [{kind: 'draftText', subject: 'Hi'}]}, 'automatic-restore').skipped")?.toInt32(), 0)
+        // Legacy prepare saves before reading item.id() so a newly assigned ID is captured.
+        js.evaluateScript("""
+            let saved = false;
+            const mutableItem = { class: () => 'outgoingMessage', exists: () => true, id: () => 10,
+                account: () => ({id: () => 5, drafts: () => ({id: () => 11})}),
+                folder: () => ({id: () => 11}), wasSent: () => false,
+                subject: () => 'Sub', content: () => 'Body',
+                toRecipients: () => [], ccRecipients: () => [], bccRecipients: () => [], attachments: () => [] };
+            const replacement = Object.assign({}, mutableItem, {id: () => 42});
+            const mutableWin = { class: () => 'draftWindow', object: () => saved ? replacement : mutableItem, bounds: () => ({}) };
+            const saveApp = { windows: () => [mutableWin], save: () => { saved = true; } };
+            """)
+        XCTAssertEqual(js.evaluateScript("inspect(saveApp, true)[0].id")?.toInt32(), 42)
+        XCTAssertEqual(js.evaluateScript("mutableItem.id()")?.toInt32(), 10)
+        js.evaluateScript("""
+            window.bounds = () => ({});
+            const saves = [];
+            const partlySaveable = { windows: () => [window, mutableWin], save: w => {
+                saves.push(w === window ? 10 : 42);
+                if (w === window) throw new Error('draft save failed');
+            }};
+            const receipts = inspect(partlySaveable, true);
+            """)
+        XCTAssertEqual(js.evaluateScript("receipts.map(r => r.kind).join(',')")?.toString(), "unprotected,draft")
+        XCTAssertEqual(js.evaluateScript("saves.join(',')")?.toString(), "10,42")
+        js.evaluateScript("""
+            let requested = 0, openWindows = [];
+            const partlyRestorable = { windows: () => openWindows, messages: {
+                byId: id => id === 10 ? item : {exists: () => false}
+            }, open: () => {
+                requested++; openWindows = [window]; throw new Error('reply lost after open');
+            }};
+            const resumed = resume(partlyRestorable, {version: 1, windows: [
+                {kind: 'draft', id: 11, accountID: 5, bounds: {}}, state.windows[0]
+            ]}, 'planned-restore');
+            """)
+        XCTAssertEqual(js.evaluateScript("resumed.skipped")?.toInt32(), 1)
+        XCTAssertEqual(js.evaluateScript("resumed.restored")?.toInt32(), 1)
+        XCTAssertEqual(js.evaluateScript("requested")?.toInt32(), 1)
     }
 
     func testComposeVerificationRequiresCapturedFontsAndAttachments() throws {
@@ -105,6 +146,42 @@ final class OutlookSessionTests: XCTestCase {
         XCTAssertFalse(outlookDraftCellMatches(label, subject: "Office Resume Fixture"))
         XCTAssertFalse(outlookDraftCellMatches(label, subject: ""))
         XCTAssertFalse(outlookDraftCellMatches("Today", subject: "Today"))
+        let lastFirst = "     Smith, John, Quarterly Review,     5:16\u{202F}PM,         "
+        XCTAssertTrue(outlookDraftCellMatches(lastFirst, subject: "Quarterly Review", recipients: ["Smith, John"]))
+        let multi = "     Alice, Bob, Status Update,     5:16\u{202F}PM,         "
+        XCTAssertTrue(outlookDraftCellMatches(multi, subject: "Status Update", recipients: ["Alice\nBob"]))
+        let longerSubject = "     Smith, John, Last Month, Quarterly Review,     5:16 PM,         "
+        XCTAssertEqual([lastFirst, longerSubject].filter {
+            outlookDraftCellMatches($0, subject: "Quarterly Review", recipients: ["Smith, John"])
+        }, [lastFirst])
+    }
+
+    func testInlineDraftAccountResolutionAndSafeFontFingerprintAndRetryRecovery() throws {
+        XCTAssertEqual(try accountForDraft(["subject": "Hello", "title": "Hello", "inline": true, "accountLabel": "work@example.com"]), "work@example.com")
+        XCTAssertEqual(try accountForDraft(["subject": "Hello", "title": "Hello", "inline": true, "from": "me@example.com"]), "me@example.com")
+        XCTAssertEqual(try accountForDraft(["subject": "Hello", "title": "Hello • work@example.com"]), "work@example.com")
+
+        // Non-JSON values inside AXFont must be stripped rather than throwing an ObjC exception.
+        let nativeFont = NSAttributedString.Key("AXFont")
+        let rich = NSAttributedString(string: "Safe", attributes: [
+            nativeFont: ["AXFontName": "Aptos", "Color": NSColor.red, "BadNumber": Double.nan] as [String: Any]
+        ])
+        XCTAssertNotNil(outlookFontFingerprint(rich))
+
+        // Recovering draft text twice from the same checkpoint must succeed idempotently.
+        let dir = try officeTemporaryDirectory().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let checkpoint = dir.appendingPathComponent("outlook.json")
+        let payload: [String: Any] = [
+            "version": 1,
+            "windows": [["kind": "draftText", "subject": "Retry Test", "bodyText": "Body content"]]
+        ]
+        try JSONSerialization.data(withJSONObject: payload).write(to: checkpoint)
+        let first = try recoverOutlookDraftText(from: checkpoint)
+        let second = try recoverOutlookDraftText(from: checkpoint)
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(first.count, 1)
     }
 
     func testUnresponsiveOutlookAutomationHasADeadline() {
@@ -117,6 +194,94 @@ final class OutlookSessionTests: XCTestCase {
         }
         XCTAssertFalse(helper.isRunning)
         XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 5)
+    }
+
+    func testOutlookDeadlineStillAppliesAfterBothPipesClose() {
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helper.arguments = ["-c", "exec 1>&- 2>&-; exec /bin/sleep 3"]
+        let start = ProcessInfo.processInfo.systemUptime
+        XCTAssertThrowsError(try runOutlookAutomation(helper, timeout: .milliseconds(100)))
+        XCTAssertFalse(helper.isRunning)
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 2)
+    }
+
+    func testCancelledCaptureCannotLaunchAndRunningCaptureIsStopped() throws {
+        func child() -> Process {
+            let task = Process()
+            task.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            task.arguments = ["3"]
+            return task
+        }
+        let early = OutlookCaptureLaunch(), first = child()
+        early.cancel()
+        XCTAssertThrowsError(try runOutlookAutomation(first, timeout: .seconds(2), launch: early)) {
+            XCTAssertTrue($0 is CancellationError)
+        }
+        XCTAssertFalse(first.isRunning)
+        let late = OutlookCaptureLaunch(), second = child()
+        try late.start(second)
+        late.cancel()
+        second.waitUntilExit()
+        XCTAssertEqual(second.terminationReason, .uncaughtSignal)
+    }
+
+    func testSelectionChangeDuringMenuLookupPreventsDispatch() {
+        var selected = "original", pressed = false
+        XCTAssertThrowsError(try dispatchOutlookCommand {
+            selected = "another draft"
+            return { pressed = true }
+        } confirm: {
+            guard selected == "original" else { throw Failure("Selection changed") }
+        })
+        XCTAssertFalse(pressed)
+    }
+
+    func testAttachmentScopeDistinguishesAbsentOwnedAndUncertainGrids() {
+        func observed(_ grids: [[String]], body: [String] = ["body", "compose", "main"]) -> String {
+            switch outlookAttachmentScope(subject: ["subject", "compose", "main"], body: body,
+                                         grids: grids, window: "main", hasMailbox: true) {
+            case .grid(let grid): return grid
+            case .empty: return "empty"
+            case .unknown: return "unknown"
+            }
+        }
+        XCTAssertEqual(observed([]), "empty")
+        XCTAssertEqual(observed([["attached", "compose", "main"]]), "attached")
+        XCTAssertEqual(observed([["other", "preview", "main"]]), "unknown")
+        XCTAssertEqual(observed([["other", "preview", "main"], ["attached", "compose", "main"]]), "attached")
+        XCTAssertEqual(observed([["first", "compose", "main"], ["second", "compose", "main"]]), "unknown")
+        XCTAssertEqual(observed([["ambiguous", "main"]], body: ["body", "main"]), "unknown")
+        XCTAssertFalse(sameCompose(["subject": "draft", "attachmentOwnership": "unknown"], ["subject": "draft", "attachmentNames": "[]"]))
+    }
+
+    func testFailedDraftSaveRetriesVerificationAndVisitsTheNextDraft() throws {
+        var entries: [OutlookEntry] = ["First", "Second"].map {
+            ["kind": "draftText", "subject": $0, "title": $0 + " • Work"]
+        }
+        var issued: [String] = [], attempts: [String] = []
+        let failed = try saveOutlookDrafts(&entries) { entry, dispatched in
+            let subject = try XCTUnwrap(entry["subject"] as? String)
+            attempts.append(subject)
+            if !dispatched { issued.append(subject); dispatched = true }
+            if subject == "First" { throw Failure("Still saving") }
+        }
+        XCTAssertEqual(attempts, ["First", "First", "Second"])
+        XCTAssertEqual(issued, ["First", "Second"])
+        XCTAssertEqual(failed, 1)
+        XCTAssertEqual(entries.compactMap { $0["verifiedInDrafts"] as? Bool }, [false, true])
+    }
+
+    func testFinalOutlookInventoryKeepsUserFolderAndDraftReceipt() throws {
+        let inbox: OutlookEntry = ["kind": "mainWindow", "view": "mail view", "title": "Inbox • Work", "folderPath": ["Work", "Inbox"]]
+        let archive: OutlookEntry = ["kind": "mainWindow", "view": "mail view", "title": "Archive • Work", "folderPath": ["Work", "Archive"]]
+        let saved: OutlookEntry = ["kind": "draftText", "subject": "Proposal", "verifiedInDrafts": true]
+        let live: OutlookEntry = ["kind": "draftText", "subject": "Proposal"]
+        let final = try finalOutlookEntries(saved: [inbox, saved], live: [live, archive])
+        XCTAssertEqual(final[0]["folderPath"] as? [String], ["Work", "Archive"])
+        XCTAssertEqual(final[0]["title"] as? String, "Archive • Work")
+        XCTAssertEqual(final[1]["verifiedInDrafts"] as? Bool, true)
+        XCTAssertThrowsError(try finalOutlookEntries(saved: [inbox, saved], live: [archive]))
     }
 
     func testPartialRetryOnlyRecognizesTheRecordedComposeWindow() throws {
@@ -151,7 +316,7 @@ final class OutlookSessionTests: XCTestCase {
             try await restoreOutlookSession(from: file)
             XCTFail("Outlook exposed both drafts. Exercise the positive round trip instead.")
         } catch {
-            XCTAssertTrue(error.localizedDescription.contains("Resume Office can retry"))
+            XCTAssertEqual((error as? RecoveryItemsSkipped)?.count, 1)
         }
         let process = try XCTUnwrap(Office.outlook.running)
         let live = try windows(process).compactMap { composeText(in: $0)?["subject"] }

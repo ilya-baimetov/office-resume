@@ -123,4 +123,60 @@ final class EditorReconciliationTests: XCTestCase {
         XCTAssertThrowsError(try needsAdditionalUntitledView(.excel, captured: 2, live: 3))
         XCTAssertThrowsError(try needsAdditionalUntitledView(.powerpoint, captured: 2, live: 1))
     }
+
+    func testSubprocessIsolatesStderrFromStdoutAndEnforcesTimeout() throws {
+        let data = try editorTool("/bin/sh", ["-c", "echo warning >&2; printf '[\"ok\"]'"])
+        XCTAssertEqual(try JSONDecoder().decode([String].self, from: data), ["ok"])
+        XCTAssertThrowsError(try editorTool("/bin/sleep", ["10"], timeout: .milliseconds(200)))
+    }
+
+    func testCloudURLRejectsLowercasePipeAndNormalizesSpaces() async throws {
+        XCTAssertNil(editorDocumentURL("https://example.test/doc%7c.docx"))
+        let encoded = "https://example.test/My%20Docs/Plan.docx"
+        let spaced = "https://example.test/My Docs/Plan.docx"
+        XCTAssertEqual(editorDocumentURL(spaced)?.absoluteString, encoded)
+        let reopened = EditorDocument(name: "Plan.docx", path: encoded, saved: true)
+        let matched = try await namedEditorDocument(spaced, live: [reopened]) { _ in
+            XCTFail("Normalized cloud document should match live inventory")
+            return reopened
+        }
+        XCTAssertEqual(matched, reopened)
+    }
+
+    func testRetryTransientRetriesFastTransientErrorOnceAndSkipsNonTransientOrSlowFailures() async throws {
+        var attempts = 0
+        let ok = try retryTransient(delayMilliseconds: 10) {
+            attempts += 1
+            if attempts == 1 { throw Failure("Inventory changed") }
+            return "recovered"
+        }
+        XCTAssertEqual(ok, "recovered")
+        XCTAssertEqual(attempts, 2)
+
+        for message in ["Editor automation timed out", "The original is read-only", "Outlook Automation: Denied"] {
+            var count = 0
+            XCTAssertThrowsError(try retryTransient(delayMilliseconds: 10) {
+                count += 1
+                throw Failure(message)
+            })
+            XCTAssertEqual(count, 1, "Non-transient failure must not retry: \(message)")
+        }
+
+        var slowCount = 0
+        XCTAssertThrowsError(try retryTransient(delayMilliseconds: 10, maxFirstAttemptSeconds: 0.05) {
+            slowCount += 1
+            Thread.sleep(forTimeInterval: 0.08)
+            throw Failure("Transient hiccup after slow call")
+        })
+        XCTAssertEqual(slowCount, 1)
+
+        var asyncAttempts = 0
+        let asyncResult = try await retryTransientAsync(delayMilliseconds: 10) {
+            asyncAttempts += 1
+            if asyncAttempts == 1 { throw Failure("Busy") }
+            return 7
+        }
+        XCTAssertEqual(asyncResult, 7)
+        XCTAssertEqual(asyncAttempts, 2)
+    }
 }

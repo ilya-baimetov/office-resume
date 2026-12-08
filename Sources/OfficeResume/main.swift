@@ -9,6 +9,56 @@ struct Failure: LocalizedError {
     var errorDescription: String? { message }
 }
 
+struct RecoveryItemsSkipped: LocalizedError {
+    let count: Int
+    var errorDescription: String? { "\(count) recovery item(s) could not be completed." }
+}
+
+func isNonTransientFailure(_ error: Error) -> Bool {
+    if error is CancellationError { return true }
+    let text = error.localizedDescription.lowercased()
+    return text.contains("timed out")
+        || text.contains("did not finish in time")
+        || text.contains("read-only")
+        || text.contains("permission")
+        || text.contains("automation:")
+        || text.contains("accessibility")
+        || text.contains("not installed")
+        || text.contains("unavailable")
+        || text.contains("exited")
+        || text.contains("closed")
+        || text.contains("ambiguous")
+        || text.contains("relaunched")
+}
+
+/// Retry at most once after a brief backoff, only when the first attempt failed quickly
+/// with a potentially transient error (never after a timeout, permission, read-only, or cancel).
+func retryTransient<T>(delayMilliseconds: Int = 250, maxFirstAttemptSeconds: Double = 2.0,
+                       _ operation: () throws -> T) throws -> T {
+    let start = ProcessInfo.processInfo.systemUptime
+    do {
+        return try operation()
+    } catch {
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        guard elapsed < maxFirstAttemptSeconds, !isNonTransientFailure(error) else { throw error }
+        Thread.sleep(forTimeInterval: Double(delayMilliseconds) / 1000.0)
+        return try operation()
+    }
+}
+
+func retryTransientAsync<T>(delayMilliseconds: Int = 250, maxFirstAttemptSeconds: Double = 2.0,
+                            _ operation: () async throws -> T) async throws -> T {
+    let start = ProcessInfo.processInfo.systemUptime
+    do {
+        return try await operation()
+    } catch {
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        guard elapsed < maxFirstAttemptSeconds, !isNonTransientFailure(error) else { throw error }
+        try await Task.sleep(nanoseconds: UInt64(delayMilliseconds) * 1_000_000)
+        return try await operation()
+    }
+}
+
 enum Office: String, Codable, CaseIterable, Sendable {
     case word = "com.microsoft.Word"
     case excel = "com.microsoft.Excel"
@@ -99,6 +149,76 @@ func report(_ snapshot: Snapshot) {
     }
 }
 
+func runSubprocess(_ path: String, _ args: [String], input: String? = nil, work: URL? = nil,
+                   timeout: DispatchTimeInterval = .seconds(20),
+                   timeoutMessage: String? = nil) throws -> Data {
+    let task = Process()
+    let stdoutPipe = Pipe()
+    let stderrPipe = Pipe()
+    task.executableURL = URL(fileURLWithPath: path)
+    task.arguments = args
+    task.currentDirectoryURL = work
+    task.standardOutput = stdoutPipe
+    task.standardError = stderrPipe
+    let stdinPipe = Pipe()
+    if input != nil {
+        task.standardInput = stdinPipe
+        _ = fcntl(stdinPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+    }
+    try task.run()
+    let pid = task.processIdentifier
+    let lock = NSLock()
+    var done = false
+    var timedOut = false
+    let deadline = DispatchSource.makeTimerSource(queue: .global(qos: .userInitiated))
+    deadline.setEventHandler {
+        lock.lock()
+        let shouldKill = !done && task.isRunning
+        if shouldKill { timedOut = true }
+        lock.unlock()
+        if shouldKill { kill(pid, SIGKILL) }
+    }
+    deadline.schedule(deadline: .now() + timeout)
+    deadline.resume()
+    if let input {
+        let payload = Data(input.utf8)
+        let writer = stdinPipe.fileHandleForWriting
+        DispatchQueue.global(qos: .userInitiated).async {
+            try? writer.write(contentsOf: payload)
+            try? writer.close()
+        }
+    }
+    let group = DispatchGroup()
+    var outData = Data()
+    var errData = Data()
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        group.leave()
+    }
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        group.leave()
+    }
+    task.waitUntilExit()
+    group.wait()
+    lock.lock()
+    done = true
+    let didTimeout = timedOut
+    lock.unlock()
+    deadline.cancel()
+    if didTimeout || (task.terminationReason == .uncaughtSignal && task.terminationStatus == SIGKILL) {
+        throw Failure(timeoutMessage ?? "Automation helper timed out.")
+    }
+    guard task.terminationStatus == 0 else {
+        let message = String(decoding: (errData.isEmpty ? outData : errData).prefix(1024), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        throw Failure(message.isEmpty ? "Helper exited with status \(task.terminationStatus)" : message)
+    }
+    return outData
+}
+
 func place(_ element: AXUIElement, _ saved: Window) throws {
     func set(_ key: String, _ value: CFTypeRef) throws {
         let status = AXUIElementSetAttributeValue(element, key as CFString, value)
@@ -107,6 +227,11 @@ func place(_ element: AXUIElement, _ saved: Window) throws {
     if attribute(element, kAXMinimizedAttribute) as? Bool == true {
         try set(kAXMinimizedAttribute, kCFBooleanFalse)
     }
+    // Move to the destination display before sizing so a smaller primary display
+    // does not clamp a larger secondary-display frame, then reapply position.
+    if var point = saved.position, let value = AXValueCreate(.cgPoint, &point) {
+        _ = AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, value)
+    }
     if var size = saved.size, let value = AXValueCreate(.cgSize, &size) {
         try set(kAXSizeAttribute, value)
     }
@@ -114,6 +239,40 @@ func place(_ element: AXUIElement, _ saved: Window) throws {
         try set(kAXPositionAttribute, value)
     }
     if saved.minimized == true { try set(kAXMinimizedAttribute, kCFBooleanTrue) }
+}
+
+private func restoreAutomaticWindow(_ app: Office, file: URL, saved: Window) async throws {
+    if !file.isFileURL, app != .outlook {
+        guard editorDocumentURL(file.absoluteString) != nil else { throw Failure("Invalid cloud document URL") }
+        try await restoreEditorWindow(app, original: file, saved: saved)
+        return
+    }
+    guard file.isFileURL, FileManager.default.fileExists(atPath: file.path),
+          app != .outlook,
+          let application = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.rawValue)
+    else { throw Failure("local document or editor unavailable") }
+    func matches() throws -> [AXUIElement] {
+        guard let process = app.running else { return [] }
+        return try windows(process).filter { documentURL($0) == file }
+    }
+    var found = try matches()
+    if found.isEmpty {
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.createsNewApplicationInstance = false
+        _ = try await NSWorkspace.shared.open([file], withApplicationAt: application, configuration: config)
+        for _ in 0..<16 {
+            found = try matches()
+            if !found.isEmpty { break }
+            try await Task.sleep(nanoseconds: 150_000_000)
+        }
+    }
+    if found.isEmpty {
+        try await restoreEditorWindow(app, original: file, saved: saved)
+        return
+    }
+    guard found.count == 1, let window = found.first else { throw Failure("window identity unresolved") }
+    try? place(window, saved)
 }
 
 func restore(_ snapshot: Snapshot) async throws {
@@ -128,40 +287,12 @@ func restore(_ snapshot: Snapshot) async throws {
             // A file URI alone cannot identify multiple views of the same document.
             guard group.count == 1, let saved = group.first?.1 else { skipped += group.count; continue }
             do {
-                if !file.isFileURL, app != .outlook {
-                    guard editorDocumentURL(file.absoluteString) != nil else { throw Failure("Invalid cloud document URL") }
-                    try await restoreEditorWindow(app, original: file, saved: saved)
-                    restored += 1
-                    continue
+                try await retryTransientAsync {
+                    try await restoreAutomaticWindow(app, file: file, saved: saved)
                 }
-                guard file.isFileURL, FileManager.default.fileExists(atPath: file.path),
-                      app != .outlook,
-                      let application = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.rawValue)
-                else { throw Failure("local document or editor unavailable") }
-                func matches() throws -> [AXUIElement] {
-                    guard let process = app.running else { return [] }
-                    return try windows(process).filter { documentURL($0) == file }
-                }
-                var found = try matches()
-                if found.isEmpty {
-                    let config = NSWorkspace.OpenConfiguration()
-                    config.activates = false
-                    config.createsNewApplicationInstance = false
-                    _ = try await NSWorkspace.shared.open([file], withApplicationAt: application, configuration: config)
-                    for _ in 0..<40 {
-                        found = try matches()
-                        if !found.isEmpty { break }
-                        try await Task.sleep(nanoseconds: 250_000_000)
-                    }
-                }
-                if found.isEmpty {
-                    try await restoreEditorWindow(app, original: file, saved: saved)
-                    restored += 1
-                    continue
-                }
-                guard found.count == 1, let window = found.first else { throw Failure("window identity unresolved") }
-                try place(window, saved)
                 restored += 1
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 failed += 1
                 print("\(app): \(error.localizedDescription)")
@@ -169,7 +300,7 @@ func restore(_ snapshot: Snapshot) async throws {
         }
     }
     print("Restored \(restored) saved-file windows. Skipped \(skipped) unidentified or ambiguous windows. Failed \(failed).")
-    if failed > 0 || skipped > 0 || !snapshot.failures.isEmpty { throw Failure("Partial restore") }
+    if failed + skipped > 0 { throw RecoveryItemsSkipped(count: failed + skipped) }
 }
 
 func outlook(_ mode: String, file: URL) throws {
@@ -185,12 +316,7 @@ func outlook(_ mode: String, file: URL) throws {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
     process.arguments = ["-l", "JavaScript", script.path, mode, file.path]
-    let output = Pipe()
-    process.standardOutput = output
-    try process.run()
-    let data = output.fileHandleForReading.readDataToEndOfFile()
-    process.waitUntilExit()
-    guard process.terminationStatus == 0 else { throw Failure("Outlook automation failed") }
+    let data = try runOutlookAutomation(process, timeout: .seconds(mode == "restore" ? 40 : 15))
     if mode == "capture" {
         guard var result = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let entries = result["windows"] as? [[String: Any]] else { throw Failure("Invalid Outlook result") }
@@ -204,7 +330,6 @@ func outlook(_ mode: String, file: URL) throws {
             throw Failure("Invalid Outlook restore result")
         }
         print("Restored Outlook windows: \(restored). Skipped: \(skipped).")
-        if skipped > 0 { throw Failure("Partial Outlook restore") }
     }
 }
 

@@ -105,6 +105,28 @@ final class PlannedSessionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: pointer), before)
     }
 
+    func testFailedHostReceiptIsNeverCarriedIntoTheNextCommit() throws {
+        let entry = PlannedHost(generation: UUID(), launch: Date(), pid: 1, windows: [])
+        var session = PlannedSession(version: 1, hosts: [Office.word.rawValue: entry, Office.excel.rawValue: entry])
+        try session.write(root)
+        var failed = session
+        failed.hosts[Office.word.rawValue]?.resumedLaunch = Date()
+        XCTAssertThrowsError(try session.publish(failed, to: root.appendingPathComponent("missing")))
+        var next = session
+        next.hosts[Office.excel.rawValue]?.resumedLaunch = Date()
+        try session.publish(next, to: root)
+        let reread = try XCTUnwrap(PlannedSession.read(root))
+        XCTAssertNil(reread.hosts[Office.word.rawValue]?.resumedLaunch)
+        XCTAssertNotNil(reread.hosts[Office.excel.rawValue]?.resumedLaunch)
+    }
+
+    func testTimeoutRemainsArmedAfterBothOutputStreamsClose() {
+        let start = ProcessInfo.processInfo.systemUptime
+        XCTAssertThrowsError(try runSubprocess("/bin/sh", ["-c", "exec 1>&- 2>&-; exec /bin/sleep 4"],
+                                               timeout: .milliseconds(200)))
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 3)
+    }
+
     func testPublicationFailureLeavesEveryHostOpenAndStagingIntact() async throws {
         let host = PlannedHost(generation: UUID(), launch: Date(), pid: 1, windows: [])
         let state = PlannedSession(version: 1, hosts: [Office.word.rawValue: host, Office.excel.rawValue: host])
@@ -201,5 +223,30 @@ final class PlannedSessionTests: XCTestCase {
         XCTAssertEqual(retried.count, 2)
         XCTAssertEqual(Set(retried), [.word, .excel])
         XCTAssertFalse(FileManager.default.fileExists(atPath: stage.path))
+    }
+
+    func testPartialResumeRetrySkipsAlreadyResumedHostsAndPreservesReceipts() async throws {
+        let priorLaunch = Date(timeIntervalSinceReferenceDate: 500)
+        let resumedWord = PlannedHost(generation: UUID(), launch: priorLaunch, pid: 10, windows: [], resumedLaunch: priorLaunch)
+        let pendingExcel = PlannedHost(generation: UUID(), launch: priorLaunch, pid: 11, windows: [], resumedLaunch: nil)
+        try PlannedSession(version: 1, hosts: [
+            Office.word.rawValue: resumedWord,
+            Office.excel.rawValue: pendingExcel
+        ]).write(root)
+        let checked = RecordedHosts()
+        do {
+            _ = try await resumePlannedOffice(root: root) { app in
+                await checked.append(app)
+                throw Failure("Pending host failed")
+            }
+            XCTFail("Expected pending host authorization failure")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("Pending host failed"))
+        }
+        let checks = await checked.apps
+        XCTAssertEqual(checks, [.excel], "Already-resumed Word must not be re-run while Excel is pending")
+        let disk = try XCTUnwrap(PlannedSession.read(root))
+        XCTAssertEqual(disk.hosts[Office.word.rawValue]?.resumedLaunch, priorLaunch)
+        XCTAssertNil(disk.hosts[Office.excel.rawValue]?.resumedLaunch)
     }
 }

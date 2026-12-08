@@ -3,6 +3,96 @@ import XCTest
 @testable import OfficeResume
 
 final class EditorSessionTests: XCTestCase {
+    func testWordTransferCleanupRechecksBytesAndConfirmsClosure() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let package = dir.appendingPathComponent("capture.docx")
+        let transfer = dir.appendingPathComponent("transfer.docx")
+        let capture = Data("captured".utf8), edited = Data("later edits".utf8)
+        try capture.write(to: package)
+        try edited.write(to: transfer)
+        XCTAssertThrowsError(try cleanEditorTransfer(transfer, wordPackage: package, liveSource: { nil }, closeSource: { _ in
+            XCTFail("Attempted to close a changed transfer")
+        }))
+        XCTAssertEqual(try Data(contentsOf: transfer), edited)
+
+        let document = EditorDocument(name: "transfer", path: transfer.path, saved: true)
+        var open: EditorDocument? = document
+        try capture.write(to: transfer)
+        // A host can finish writing while it closes the transfer.
+        XCTAssertThrowsError(try cleanEditorTransfer(transfer, wordPackage: package, liveSource: { open }, closeSource: { _ in
+            try edited.write(to: transfer)
+            open = nil
+        }))
+        XCTAssertEqual(try Data(contentsOf: transfer), edited)
+        try capture.write(to: transfer)
+        open = document
+        XCTAssertThrowsError(try cleanEditorTransfer(transfer, wordPackage: package, liveSource: { open }, closeSource: { _ in }))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: transfer.path))
+        XCTAssertThrowsError(try cleanEditorTransfer(transfer, wordPackage: package, liveSource: { throw Failure("Unreadable inventory") }, closeSource: { _ in }))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: transfer.path))
+        try cleanEditorTransfer(transfer, wordPackage: package, liveSource: { open }, closeSource: { _ in open = nil })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: transfer.path))
+        XCTAssertEqual(try Data(contentsOf: package), capture)
+    }
+
+    func testWordCreationRequiresTheDocumentNameAndWindowCaption() throws {
+        XCTAssertThrowsError(try createdWordWindow("closed\n"))
+        XCTAssertThrowsError(try createdWordWindow("Document1\n"))
+        let result = try createdWordWindow("Document1\nDocument1 — Word\n")
+        XCTAssertEqual(result.name, "Document1")
+        XCTAssertEqual(result.caption, "Document1 — Word")
+    }
+
+    func testMarkerCleanupRequiresMatchingOwnerAndVerifiedRemoval() throws {
+        let name = "Presentation 1"
+        var intents = 0, deletions = 0
+        func verify(found: String?, result: String?, prior: Bool = false) throws {
+            try clearEditorMarker(owner: name, previouslyVerified: prior, find: { found },
+                                  beforeClearing: { intents += 1 },
+                                  clear: { deletions += 1; return result })
+        }
+        XCTAssertThrowsError(try verify(found: nil, result: nil))
+        XCTAssertThrowsError(try verify(found: "Other presentation", result: name))
+        XCTAssertEqual(intents, 0)
+        XCTAssertEqual(deletions, 0)
+        XCTAssertThrowsError(try verify(found: name, result: nil))
+        XCTAssertEqual(intents, 1)
+        try verify(found: nil, result: nil, prior: true)
+        XCTAssertEqual(deletions, 1, "A verified prior deletion must not be repeated")
+        try verify(found: name, result: name)
+        XCTAssertEqual(deletions, 2)
+    }
+
+    func testEditorRestoreExhaustsOnlyTheFailedItemAndContinuesLaterItems() async throws {
+        var attempts = [0, 0, 0, 0], skipped: [Int] = [], completed: [Int] = []
+        var existing: [EditorDocument] = [], opens = 0
+        do {
+            try await restoreEditorItems(attempts.indices) { index in
+                attempts[index] += 1
+                if index == 0 { throw Failure("Host busy") }
+                if index == 1 { throw Failure("Original is unavailable") }
+                if index == 2 {
+                    _ = try await namedEditorDocument("/fixture", live: existing) { path in
+                        // The host opened the file but acknowledgement failed.
+                        opens += 1
+                        existing = [EditorDocument(name: "fixture", path: path, saved: true)]
+                        throw Failure("Inventory changed")
+                    }
+                }
+                completed.append(index)
+            } onSkip: { index, _ in skipped.append(index) }
+            XCTFail("Skipped items must not publish a success receipt")
+        } catch let error as RecoveryItemsSkipped {
+            XCTAssertEqual(error.count, 2)
+        }
+        XCTAssertEqual(attempts, [2, 1, 2, 1])
+        XCTAssertEqual(opens, 1)
+        XCTAssertEqual(skipped, [0, 1])
+        XCTAssertEqual(completed, [2, 3])
+    }
+
     private func liveEdit(_ app: Office, file: URL, value: Int) throws {
         let kind: String, edit: String
         switch app {

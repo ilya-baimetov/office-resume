@@ -20,7 +20,8 @@ private final class HostWindowObserver {
             guard let context else { return }
             MainActor.assumeIsolated {
                 let host = Unmanaged<HostWindowObserver>.fromOpaque(context).takeUnretainedValue()
-                if notification as String == kAXValueChangedNotification {
+                let name = notification as String
+                if name == kAXValueChangedNotification || name == kAXFocusedUIElementChangedNotification {
                     host.scheduleDraftChange()
                 } else { host.onChange() }
             }
