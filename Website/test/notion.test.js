@@ -55,6 +55,11 @@ test("Notion mirrors D1 records and applies only deliberate Free Users row addit
     const type = index === 3 ? "paragraph" : "callout";
     return { id: `metric-${index}`, type, [type]: { rich_text: [{ plain_text: `${label} · Waiting for Cloudflare` }] } };
   });
+  blocks.push({
+    id: "legacy-funnel", type: "toggle", toggle: { rich_text: [{ plain_text: "Weekly launch funnel" }] },
+  }, {
+    id: "funnel", type: "child_page", child_page: { title: "Weekly launch funnel" },
+  });
   const pages = new Map();
   const blockChildren = new Map([["home", blocks]]);
   const addBlocks = (parent, children) => {
@@ -86,7 +91,8 @@ test("Notion mirrors D1 records and applies only deliberate Free Users row addit
       const [, , id, children] = path.split("/");
       if (children) {
         if (init.method === "PATCH") {
-          if (id === "home") assert.equal(body.after, "metric-3");
+          assert.notEqual(id, "home");
+          assert.notEqual(id, "legacy-funnel");
           return Response.json({ results: addBlocks(id, body.children) });
         }
         return Response.json({ results: blockChildren.get(id) ?? [] });
@@ -114,8 +120,7 @@ test("Notion mirrors D1 records and applies only deliberate Free Users row addit
   };
   const sync = () => syncNotion(env, { fetchImpl, now: () => time });
   const funnelTable = () => {
-    const toggle = blocks.find(block => block.type === "toggle");
-    const table = blockChildren.get(toggle.id).find(block => block.type === "table");
+    const table = blockChildren.get("funnel").find(block => block.type === "table");
     return blockChildren.get(table.id).map(row => row.table_row.cells.map(runs => runs[0].text.content));
   };
 
@@ -145,7 +150,7 @@ test("Notion mirrors D1 records and applies only deliberate Free Users row addit
   assert.equal(mirror.is_locked, false);
   assert.match(blocks[0].callout.rich_text[1].text.content, /1 total · 1 website/);
   assert.match(blocks[2].callout.rich_text[1].text.content, /1 active/);
-  assert.equal(blocks.filter(block => block.type === "toggle").length, 1);
+  assert.equal(blockChildren.has("legacy-funnel"), false);
   assert.deepEqual(funnelTable()[1], ["2026-11-30", "1", "1", "1", "1", "0"]);
   const download = [...pages.values()].find(page => page.parent.data_source_id === "downloads");
   const install = [...pages.values()].find(page => page.parent.data_source_id === "installs");

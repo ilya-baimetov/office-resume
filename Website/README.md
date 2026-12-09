@@ -104,6 +104,8 @@ The installed app reports each observed build with a random installation ID and 
 
 Store `NOTION_SYNC_TOKEN` as an encrypted Worker secret and scope the connection to the private OfficeResume page and its databases. D1 supplies Downloads, Installs, Users, Incidents, and the dashboard counters. For complimentary access, add an email as a new Free Users row and move that same row to Trash to revoke it. D1 applies requests during the scheduled sync and recipients still verify their email. Dashboard grants and revocations also appear in Notion. `NOTION_FREE_USERS_ACCEPT_AFTER` keeps pre-cutover rows from becoming new grant requests.
 
+The Worker updates the eight-week funnel table on the **Weekly launch funnel** subpage at the end of Records.
+
 ## Support incidents
 
 **Send Report** submits a bounded, structured version of the preview to `/api/support/incidents`. The incident row holds the log and, for a valid signed-in session, the verified account ID. Signed-out submissions are allowed and rate-limited. The same incident ID is reused on retry.

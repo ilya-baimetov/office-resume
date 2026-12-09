@@ -319,8 +319,8 @@ async function findDashboard(notion, id) {
       for (const block of response.results) {
         const content = plain(block[block.type]?.rich_text);
         const label = METRICS.find(metric => content.startsWith(`${metric} ·`) || content.startsWith(`${metric}:`));
-        if (label && ["callout", "paragraph"].includes(block.type)) blocks[label] = { id: block.id, type: block.type, content, parent };
-        if (parent === id && block.type === "toggle" && content === FUNNEL_TITLE) blocks.funnel = block.id;
+        if (label && ["callout", "paragraph"].includes(block.type)) blocks[label] = { id: block.id, type: block.type, content };
+        if (parent === id && block.type === "child_page" && block.child_page.title === FUNNEL_TITLE) blocks.funnel = block.id;
         if (block.has_children && ["column_list", "column", "callout"].includes(block.type)) await visit(block.id);
       }
       cursor = response.has_more ? response.next_cursor : null;
@@ -375,22 +375,11 @@ function funnelRow(values) {
   return { type: "table_row", table_row: { cells: values.map(value => [richText(String(value))]) } };
 }
 
-async function updateFunnel(db, notion, page, funnel, anchor, now) {
+async function updateFunnel(db, notion, funnel, now) {
   const rows = await weeklyLaunchFunnel(db, now);
   const children = [funnelRow(FUNNEL_COLUMNS), ...rows.map(row => funnelRow([
     new Date(row.week).toISOString().slice(0, 10), row.website, row.installed, row.trials, row.paid, row.updater,
   ]))];
-  if (!funnel) {
-    const result = await notion("PATCH", `/blocks/${page}/children`, {
-      ...(anchor && { after: anchor }),
-      children: [{ type: "toggle", toggle: { rich_text: [richText(FUNNEL_TITLE)], children: [
-        { type: "paragraph", paragraph: { rich_text: [richText(
-          "Website installs, verified trials and completed purchases count toward the original download week. Each verified account counts once. Updater downloads are counted separately.",
-        )] } },
-      ] } }],
-    });
-    funnel = result.results[0].id;
-  }
   const { results: blocks } = await notion("GET", `/blocks/${funnel}/children`);
   const table = blocks.find(block => block.type === "table");
   if (!table) {
@@ -438,6 +427,9 @@ async function updateDashboard(db, notion, page, now) {
       await notion("PATCH", `/blocks/${id}`, { [type]: { rich_text: [richText(label, { bold: true }), richText(` · ${value}`)] } });
     }
   }
+  if (!blocks.funnel) throw new Error("The Weekly launch funnel subpage could not be found");
+  await updateFunnel(db, notion, blocks.funnel, now);
+
   const { id, type, content } = blocks["Last synced"];
   const cadence = 15 * 60_000;
   const utc = new Date(Math.floor(now / cadence) * cadence).toISOString().slice(0, 16).replace("T", " ");
@@ -445,7 +437,6 @@ async function updateDashboard(db, notion, page, now) {
   if (stamp !== content) {
     await notion("PATCH", `/blocks/${id}`, { [type]: { rich_text: [richText(stamp, { italic: true })] } });
   }
-  await updateFunnel(db, notion, page, blocks.funnel, blocks["Last synced"].parent === page ? id : null, now);
 }
 
 export async function syncNotion(env, { fetchImpl = fetch.bind(globalThis), now = Date.now } = {}) {
