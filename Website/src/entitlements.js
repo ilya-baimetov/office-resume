@@ -55,6 +55,11 @@ export class D1EntitlementStore {
       .bind(await digest(sessionToken), this.now()).first();
   }
 
+  async revokeSession(sessionToken) {
+    await this.d1.prepare("DELETE FROM sessions WHERE token_hash = ? AND kind = 'app'")
+      .bind(await digest(sessionToken)).run();
+  }
+
   async accessByToken(sessionToken) {
     const row = await this.d1.prepare(`SELECT a.complimentary_enabled, a.trial_ends_at,
       s.status, s.plan, s.period_ends_at, s.stripe_trial_ends_at, s.stripe_customer_id,

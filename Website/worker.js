@@ -3,6 +3,7 @@ import { createApp } from "./src/billing.js";
 import { serveDownload, downloadSource } from "./src/downloads.js";
 import { syncNotion } from "./src/notion.js";
 import { expireIncidentLogs } from "./src/incidents.js";
+import { logFailure } from "./src/operations.js";
 
 const API_PREFIX = "/api";
 
@@ -45,9 +46,10 @@ export default {
     }
     await Promise.all(jobs.map(async ([name, job]) => {
       try { await job(); }
-      catch { console.error(`Office Resume ${name} failed.`); }
+      catch (error) { logFailure(name, error); }
     }));
-    await syncNotion(env);
+    try { await syncNotion(env); }
+    catch (error) { logFailure("notion.sync", error); }
   },
 
   async fetch(request, env, context) {
@@ -62,8 +64,13 @@ export default {
       if (!env.ENTITLEMENTS_DB) {
         return new Response("Account service unavailable.", { status: 503, headers: { "cache-control": "no-store" } });
       }
-      const app = createApp(null, { env, apiBasePath: API_PREFIX });
-      return app(isAdmin ? request : rewriteRequestForBackend(request), env, context);
+      try {
+        const app = createApp(null, { env, apiBasePath: API_PREFIX });
+        return await app(isAdmin ? request : rewriteRequestForBackend(request), env, context);
+      } catch (error) {
+        logFailure(isAdmin ? "admin.request" : "api.request", error);
+        return new Response("Account service unavailable.", { status: 503, headers: { "cache-control": "no-store" } });
+      }
     }
     return env.ASSETS.fetch(request);
   },

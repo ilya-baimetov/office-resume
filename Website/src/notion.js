@@ -1,7 +1,12 @@
+import { logBacklog, logFailure } from "./operations.js";
+
 const NOTION_ORIGIN = "https://api.notion.com/v1";
 const NOTION_VERSION = "2025-09-03";
 const BATCH_SIZE = 3;
 const RETRY_MILLIS = 10 * 60_000;
+const SYNC_LEASE = "job:notion-sync";
+const LEASE_MILLIS = 5 * 60_000;
+const RUN_MILLIS = 90_000;
 const ACTIVE_GRANT = "Perpetual · active until revoked";
 const METRICS = ["Downloads", "Version installs", "Free users", "Launch discounts", "Last synced"];
 const FUNNEL_TITLE = "Weekly launch funnel";
@@ -10,22 +15,32 @@ const WEEK_MILLIS = 7 * 86_400_000;
 const FUNNEL_WEEKS = 8;
 
 class NotionError extends Error {
-  constructor(status) {
+  constructor(status, retryAt) {
     super(`Notion request returned HTTP ${status}`);
     this.status = status;
+    this.retryAt = retryAt;
   }
 }
 
-function notionClient(token, fetchImpl) {
+function notionClient(token, fetchImpl, now, deadline) {
   return async (method, path, body) => {
     const response = await fetchImpl(NOTION_ORIGIN + path, {
       method,
       redirect: "manual",
       headers: { Authorization: `Bearer ${token}`, "Notion-Version": NOTION_VERSION, "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(12_000),
+      signal: AbortSignal.any([deadline, AbortSignal.timeout(12_000)]),
     });
-    if (!response.ok) throw new NotionError(response.status);
+    if (!response.ok) {
+      const retryAfter = response.headers.get("Retry-After");
+      const seconds = retryAfter !== null && /^\d+$/.test(retryAfter) ? Number(retryAfter) : NaN;
+      const limited = response.status === 429 || response.status === 529;
+      const received = now();
+      const due = received + seconds * 1000;
+      throw new NotionError(response.status, limited
+        ? (Number.isSafeInteger(due) ? Math.max(received + 1000, due) : received + RETRY_MILLIS)
+        : null);
+    }
     return response.json();
   };
 }
@@ -57,13 +72,15 @@ async function upsertPage(notion, source, key, value, id, properties, lock = tru
   return lock ? notion("PATCH", `/pages/${page.id}`, { is_locked: true }) : page;
 }
 
-async function syncRows(rows, sync, retry) {
+async function syncRows(operation, rows, now, sync, retry) {
   for (const row of rows) {
     try {
       await sync(row);
-    } catch {
-      console.error("Office Resume could not sync a Notion row.");
-      await retry(row);
+    } catch (error) {
+      const retryAt = error instanceof NotionError && error.retryAt !== null ? error.retryAt : now + RETRY_MILLIS;
+      await retry(row, retryAt);
+      if (error instanceof NotionError && error.retryAt !== null) throw error;
+      logFailure("notion." + operation, error);
     }
   }
 }
@@ -73,7 +90,8 @@ async function syncDownloads(db, notion, source, now) {
     d.account_id, a.email, d.notion_page_id FROM downloads d LEFT JOIN accounts a ON a.id = d.account_id
     WHERE d.notion_dirty = 1 AND COALESCE(d.notion_retry_at, 0) <= ? ORDER BY d.downloaded_at, d.id LIMIT ?`)
     .bind(now, BATCH_SIZE).all();
-  await syncRows(results, async row => {
+  logBacklog("notion.downloads", results[0]?.downloaded_at, now);
+  await syncRows("downloads", results, now, async row => {
     const page = await upsertPage(notion, source, "Download ID", row.id, row.notion_page_id, {
       "Download ID": title(row.id),
       Source: { select: { name: row.source === "in_app" ? "In-app update" : "Website" } },
@@ -83,23 +101,26 @@ async function syncDownloads(db, notion, source, now) {
     await db.prepare(`UPDATE downloads SET notion_page_id = ?, notion_retry_at = NULL,
       notion_dirty = CASE WHEN installed_at IS ? AND activated_at IS ? AND account_id IS ? THEN 0 ELSE 1 END
       WHERE id = ?`).bind(page.id, row.installed_at, row.activated_at, row.account_id, row.id).run();
-  }, row => db.prepare("UPDATE downloads SET notion_retry_at = ? WHERE id = ?").bind(now + RETRY_MILLIS, row.id).run());
+  }, (row, retryAt) => db.prepare("UPDATE downloads SET notion_retry_at = ? WHERE id = ?").bind(retryAt, row.id).run());
 }
 
 async function syncInstalls(db, notion, source, now) {
-  const { results } = await db.prepare(`SELECT i.installation_id, i.build, i.recorded_at, a.email FROM installations i
+  const { results } = await db.prepare(`SELECT i.installation_id, i.build, i.recorded_at, i.account_id, a.email FROM installations i
     LEFT JOIN accounts a ON a.id = i.account_id WHERE i.notion_page_id IS NULL AND COALESCE(i.notion_retry_at, 0) <= ?
     ORDER BY i.recorded_at, i.installation_id, i.build LIMIT ?`).bind(now, BATCH_SIZE).all();
-  await syncRows(results, async row => {
+  logBacklog("notion.installs", results[0]?.recorded_at, now);
+  await syncRows("installs", results, now, async row => {
     const key = `${row.installation_id}/${row.build}`;
     const page = await upsertPage(notion, source, "Install ID", key, null, {
       "Install ID": title(key), "Installation ID": { rich_text: [richText(row.installation_id)] },
       Build: { number: row.build }, "Verified email": { email: row.email }, Recorded: date(row.recorded_at),
     });
-    await db.prepare("UPDATE installations SET notion_page_id = ?, notion_retry_at = NULL WHERE installation_id = ? AND build = ?")
-      .bind(page.id, row.installation_id, row.build).run();
-  }, row => db.prepare("UPDATE installations SET notion_retry_at = ? WHERE installation_id = ? AND build = ?")
-    .bind(now + RETRY_MILLIS, row.installation_id, row.build).run());
+    await db.prepare(`UPDATE installations SET notion_page_id = ?, notion_retry_at = NULL
+      WHERE installation_id = ? AND build = ? AND account_id IS ?`)
+      .bind(page.id, row.installation_id, row.build, row.account_id).run();
+  }, (row, retryAt) => db.prepare(`UPDATE installations SET notion_retry_at = ?
+    WHERE installation_id = ? AND build = ? AND account_id IS ?`)
+    .bind(retryAt, row.installation_id, row.build, row.account_id).run());
 }
 
 async function syncIncidents(db, notion, source, now) {
@@ -107,7 +128,7 @@ async function syncIncidents(db, notion, source, now) {
     i.log_json IS NOT NULL AS has_log, i.notion_page_id FROM incidents i LEFT JOIN accounts a ON a.id = i.account_id
     WHERE i.notion_dirty = 1 AND COALESCE(i.notion_retry_at, 0) <= ? ORDER BY i.received_at, i.id LIMIT ?`)
     .bind(now, BATCH_SIZE).all();
-  await syncRows(results, async row => {
+  await syncRows("incidents", results, now, async row => {
     const detailURL = `https://officeresume.com/admin/incidents/${row.id}`;
     const page = await upsertPage(notion, source, "Incident ID", row.id, row.notion_page_id, {
       "Incident ID": title(row.id), Received: date(row.received_at),
@@ -121,14 +142,14 @@ async function syncIncidents(db, notion, source, now) {
       notion_dirty = CASE WHEN resolved_at IS ? AND (log_json IS NOT NULL) = ? AND account_id IS ?
         THEN 0 ELSE 1 END WHERE id = ?`)
       .bind(page.id, row.resolved_at, row.has_log, row.account_id, row.id).run();
-  }, row => db.prepare("UPDATE incidents SET notion_retry_at = ? WHERE id = ?").bind(now + RETRY_MILLIS, row.id).run());
+  }, (row, retryAt) => db.prepare("UPDATE incidents SET notion_retry_at = ? WHERE id = ?").bind(retryAt, row.id).run());
 }
 
 async function syncAccess(db, notion, source, now, roster = false) {
   const { results } = await db.prepare(`SELECT id, email, complimentary_enabled, complimentary_version, notion_grant_page_id
     FROM accounts WHERE complimentary_version > 0 AND complimentary_version IS NOT notion_grant_version
       AND COALESCE(notion_grant_retry_at, 0) <= ? ORDER BY email LIMIT ?`).bind(now, BATCH_SIZE).all();
-  await syncRows(results, async row => {
+  await syncRows("grants", results, now, async row => {
     let pageID = row.notion_grant_page_id;
     if (roster && !row.complimentary_enabled) {
       if (pageID) await notion("PATCH", `/pages/${pageID}`, { in_trash: true });
@@ -152,8 +173,8 @@ async function syncAccess(db, notion, source, now, roster = false) {
     await db.prepare(`UPDATE accounts SET notion_grant_page_id = ?, notion_grant_retry_at = NULL,
       notion_grant_version = ? WHERE id = ? AND complimentary_version = ?`)
       .bind(pageID, row.complimentary_version, row.id, row.complimentary_version).run();
-  }, row => db.prepare("UPDATE accounts SET notion_grant_retry_at = ? WHERE id = ? AND complimentary_version = ?")
-    .bind(now + RETRY_MILLIS, row.id, row.complimentary_version).run());
+  }, (row, retryAt) => db.prepare("UPDATE accounts SET notion_grant_retry_at = ? WHERE id = ? AND complimentary_version = ?")
+    .bind(retryAt, row.id, row.complimentary_version).run());
 }
 
 function grantEmail(page) {
@@ -215,7 +236,7 @@ async function syncFreeUsers(db, notion, source, now, acceptAfter) {
       }
       await db.prepare(`UPDATE accounts SET complimentary_enabled = 0,
         complimentary_version = complimentary_version + 1, notion_grant_version = complimentary_version + 1,
-        notion_user_synced_at = NULL, notion_grant_retry_at = NULL
+        notion_user_synced_at = NULL, notion_user_retry_at = NULL, notion_grant_retry_at = NULL
         WHERE id = ? AND complimentary_version = ? AND notion_grant_page_id = ?`)
         .bind(row.id, row.complimentary_version, row.notion_grant_page_id).run();
     }
@@ -237,7 +258,7 @@ async function syncFreeUsers(db, notion, source, now, acceptAfter) {
       VALUES (?, ?, 1, 1, ?) ON CONFLICT(email) DO UPDATE SET
         complimentary_enabled = 1, complimentary_version = accounts.complimentary_version + 1,
         notion_grant_page_id = excluded.notion_grant_page_id, notion_grant_version = NULL,
-        notion_grant_retry_at = NULL, notion_user_synced_at = NULL
+        notion_grant_retry_at = NULL, notion_user_synced_at = NULL, notion_user_retry_at = NULL
       WHERE accounts.complimentary_enabled = 0 AND accounts.complimentary_version = ?`)
       .bind(email, now, page.id, existing?.complimentary_version ?? 0).run();
   }
@@ -247,7 +268,8 @@ async function syncFreeUsers(db, notion, source, now, acceptAfter) {
 async function syncUsers(db, notion, source, now) {
   const { results } = await db.prepare(`WITH users AS (
     SELECT id, email, email_verified_at, trial_ends_at, complimentary_enabled, notion_user_page_id
-    FROM accounts WHERE email_verified_at IS NOT NULL OR complimentary_enabled = 1 OR notion_user_page_id IS NOT NULL
+    FROM accounts WHERE (email_verified_at IS NOT NULL OR complimentary_enabled = 1 OR notion_user_page_id IS NOT NULL)
+      AND (notion_user_retry_at IS NULL OR notion_user_retry_at <= ?)
     ORDER BY notion_user_synced_at, id LIMIT ?
   )
   SELECT users.*, sub.plan AS subscription_plan,
@@ -264,8 +286,8 @@ async function syncUsers(db, notion, source, now) {
       COALESCE((SELECT MAX(installed_at) FROM downloads WHERE account_id = users.id), 0)) AS last_installed
   FROM users LEFT JOIN subscriptions sub ON sub.stripe_subscription_id = (
     SELECT stripe_subscription_id FROM subscriptions WHERE account_id = users.id AND status IN ('active','trialing')
-      AND period_ends_at > ? ORDER BY period_ends_at DESC LIMIT 1)`).bind(BATCH_SIZE, now).all();
-  await syncRows(results, async row => {
+      AND period_ends_at > ? ORDER BY period_ends_at DESC LIMIT 1)`).bind(now, BATCH_SIZE, now).all();
+  await syncRows("users", results, now, async row => {
     const plans = { monthly: "Monthly", yearly: "Annual", lifetime: "Lifetime" };
     const paid = [plans[row.subscription_plan], row.updates_until && "Lifetime"].filter(Boolean).join(" + ");
     const access = row.complimentary_enabled ? "Complimentary · perpetual" : paid || (row.trial_ends_at > now ? "Trial" : "Inactive");
@@ -279,9 +301,9 @@ async function syncUsers(db, notion, source, now) {
       "First verified": date(row.email_verified_at),
       Activations: { number: row.activations }, "First activated": date(row.first_activated), "Last activated": date(row.last_activated),
     });
-    await db.prepare("UPDATE accounts SET notion_user_page_id = ?, notion_user_synced_at = ? WHERE id = ?")
+    await db.prepare("UPDATE accounts SET notion_user_page_id = ?, notion_user_synced_at = ?, notion_user_retry_at = NULL WHERE id = ?")
       .bind(page.id, now, row.id).run();
-  }, row => db.prepare("UPDATE accounts SET notion_user_synced_at = ? WHERE id = ?").bind(now, row.id).run());
+  }, (row, retryAt) => db.prepare("UPDATE accounts SET notion_user_retry_at = ? WHERE id = ?").bind(retryAt, row.id).run());
 }
 
 async function findDashboard(notion, id) {
@@ -428,8 +450,15 @@ export async function syncNotion(env, { fetchImpl = fetch.bind(globalThis), now 
   const { NOTION_SYNC_TOKEN, NOTION_HOME_PAGE, NOTION_DOWNLOADS, NOTION_INSTALLS, NOTION_FREE_USERS,
     NOTION_FREE_USERS_ACCEPT_AFTER, NOTION_USERS, NOTION_INCIDENTS, ENTITLEMENTS_DB: db } = env;
   if (!NOTION_SYNC_TOKEN || !db) return;
-  const notion = notionClient(NOTION_SYNC_TOKEN, fetchImpl);
   const stamp = now();
+  const acquired = await db.prepare(`INSERT INTO limits (key, window_started_at, request_count, expires_at)
+    VALUES (?, ?, 1, ?) ON CONFLICT(key) DO UPDATE SET
+      window_started_at = excluded.window_started_at, expires_at = excluded.expires_at
+    WHERE limits.expires_at <= excluded.window_started_at RETURNING key`)
+    .bind(SYNC_LEASE, stamp, stamp + LEASE_MILLIS).first();
+  if (!acquired) return;
+  const deadline = AbortSignal.timeout(RUN_MILLIS);
+  const notion = notionClient(NOTION_SYNC_TOKEN, fetchImpl, now, deadline);
   const cutoff = Date.parse(NOTION_FREE_USERS_ACCEPT_AFTER);
   const jobs = [
     ["grants", NOTION_FREE_USERS, Number.isFinite(cutoff)
@@ -440,9 +469,26 @@ export async function syncNotion(env, { fetchImpl = fetch.bind(globalThis), now 
     ["dashboard", NOTION_HOME_PAGE, updateDashboard],
     ["incidents", NOTION_INCIDENTS, syncIncidents],
   ];
-  for (const [label, id, run] of jobs) {
-    if (!id) continue;
-    try { await run(db, notion, id, stamp); }
-    catch { console.error(`Office Resume Notion ${label} sync failed.`); }
+  let deferUntil = null;
+  try {
+    for (const [label, id, run] of jobs) {
+      if (!id) continue;
+      try { await run(db, notion, id, stamp); }
+      catch (error) {
+        logFailure("notion." + label, error);
+        if (error instanceof NotionError && error.retryAt !== null) {
+          deferUntil = Math.max(error.retryAt, now() + 1000);
+          break;
+        }
+        if (deadline.aborted) break;
+      }
+    }
+  } finally {
+    if (deferUntil === null) {
+      await db.prepare("DELETE FROM limits WHERE key = ? AND window_started_at = ?").bind(SYNC_LEASE, stamp).run();
+    } else {
+      await db.prepare("UPDATE limits SET expires_at = ? WHERE key = ? AND window_started_at = ?")
+        .bind(deferUntil, SYNC_LEASE, stamp).run();
+    }
   }
 }

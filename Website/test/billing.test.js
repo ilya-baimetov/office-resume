@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { database } from "../test-support/d1.js";
+import { database, verifiedSession } from "../test-support/d1.js";
 
 import { createApp, D1EntitlementStore, InMemoryEntitlementStore } from "../src/billing.js";
 
@@ -544,6 +544,22 @@ test("the D1 baseline contains exactly the nine app tables and no rows", t => {
   assert.deepEqual(sql.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all().map(row => row.name), tables);
   for (const table of tables) assert.equal(sql.prepare(`SELECT count(*) AS count FROM ${table}`).get().count, 0);
   assert.deepEqual(sql.prepare("PRAGMA foreign_key_check").all(), []);
+});
+
+test("sign-out revokes only that app session and can be retried", async t => {
+  const { db, sql } = database(t);
+  const store = new D1EntitlementStore({ d1: db });
+  const app = createApp(store);
+  const macOne = await verifiedSession(store, "sign-out@example.test");
+  const macTwo = await verifiedSession(store, "sign-out@example.test");
+  const call = (path, token, method = "GET") => app(new Request("https://example.test" + path,
+    { method, headers: token ? { authorization: "Bearer " + token } : {} }));
+  assert.equal((await call("/auth/sign-out", null, "POST")).status, 401);
+  assert.equal((await call("/auth/sign-out", macOne, "POST")).status, 204);
+  assert.equal((await call("/auth/sign-out", macOne, "POST")).status, 204);
+  assert.equal((await call("/entitlements/current", macOne)).status, 401);
+  assert.equal((await call("/entitlements/current", macTwo)).status, 200);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM sessions").get().n, 1);
 });
 
 test("device sign-in requires both email approval and the original device verifier; trial lasts exactly 15 days", async () => {

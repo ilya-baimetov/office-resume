@@ -6,6 +6,7 @@ import { TRIAL_MILLIS, randomToken } from "./accounts.js";
 import { D1EntitlementStore } from "./entitlements.js";
 import { receiveIncident } from "./incidents.js";
 import { escapeHTML, renderBrandPage, siteURL } from "./brand-page.js";
+import { logFailure } from "./operations.js";
 
 export { D1EntitlementStore };
 
@@ -486,6 +487,10 @@ export class InMemoryEntitlementStore {
     return record;
   }
 
+  async revokeSession(token) {
+    this.sessions.delete(token);
+  }
+
   async upsertSubscription(email, subscription) {
     this.subscriptions.set(normalize(email), {
       status: subscription.status ?? "inactive",
@@ -643,8 +648,8 @@ export function createApp(store = null, options = {}) {
         }
         return await receiveIncident(request, { db: resolvedStore.d1, accountID: account.session?.id ?? null,
           now: nowMillis(), json: jsonResponse });
-      } catch {
-        console.error("Office Resume incident submission failed.");
+      } catch (error) {
+        logFailure("support.incident", error);
         return jsonResponse({ error: "Reports are temporarily unavailable." }, 503);
       }
     }
@@ -744,6 +749,13 @@ export function createApp(store = null, options = {}) {
       }
       if (!result) return jsonResponse({ error: "invalid token" }, 401);
       return privateRedirect(callbackURLForSession(result.email, result.sessionToken, resolvedOptions), 302);
+    }
+
+    if (request.method === "POST" && path === "/auth/sign-out") {
+      const token = parseBearerToken(request);
+      if (!/^[a-f0-9]{64}$/.test(token ?? "")) return jsonResponse({ error: "invalid session" }, 401);
+      await resolvedStore.revokeSession(token);
+      return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
     }
 
     if (request.method === "GET" && path === "/entitlements/current") {
@@ -1021,8 +1033,11 @@ export function createApp(store = null, options = {}) {
           } else if (["charge.refunded", "charge.dispute.created", "charge.dispute.updated", "charge.dispute.closed"].includes(event.type)) {
             await launch.paymentAdjustment(event);
           }
-        } catch {
-          console.error("Office Resume could not reconcile a Stripe event.", event.type, event.id ?? "");
+        } catch (error) {
+          logFailure("stripe.webhook", error, {
+            eventType: event.type,
+            ...(/^evt_[A-Za-z0-9]+$/.test(event.id ?? "") && { stripeEvent: event.id }),
+          });
           return jsonResponse({ error: "Payment verification temporarily unavailable." }, 503);
         }
       } else if (event.type.startsWith("customer.subscription.")) {

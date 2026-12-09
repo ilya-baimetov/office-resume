@@ -1,11 +1,19 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 
-export function database(t) {
+export function applyMigrations(sql, from = "") {
+  const directory = new URL("../migrations/", import.meta.url);
+  for (const file of readdirSync(directory).filter(name => name.endsWith(".sql") && name >= from).sort()) {
+    sql.exec(readFileSync(new URL(file, directory), "utf8"));
+  }
+}
+
+export function database(t, { baselineOnly = false } = {}) {
   const sql = new DatabaseSync(":memory:");
   t.after(() => sql.close());
   sql.exec("PRAGMA foreign_keys = ON");
-  sql.exec(readFileSync(new URL("../migrations/0001_office_resume.sql", import.meta.url), "utf8"));
+  if (baselineOnly) sql.exec(readFileSync(new URL("../migrations/0001_office_resume.sql", import.meta.url), "utf8"));
+  else applyMigrations(sql);
   const prepare = (query, args = []) => {
     const execute = () => {
       const statement = sql.prepare(query);

@@ -195,11 +195,11 @@ final class Subscription {
     }
 
     private func request(_ path: String, body: (any Encodable)? = nil,
-                         authorization: String? = nil) async throws -> (Data, Int) {
+                         authorization: String? = nil, method: String? = nil) async throws -> (Data, Int) {
         var request = URLRequest(url: origin.appendingPathComponent("api").appendingPathComponent(path),
                                  cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = method ?? (body == nil ? "GET" : "POST")
         if let body {
-            request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONEncoder().encode(body)
         }
@@ -293,7 +293,7 @@ final class Subscription {
                 self.token = nil
                 access = earned
             } else {
-                try signOut()
+                try clearSession()
             }
             return
         }
@@ -348,6 +348,20 @@ final class Subscription {
     }
 
     func signOut() throws {
+        let oldToken = token
+        try clearSession()
+        if let oldToken {
+            Task {
+                let response = try? await request("auth/sign-out", authorization: oldToken, method: "POST")
+                if response == nil || (response?.1 ?? 0) >= 500 {
+                    guard (try? await Task.sleep(for: .seconds(2))) != nil else { return }
+                    _ = try? await request("auth/sign-out", authorization: oldToken, method: "POST")
+                }
+            }
+        }
+    }
+
+    private func clearSession() throws {
         try Self.removeSavedSession()
         token = nil
         verifier = nil

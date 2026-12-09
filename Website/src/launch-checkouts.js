@@ -1,4 +1,5 @@
 import { isoDate } from "./accounts.js";
+import { logBacklog, logFailure } from "./operations.js";
 
 const LIMIT = 100;
 export const plans = {
@@ -25,7 +26,7 @@ async function stripe(options, path, init = {}) {
     headers: { authorization: "Bearer " + options.stripeSecretKey, ...init.headers },
     redirect: "manual", signal: AbortSignal.timeout(10000),
   });
-  if (!response.ok) throw new Error("Stripe returned HTTP " + response.status);
+  if (!response.ok) throw Object.assign(new Error("Stripe request failed."), { status: response.status });
   return response.json();
 }
 
@@ -53,7 +54,18 @@ const ACTIVE_SUBSCRIPTIONS = "'active','trialing','past_due','unpaid','paused','
 const OPEN_CHECKOUTS = "'reserved','payment_pending'";
 const INTRO_CHECKOUTS = "'reserved','payment_pending','paid'";
 const RETRY_MILLIS = 5 * 60_000;
+const HOURLY_MILLIS = 60 * 60_000;
+const VERIFY_AT_PERIOD_END = new Set(["active", "trialing"]);
+const RECOVERABLE = new Set(["past_due", "unpaid", "paused", "incomplete"]);
 const objectID = value => typeof value === "string" ? value : value?.id ?? null;
+
+function nextSubscriptionRefresh({ status, periodEnd }, now) {
+  if (VERIFY_AT_PERIOD_END.has(status)) {
+    if (periodEnd > now) return periodEnd;
+    return now + (periodEnd != null && now - periodEnd < HOURLY_MILLIS ? RETRY_MILLIS : HOURLY_MILLIS);
+  }
+  return RECOVERABLE.has(status) ? now + HOURLY_MILLIS : null;
+}
 
 export class LaunchCheckouts {
   constructor(db, options) {
@@ -176,6 +188,7 @@ export class LaunchCheckouts {
     const now = this.options.nowMillis();
     const pending = await this.db.prepare(`SELECT * FROM checkouts WHERE state IN (${OPEN_CHECKOUTS})
       AND reconcile_after <= ? ORDER BY reconcile_after LIMIT 8`).bind(now).all();
+    logBacklog("stripe.checkout", pending.results[0]?.reconcile_after, now);
     for (const row of pending.results) {
       // Move a failing or still-pending payment behind the other work.
       const claimed = await this.db.prepare(`UPDATE checkouts SET reconcile_after = ? WHERE id = ?
@@ -196,8 +209,8 @@ export class LaunchCheckouts {
         } else if (session.status === "complete") {
           await this.paymentPending(row.id);
         }
-      } catch {
-        console.error("Office Resume could not reconcile a checkout.");
+      } catch (error) {
+        logFailure("stripe.checkout", error);
       }
     }
   }
@@ -300,11 +313,12 @@ export class LaunchCheckouts {
     const sub = await stripe(this.options, "subscriptions/" + encodeURIComponent(id));
     if (sub.id !== id) throw new Error("Stripe returned a different subscription.");
     const fields = this.subscriptionSnapshot(sub, claim.stripe_price_id, claim.plan);
+    const refreshedAt = this.options.nowMillis();
     await this.db.prepare(`UPDATE subscriptions SET status = ?, plan = ?, stripe_customer_id = ?, stripe_price_id = ?,
-      period_ends_at = ?, stripe_trial_ends_at = ?, updated_at = ?, reconcile_after = NULL
+      period_ends_at = ?, stripe_trial_ends_at = ?, updated_at = ?, reconcile_after = ?
       WHERE stripe_subscription_id = ? AND refresh_generation = ?`)
       .bind(fields.status, fields.plan, fields.customerID, fields.price, fields.periodEnd, fields.trialEnd,
-        this.options.nowMillis(), id, claim.refresh_generation).run();
+        refreshedAt, nextSubscriptionRefresh(fields, refreshedAt), id, claim.refresh_generation).run();
     return true;
   }
 
@@ -315,13 +329,15 @@ export class LaunchCheckouts {
   }
 
   async reconcileSubscriptions() {
+    const now = this.options.nowMillis();
     const { results } = await this.db.prepare(`SELECT stripe_subscription_id, reconcile_after FROM subscriptions
-      WHERE reconcile_after <= ? ORDER BY reconcile_after LIMIT 8`).bind(this.options.nowMillis()).all();
+      WHERE reconcile_after <= ? ORDER BY reconcile_after LIMIT 8`).bind(now).all();
+    logBacklog("stripe.subscription", results[0]?.reconcile_after, now);
     for (const row of results) {
       try {
         await this.refreshSubscription(row.stripe_subscription_id, row.reconcile_after);
-      } catch {
-        console.error("Office Resume could not reconcile a subscription.");
+      } catch (error) {
+        logFailure("stripe.subscription", error);
       }
     }
   }

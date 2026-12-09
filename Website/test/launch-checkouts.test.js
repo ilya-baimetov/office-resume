@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { database, verifiedSession } from "../test-support/d1.js";
+import { applyMigrations, database, verifiedSession } from "../test-support/d1.js";
 import { launchCatalog, LaunchCheckouts } from "../src/launch-checkouts.js";
 import { createApp, D1EntitlementStore } from "../src/billing.js";
 
@@ -413,6 +413,46 @@ test("a full lifetime refund revokes online access and preserves the paid receip
   assert.equal(receipt.refunded_cents, session.amount_total);
   assert.ok(receipt.license_revoked_at);
   assert.equal((await f.access(email)).plan, "trial");
+});
+
+test("the cron recovers a renewal whose webhook never arrives", async t => {
+  const f = await fixture(t);
+  const email = "missed-renewal@example.test";
+  assert.equal((await f.open(email, "monthly")).status, 303);
+  const session = [...f.sessions.values()][0];
+  assert.equal((await f.complete(session)).status, 200);
+  await f.recovery.reconcileSubscriptions();
+  const item = session.subscription.items.data[0];
+  assert.equal(f.sql.prepare("SELECT reconcile_after FROM subscriptions").get().reconcile_after,
+    item.current_period_end * 1000);
+  f.advance(31);
+  assert.equal((await f.access(email)).isActive, false);
+  item.current_period_end += 30 * 86400;
+  await f.recovery.reconcileSubscriptions();
+  assert.equal((await f.access(email)).plan, "monthly");
+  const next = f.sql.prepare("SELECT period_ends_at, reconcile_after FROM subscriptions").get();
+  assert.equal(next.period_ends_at, item.current_period_end * 1000);
+  assert.equal(next.reconcile_after, next.period_ends_at);
+});
+
+test("upgrade schedules old recoverable subscriptions and preserves queued work and terminal receipts", t => {
+  const { sql } = database(t, { baselineOnly: true });
+  const future = Date.now() + 86_400_000;
+  sql.prepare("INSERT INTO accounts (id,email,created_at) VALUES ('a','upgrade@example.test',0)").run();
+  const insert = sql.prepare(`INSERT INTO subscriptions
+    (stripe_subscription_id, account_id, plan, status, period_ends_at, updated_at, reconcile_after)
+    VALUES (?, 'a', 'monthly', ?, ?, 0, ?)`);
+  insert.run("sub_active", "active", future, null);
+  insert.run("sub_ended", "canceled", future, null);
+  insert.run("sub_queued", "active", future, 123);
+  insert.run("sub_past", "past_due", 123, null);
+  applyMigrations(sql, "0002");
+  const next = id => sql.prepare("SELECT reconcile_after FROM subscriptions WHERE stripe_subscription_id = ?").get(id).reconcile_after;
+  assert.equal(next("sub_active"), future);
+  assert.equal(next("sub_ended"), null);
+  assert.equal(next("sub_queued"), 123);
+  assert.ok(next("sub_past") > 123 && next("sub_past") <= Date.now());
+  assert.deepEqual(sql.prepare("PRAGMA foreign_key_check").all(), []);
 });
 
 test("an older response for the same Stripe subscription cannot overwrite a newer refresh", async t => {

@@ -4,6 +4,45 @@ import { expireIncidentLogs, LOG_RETENTION_AFTER_RESOLUTION } from "../src/incid
 import test from "node:test";
 import { syncNotion, weeklyLaunchFunnel } from "../src/notion.js";
 
+test("Notion sync claims one run and retries a throttled user without recording success", async t => {
+  const { db, sql } = database(t);
+  const env = { ENTITLEMENTS_DB: db, NOTION_SYNC_TOKEN: "test", NOTION_USERS: "users" };
+  const start = Date.UTC(2026, 11, 8);
+  let time = start;
+  sql.prepare(`INSERT INTO accounts (id, email, created_at, email_verified_at, notion_user_page_id, notion_user_synced_at)
+    VALUES ('a', 'throttled@example.test', ?, ?, 'known-page', ?)`).run(start, start, start - 1000);
+  let sendResponse, entered;
+  const firstResponse = new Promise(resolve => { sendResponse = resolve; });
+  const firstEntered = new Promise(resolve => { entered = resolve; });
+  let calls = 0;
+  const fetchImpl = async () => {
+    if (++calls === 1) {
+      entered();
+      return firstResponse;
+    }
+    return Response.json({ id: "known-page" });
+  };
+  const run = () => syncNotion(env, { fetchImpl, now: () => time });
+  const first = run();
+  await firstEntered;
+  await run();
+  assert.equal(calls, 1);
+  sendResponse(new Response(null, { status: 429, headers: { "Retry-After": "180" } }));
+  await first;
+  const user = () => sql.prepare("SELECT notion_user_synced_at, notion_user_retry_at FROM accounts").get();
+  assert.equal(user().notion_user_synced_at, start - 1000);
+  assert.equal(user().notion_user_retry_at, start + 180_000);
+  time += 120_000;
+  await run();
+  assert.equal(calls, 1);
+  time += 60_000;
+  await run();
+  assert.equal(calls, 2);
+  assert.equal(user().notion_user_synced_at, time);
+  assert.equal(user().notion_user_retry_at, null);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM limits").get().n, 0);
+});
+
 test("Notion mirrors D1 records and applies only deliberate Free Users row additions and removals", async t => {
   const { db, sql } = database(t);
   const env = {

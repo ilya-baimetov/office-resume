@@ -29,6 +29,8 @@ VALUES (lower(trim('OWNER_EMAIL')), unixepoch() * 1000, 1, 1, 1);
 
 After seeding, verify that `accounts` contains only the owner with empty trial timestamps and that the other application tables are empty. Sign in again after cutover to create fresh sessions. D1 is the only app storage binding.
 
+Run `python3 scripts/publish-release.py --migrate-d1 staging` and verify the staging Worker before running the same command with `production`. The command checks the migration history and foreign keys, records a Time Travel bookmark before applying pending SQL, and checks the result. `--check-d1` checks both databases without writing. Practice restoration on a disposable D1 database with representative data before relying on a production bookmark. [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/)
+
 ### Stripe webhook
 
 Keep the existing prices, coupons, and webhook signing secret. The existing snapshot endpoint is `/api/webhooks/stripe`. Configure it for:
@@ -38,6 +40,14 @@ Keep the existing prices, coupons, and webhook signing secret. The existing snap
 - `charge.refunded`, `charge.dispute.created`, `charge.dispute.updated`, and `charge.dispute.closed`.
 
 The last group records payment adjustments and revokes online lifetime access after a full refund or lost dispute. Customer Portal plan switching is optional. If enabled, allow the supported recurring prices. [Stripe webhook setup](https://docs.stripe.com/webhooks), [Stripe Customer Portal](https://docs.stripe.com/customer-management/configure-portal)
+
+The production cron also refreshes active subscriptions from Stripe at their recorded renewal boundary. If Stripe has yet to advance the billing period, D1 schedules another lookup. Staging receives Stripe test webhooks and temporary-record cleanup.
+
+### Operational logs
+
+Workers Logs records structured billing and sync failures and overdue work. Search by the `operation` field. Automatic request logs and traces are disabled, and the messages exclude sign-in URLs, credentials, and report contents. Usage shares the account's Workers Logs allowance. [Cloudflare Observability pricing](https://developers.cloudflare.com/observability/pricing/)
+
+The Mac app signs out locally and sends `POST /api/auth/sign-out` with the session being revoked. The endpoint accepts repeated requests and revokes only that Mac's app session. Server-side revocation requires the app to reach the backend.
 
 Verify `notify.officeresume.com` for sending in Resend and leave click tracking off for sign-in links. Add the required sending records to the subdomain and its return path. [Resend domain verification](https://resend.com/docs/dashboard/domains/introduction)
 

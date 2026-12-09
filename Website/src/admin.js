@@ -1,6 +1,7 @@
 import { dashboard, installationsPage, incidentsPage, incidentPage, loginPage, adminPage } from "./admin-html.js";
 import { incidentText, LOG_RETENTION_AFTER_RESOLUTION } from "./incidents.js";
 import { isDownloadID } from "./downloads.js";
+import { logFailure } from "./operations.js";
 
 const SESSION_COOKIE = "__Host-office-resume-admin";
 const SIGN_IN_COOKIE = "__Host-office-resume-google";
@@ -220,10 +221,12 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, helpers 
           await db.prepare(`INSERT INTO accounts (email, created_at, complimentary_enabled, complimentary_version)
             VALUES (?, ?, 1, 1) ON CONFLICT(email) DO UPDATE SET
               complimentary_enabled = 1, complimentary_version = accounts.complimentary_version + 1,
-              notion_user_synced_at = NULL WHERE accounts.complimentary_enabled = 0`).bind(email, nowMillis()).run();
+              notion_user_synced_at = NULL, notion_user_retry_at = NULL
+              WHERE accounts.complimentary_enabled = 0`).bind(email, nowMillis()).run();
         } else {
           await db.prepare(`UPDATE accounts SET complimentary_enabled = 0, complimentary_version = complimentary_version + 1,
-            notion_user_synced_at = NULL WHERE email = ? AND complimentary_enabled = 1`).bind(email).run();
+            notion_user_synced_at = NULL, notion_user_retry_at = NULL
+            WHERE email = ? AND complimentary_enabled = 1`).bind(email).run();
         }
         return redirect("/admin?notice=" + action + "#complimentary");
       }
@@ -266,8 +269,8 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, helpers 
         return html(dashboard({ ...data, email: session.email, notice: url.searchParams.get("notice") }, escapeHTML));
       }
       return html(adminPage("Page unavailable", '<p><a href="/admin">Return to dashboard</a></p>'), 404);
-    } catch {
-      console.error("Office Resume dashboard request failed.");
+    } catch (error) {
+      logFailure("admin.request", error);
       return html(adminPage("Dashboard temporarily unavailable", '<p><a href="/admin">Try again</a></p>'), 503);
     }
   };
