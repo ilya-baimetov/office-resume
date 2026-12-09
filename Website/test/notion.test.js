@@ -46,7 +46,7 @@ test("Notion sync claims one run and retries a throttled user without recording 
 test("Notion mirrors D1 records and applies only deliberate Free Users row additions and removals", async t => {
   const { db, sql } = database(t);
   const env = {
-    NOTION_SYNC_TOKEN: "fixture-token", NOTION_HOME_PAGE: "home", NOTION_DOWNLOADS: "downloads",
+    NOTION_SYNC_TOKEN: "fixture-token", NOTION_HOME_PAGE: "home", NOTION_FUNNEL_PAGE: "funnel", NOTION_DOWNLOADS: "downloads",
     NOTION_INSTALLS: "installs", NOTION_FREE_USERS: "free", NOTION_USERS: "users", NOTION_INCIDENTS: "incidents", ENTITLEMENTS_DB: db,
   };
 
@@ -146,6 +146,7 @@ test("Notion mirrors D1 records and applies only deliberate Free Users row addit
   assert.equal(mirror.properties["Sync status"].rich_text[0].text.content, "Perpetual · active until revoked");
   assert.notEqual(mirror.is_locked, true);
   mirror.is_locked = true; // A mirror created by the previous Worker must become removable.
+  blocks.at(-1).child_page.title = "Funnels";
   await sync();
   assert.equal(mirror.is_locked, false);
   assert.match(blocks[0].callout.rich_text[1].text.content, /1 total · 1 website/);

@@ -9,7 +9,6 @@ const LEASE_MILLIS = 5 * 60_000;
 const RUN_MILLIS = 90_000;
 const ACTIVE_GRANT = "Perpetual · active until revoked";
 const METRICS = ["Downloads", "Version installs", "Free users", "Launch discounts", "Last synced"];
-const FUNNEL_TITLE = "Weekly launch funnel";
 const FUNNEL_COLUMNS = ["Week of (UTC)", "Website downloads", "Linked installs", "Verified trials", "Paid accounts", "Updater downloads"];
 const WEEK_MILLIS = 7 * 86_400_000;
 const FUNNEL_WEEKS = 8;
@@ -320,7 +319,6 @@ async function findDashboard(notion, id) {
         const content = plain(block[block.type]?.rich_text);
         const label = METRICS.find(metric => content.startsWith(`${metric} ·`) || content.startsWith(`${metric}:`));
         if (label && ["callout", "paragraph"].includes(block.type)) blocks[label] = { id: block.id, type: block.type, content };
-        if (parent === id && block.type === "child_page" && block.child_page.title === FUNNEL_TITLE) blocks.funnel = block.id;
         if (block.has_children && ["column_list", "column", "callout"].includes(block.type)) await visit(block.id);
       }
       cursor = response.has_more ? response.next_cursor : null;
@@ -404,7 +402,7 @@ async function updateFunnel(db, notion, funnel, now) {
   }
 }
 
-async function updateDashboard(db, notion, page, now) {
+async function updateDashboard(db, notion, page, now, funnelPage) {
   const snapshot = await db.prepare(`SELECT count(*) AS downloads, count(installed_at) AS installed, count(activated_at) AS activated,
     count(CASE WHEN source = 'website' THEN 1 END) AS website,
     count(CASE WHEN source = 'in_app' THEN 1 END) AS in_app,
@@ -427,8 +425,7 @@ async function updateDashboard(db, notion, page, now) {
       await notion("PATCH", `/blocks/${id}`, { [type]: { rich_text: [richText(label, { bold: true }), richText(` · ${value}`)] } });
     }
   }
-  if (!blocks.funnel) throw new Error("The Weekly launch funnel subpage could not be found");
-  await updateFunnel(db, notion, blocks.funnel, now);
+  if (funnelPage) await updateFunnel(db, notion, funnelPage, now);
 
   const { id, type, content } = blocks["Last synced"];
   const cadence = 15 * 60_000;
@@ -440,7 +437,7 @@ async function updateDashboard(db, notion, page, now) {
 }
 
 export async function syncNotion(env, { fetchImpl = fetch.bind(globalThis), now = Date.now } = {}) {
-  const { NOTION_SYNC_TOKEN, NOTION_HOME_PAGE, NOTION_DOWNLOADS, NOTION_INSTALLS, NOTION_FREE_USERS,
+  const { NOTION_SYNC_TOKEN, NOTION_HOME_PAGE, NOTION_FUNNEL_PAGE, NOTION_DOWNLOADS, NOTION_INSTALLS, NOTION_FREE_USERS,
     NOTION_FREE_USERS_ACCEPT_AFTER, NOTION_USERS, NOTION_INCIDENTS, ENTITLEMENTS_DB: db } = env;
   if (!NOTION_SYNC_TOKEN || !db) return;
   const stamp = now();
@@ -459,7 +456,7 @@ export async function syncNotion(env, { fetchImpl = fetch.bind(globalThis), now 
     ["downloads", NOTION_DOWNLOADS, syncDownloads],
     ["installs", NOTION_INSTALLS, syncInstalls],
     ["users", NOTION_USERS, syncUsers],
-    ["dashboard", NOTION_HOME_PAGE, updateDashboard],
+    ["dashboard", NOTION_HOME_PAGE, (db, notion, id, now) => updateDashboard(db, notion, id, now, NOTION_FUNNEL_PAGE)],
     ["incidents", NOTION_INCIDENTS, syncIncidents],
   ];
   let deferUntil = null;
