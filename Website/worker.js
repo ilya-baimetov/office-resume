@@ -1,7 +1,8 @@
 import { LaunchCheckouts, launchCatalog, stripeKeyFromEnvironment } from "./src/launch-checkouts.js";
 import { createApp } from "./src/billing.js";
 import { serveDownload, downloadSource } from "./src/downloads.js";
-import { syncNotion } from "./src/notion.js";
+import { REPORTING_PATH, serveReporting } from "./src/reporting.js";
+import { publishReportingChange, trackReportingWrites } from "./src/reporting-events.js";
 import { expireIncidentLogs } from "./src/incidents.js";
 import { logFailure } from "./src/operations.js";
 
@@ -26,8 +27,9 @@ async function purgeExpired(db, now) {
 
 export default {
   async scheduled(_controller, env) {
-    const db = env.ENTITLEMENTS_DB;
-    if (!db) return;
+    if (!env.ENTITLEMENTS_DB) return;
+    const changes = env.REPORTING_WEBHOOK_URL ? trackReportingWrites(env.ENTITLEMENTS_DB) : null;
+    const db = changes?.db ?? env.ENTITLEMENTS_DB;
     const now = Date.now();
     const jobs = [
       ["temporary row cleanup", () => purgeExpired(db, now)],
@@ -48,28 +50,37 @@ export default {
       try { await job(); }
       catch (error) { logFailure(name, error); }
     }));
-    try { await syncNotion(env); }
-    catch (error) { logFailure("notion.sync", error); }
+    if (changes) await publishReportingChange(env, changes.tables);
   },
 
   async fetch(request, env, context) {
     const url = new URL(request.url);
+    if (url.pathname === REPORTING_PATH) return serveReporting(request, env);
     const source = downloadSource(url.pathname);
-    if (source) return serveDownload(request, env, source);
     const isAdmin = url.pathname === "/admin" || url.pathname.startsWith("/admin/");
     if (url.pathname === "/api/admin" || url.pathname.startsWith("/api/admin/")) {
       return new Response("Not found.", { status: 404 });
     }
-    if (isAdmin || url.pathname === API_PREFIX || url.pathname.startsWith(`${API_PREFIX}/`)) {
-      if (!env.ENTITLEMENTS_DB) {
-        return new Response("Account service unavailable.", { status: 503, headers: { "cache-control": "no-store" } });
-      }
+    if (source || isAdmin || url.pathname === API_PREFIX || url.pathname.startsWith(`${API_PREFIX}/`)) {
+      const changes = env.REPORTING_WEBHOOK_URL && env.ENTITLEMENTS_DB
+        ? trackReportingWrites(env.ENTITLEMENTS_DB) : null;
+      const db = changes?.db ?? env.ENTITLEMENTS_DB;
       try {
-        const app = createApp(null, { env, apiBasePath: API_PREFIX });
+        if (source) return await serveDownload(request, env, source, db);
+        if (!db) {
+          return new Response("Account service unavailable.", { status: 503, headers: { "cache-control": "no-store" } });
+        }
+        const app = createApp(null, { env, d1: db, apiBasePath: API_PREFIX });
         return await app(isAdmin ? request : rewriteRequestForBackend(request), env, context);
       } catch (error) {
         logFailure(isAdmin ? "admin.request" : "api.request", error);
         return new Response("Account service unavailable.", { status: 503, headers: { "cache-control": "no-store" } });
+      } finally {
+        if (changes?.tables.size) {
+          const send = publishReportingChange(env, changes.tables);
+          if (context?.waitUntil) context.waitUntil(send);
+          else await send;
+        }
       }
     }
     return env.ASSETS.fetch(request);

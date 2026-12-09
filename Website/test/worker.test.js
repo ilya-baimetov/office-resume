@@ -18,9 +18,12 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   let disputeReadDenied = false;
   const root = new URL("../", import.meta.url);
   const sources = readdirSync(new URL("src/", root)).filter(name => name.endsWith(".js")).map(name => "src/" + name);
+  let receivedChange;
+  const signInChange = new Promise(resolve => { receivedChange = resolve; });
+  const destination = "https://reporting.example.test/changes";
   const worker = new Miniflare(convertV4MiniflareOptions({
     rootPath: fileURLToPath(root),
-    modules: [config.main, ...sources].map(name => ({
+    modules: [config.main, ...sources, "notion-reports/src/notion-api.js"].map(name => ({
       type: "ESModule", path: fileURLToPath(new URL(name, root)), contents: readFileSync(new URL(name, root), "utf8"),
     })),
     compatibilityDate: config.compatibility_date,
@@ -28,6 +31,9 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
     d1Databases: { ENTITLEMENTS_DB: "worker-smoke" },
     bindings: {
       SITE_ORIGIN: origin,
+      REPORTING_WEBHOOK_URL: destination,
+      REPORTING_WEBHOOK_TOKEN: "mock-notification",
+      REPORTING_READ_TOKEN: "mock-report-read",
       RESEND_API_KEY: "mock-resend",
       RESEND_FROM_EMAIL: "sign-in@example.test",
       STRIPE_SECRET_KEY: "sk_test_worker_smoke",
@@ -42,6 +48,15 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
     },
     async outboundService(request) {
       const url = new URL(request.url);
+      if (url.href === destination) {
+        assert.equal(request.headers.get("Authorization"), "Bearer mock-notification");
+        const event = await request.json();
+        assert.equal(event.type, "records.changed");
+        assert.equal(event.version, 1);
+        assert.ok(!JSON.stringify(event).includes(email));
+        if (event.tables.includes("accounts")) receivedChange(event);
+        return new Response(null, { status: 202 });
+      }
       if (url.href === "https://api.resend.com/emails") {
         const message = await request.json();
         assert.deepEqual(message.to, [email]);
@@ -102,6 +117,9 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   const post = (path, body) => call(path, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   });
+  assert.equal((await call("/api/reporting/snapshot")).status, 401);
+  const reporting = () => call("/api/reporting/snapshot", { headers: { Authorization: "Bearer mock-report-read" } });
+  assert.deepEqual((await (await reporting()).json()).users, []);
   const verifier = "a".repeat(64);
   const challenge = createHash("sha256").update(verifier).digest("hex");
   assert.equal((await post("/api/auth/device/start", { email, challenge })).status, 202);
@@ -115,6 +133,13 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   assert.equal((await post("/api/auth/device/exchange", { code, verifier })).status, 401);
   const auth = { headers: { authorization: "Bearer " + sessionToken } };
   assert.equal((await (await call("/api/entitlements/current", auth)).json()).plan, "trial");
+
+  const event = await Promise.race([
+    signInChange,
+    new Promise((_, reject) => AbortSignal.timeout(5000).addEventListener("abort", () => reject(new Error("No reporting webhook")), { once: true })),
+  ]);
+  assert.ok(event.tables.includes("accounts"));
+  assert.ok((await (await reporting()).json()).users.some(row => row.email === email));
 
   const handoff = await call("/api/billing/entry", auth);
   assert.equal(handoff.status, 200);

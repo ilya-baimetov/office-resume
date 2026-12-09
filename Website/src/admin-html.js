@@ -199,7 +199,7 @@ export function deletionPreviewPage(preview, escape) {
     ["Installation records", preview.installations, "Remove account association"],
     ["Support incidents", preview.incidents, "Remove account association"],
     ["Stored incident logs", preview.incident_logs, "Review for removal"],
-    ["Linked Notion pages", preview.notion_pages, "Review copies and remove personal information"],
+    ["Records to check in Notion", preview.notion_pages, "Review copies and remove personal information"],
   ];
   return adminPage("Account deletion preview", header + `<section class="card">
     <h2>${escape(preview.email)}</h2>

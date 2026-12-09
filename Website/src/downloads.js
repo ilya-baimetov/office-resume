@@ -11,7 +11,7 @@ export function isDownloadID(value) {
   return typeof value === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 }
 
-export async function serveDownload(request, env, source) {
+export async function serveDownload(request, env, source, db = env.ENTITLEMENTS_DB) {
   const url = new URL(request.url);
   const trackable = request.method === "GET" && !request.headers.has("Range");
   const id = url.searchParams.get("download_id");
@@ -29,7 +29,7 @@ export async function serveDownload(request, env, source) {
   if (!trackable || asset.status !== 200) return asset;
 
   try {
-    await env.ENTITLEMENTS_DB.prepare(
+    await db.prepare(
       "INSERT INTO downloads (id, downloaded_at, source) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING",
     ).bind(id, Date.now(), source).run();
   } catch {

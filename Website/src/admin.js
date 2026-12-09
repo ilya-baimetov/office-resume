@@ -178,10 +178,11 @@ async function readDeletionPreview(db, id) {
     (SELECT COUNT(*) FROM installations WHERE account_id = a.id) AS installations,
     (SELECT COUNT(*) FROM incidents WHERE account_id = a.id) AS incidents,
     (SELECT COUNT(*) FROM incidents WHERE account_id = a.id AND log_json IS NOT NULL) AS incident_logs,
-    (a.notion_user_page_id IS NOT NULL) + (a.notion_grant_page_id IS NOT NULL)
-      + (SELECT COUNT(*) FROM downloads WHERE account_id = a.id AND notion_page_id IS NOT NULL)
-      + (SELECT COUNT(*) FROM installations WHERE account_id = a.id AND notion_page_id IS NOT NULL)
-      + (SELECT COUNT(*) FROM incidents WHERE account_id = a.id AND notion_page_id IS NOT NULL) AS notion_pages
+    (a.email_verified_at IS NOT NULL OR a.complimentary_version > 0 OR a.notion_user_page_id IS NOT NULL)
+      + (a.complimentary_enabled = 1 OR a.notion_grant_page_id IS NOT NULL)
+      + (SELECT COUNT(*) FROM downloads WHERE account_id = a.id)
+      + (SELECT COUNT(*) FROM installations WHERE account_id = a.id)
+      + (SELECT COUNT(*) FROM incidents WHERE account_id = a.id) AS notion_pages
     FROM accounts a WHERE a.id = ?`).bind(id).first();
 }
 

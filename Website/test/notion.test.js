@@ -2,52 +2,55 @@ import assert from "node:assert/strict";
 import { database } from "../test-support/d1.js";
 import { expireIncidentLogs, LOG_RETENTION_AFTER_RESOLUTION } from "../src/incidents.js";
 import test from "node:test";
-import { syncNotion, weeklyLaunchFunnel } from "../src/notion.js";
+import { readNotionReport, syncNotionGrants, weeklyLaunchFunnel } from "../src/notion.js";
+import { publishNotionReport } from "../notion-reports/src/notion-view.js";
+import { serveReporting } from "../src/reporting.js";
+import { trackReportingWrites } from "../src/reporting-events.js";
 
-test("Notion sync claims one run and retries a throttled user without recording success", async t => {
+test("reporting reads require the service token and mirror leases serialize pulls", async t => {
   const { db, sql } = database(t);
-  const env = { ENTITLEMENTS_DB: db, NOTION_SYNC_TOKEN: "test", NOTION_USERS: "users" };
-  const start = Date.UTC(2026, 11, 8);
-  let time = start;
-  sql.prepare(`INSERT INTO accounts (id, email, created_at, email_verified_at, notion_user_page_id, notion_user_synced_at)
-    VALUES ('a', 'throttled@example.test', ?, ?, 'known-page', ?)`).run(start, start, start - 1000);
-  let sendResponse, entered;
-  const firstResponse = new Promise(resolve => { sendResponse = resolve; });
-  const firstEntered = new Promise(resolve => { entered = resolve; });
-  let calls = 0;
-  const fetchImpl = async () => {
-    if (++calls === 1) {
-      entered();
-      return firstResponse;
-    }
-    return Response.json({ id: "known-page" });
-  };
-  const run = () => syncNotion(env, { fetchImpl, now: () => time });
-  const first = run();
-  await firstEntered;
-  await run();
-  assert.equal(calls, 1);
-  sendResponse(new Response(null, { status: 429, headers: { "Retry-After": "180" } }));
-  await first;
-  const user = () => sql.prepare("SELECT notion_user_synced_at, notion_user_retry_at FROM accounts").get();
-  assert.equal(user().notion_user_synced_at, start - 1000);
-  assert.equal(user().notion_user_retry_at, start + 180_000);
-  time += 120_000;
-  await run();
-  assert.equal(calls, 1);
-  time += 60_000;
-  await run();
-  assert.equal(calls, 2);
-  assert.equal(user().notion_user_synced_at, time);
-  assert.equal(user().notion_user_retry_at, null);
+  const env = { ENTITLEMENTS_DB: db, REPORTING_READ_TOKEN: "read-secret" };
+  const url = "https://officeresume.test/api/reporting/snapshot";
+  const headers = { Authorization: "Bearer read-secret" };
+  const request = (method, extra = {}) => serveReporting(new Request(url, { method, headers: { ...headers, ...extra } }), env);
+  assert.equal((await serveReporting(new Request(url), env)).status, 401);
+  const snapshot = await request("GET");
+  assert.equal(snapshot.headers.get("Cache-Control"), "private, no-store");
+  assert.deepEqual((await snapshot.json()).users, []);
   assert.equal(sql.prepare("SELECT count(*) AS n FROM limits").get().n, 0);
+  const first = await request("POST");
+  assert.equal(first.status, 200);
+  const lease = first.headers.get("Reporting-Lease");
+  assert.ok(lease);
+  assert.equal((await request("POST")).status, 409);
+  assert.equal((await request("DELETE", { "Reporting-Lease": String(Number(lease) - 1) })).status, 204);
+  assert.equal((await request("POST")).status, 409);
+  assert.equal((await request("DELETE", { "Reporting-Lease": lease })).status, 204);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM limits").get().n, 0);
+});
+
+test("reporting emits only committed source changes", async t => {
+  const { db, sql } = database(t);
+  const { db: tracked, tables } = trackReportingWrites(db);
+  await assert.rejects(tracked.batch([
+    tracked.prepare("INSERT INTO downloads (id, downloaded_at) VALUES ('rollback', 10)"),
+    tracked.prepare("INSERT INTO installations (installation_id, build, account_id, recorded_at) VALUES ('a', 1, 'missing', 10)"),
+  ]));
+  assert.deepEqual([...tables], []);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM downloads").get().n, 0);
+  await tracked.prepare("INSERT INTO downloads (id, downloaded_at) VALUES ('committed', 10)").run();
+  assert.deepEqual([...tables], ["downloads"]);
+  tables.clear();
+  await tracked.prepare("INSERT INTO downloads (id, downloaded_at) VALUES ('committed', 10) ON CONFLICT(id) DO NOTHING").run();
+  await tracked.prepare("INSERT INTO limits VALUES ('rate', 1, 1, 2)").run();
+  assert.deepEqual([...tables], []);
 });
 
 test("Notion mirrors D1 records and applies only deliberate Free Users row additions and removals", async t => {
   const { db, sql } = database(t);
   const env = {
-    NOTION_SYNC_TOKEN: "fixture-token", NOTION_HOME_PAGE: "home", NOTION_FUNNEL_PAGE: "funnel", NOTION_DOWNLOADS: "downloads",
-    NOTION_INSTALLS: "installs", NOTION_FREE_USERS: "free", NOTION_USERS: "users", NOTION_INCIDENTS: "incidents", ENTITLEMENTS_DB: db,
+    REPORTING_NOTION_TOKEN: "fixture-token", NOTION_SYNC_TOKEN: "fixture-token", REPORTING_HOME_PAGE: "home", REPORTING_FUNNEL_PAGE: "funnel", REPORTING_DOWNLOADS: "downloads",
+    REPORTING_INSTALLS: "installs", NOTION_FREE_USERS: "free", REPORTING_USERS: "users", REPORTING_INCIDENTS: "incidents", ENTITLEMENTS_DB: db,
   };
 
   const labels = ["Downloads", "Version installs", "Free users", "Last synced", "Launch discounts"];
@@ -118,7 +121,11 @@ test("Notion mirrors D1 records and applies only deliberate Free Users row addit
     }
     return Response.json(page);
   };
-  const sync = () => syncNotion(env, { fetchImpl, now: () => time });
+  const sync = async () => {
+    await syncNotionGrants(env, { fetchImpl, now: () => time });
+    const report = await readNotionReport(db, time, "https://officeresume.com");
+    await publishNotionReport(report, env, { fetchImpl });
+  };
   const funnelTable = () => {
     const table = blockChildren.get("funnel").find(block => block.type === "table");
     return blockChildren.get(table.id).map(row => row.table_row.cells.map(runs => runs[0].text.content));
@@ -196,6 +203,14 @@ test("Notion mirrors D1 records and applies only deliberate Free Users row addit
   assert.equal(incident.properties.Status.select.name, "Resolved");
   assert.equal(incident.properties.Log.rich_text[0].text.link.url, detailURL);
   assert.deepEqual(incident.properties["Direct download"].rich_text, []);
+
+  // A missed webhook is repaired by the next snapshot pull, including deletes.
+  sql.prepare("DELETE FROM incidents WHERE id = ?").run(incidentID);
+  assert.equal(incident.in_trash, undefined);
+  await assert.rejects(publishNotionReport({ version: 1 }, env, { fetchImpl }), /Incomplete reporting snapshot/);
+  assert.equal(incident.in_trash, undefined);
+  await sync();
+  assert.equal(incident.in_trash, true);
 
   const rowFor = email => newPage({ data_source_id: "free" }, { Email: { title: [{ text: { content: email } }] } });
   const lookup = email => sql.prepare("SELECT complimentary_enabled, complimentary_version, notion_grant_page_id FROM accounts WHERE email = ?").get(email);
