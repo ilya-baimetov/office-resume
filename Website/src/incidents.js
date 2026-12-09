@@ -89,12 +89,16 @@ export async function receiveIncident(request, { db, accountID, now, json }) {
   }
   const report = validateReport(payload.report);
   if (!report) return json({ error: "Invalid diagnostic log." }, 400);
+  const log = JSON.stringify(report);
+  if (new TextEncoder().encode(log).byteLength > MAX_REPORT_BYTES) {
+    return json({ error: "Diagnostic log is too large." }, 413);
+  }
   const build = report.appBuild === "unknown" ? null : Number(report.appBuild);
   const row = await db.prepare(`INSERT INTO incidents (id, received_at, account_id, app_version, build, log_json, log_expires_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET id = excluded.id
     WHERE incidents.account_id IS excluded.account_id AND incidents.log_json = excluded.log_json
-    RETURNING id`).bind(payload.incidentID, now, accountID, report.appVersion, build, JSON.stringify(report), now + LOG_MAX_AGE).first();
+    RETURNING id`).bind(payload.incidentID, now, accountID, report.appVersion, build, log, now + LOG_MAX_AGE).first();
   return row ? json({ incidentID: row.id }, 201) : json({ error: "This incident ID already exists." }, 409);
 }
 
@@ -129,7 +133,7 @@ export function incidentText(incident) {
 }
 
 export async function expireIncidentLogs(db, now = Date.now()) {
-  await db.prepare(`UPDATE incidents SET log_json = NULL, notion_dirty = 1 WHERE id IN (
+  await db.prepare(`UPDATE incidents SET log_json = NULL WHERE id IN (
     SELECT id FROM incidents WHERE log_json IS NOT NULL AND log_expires_at <= ? ORDER BY log_expires_at LIMIT 100
   )`).bind(now).run();
 }

@@ -12,6 +12,13 @@ export function logBacklog(operation, dueAt, now) {
   }
 }
 
-export function logAdminAction(operation, actor, target, outcome, details = {}) {
+export async function logAdminAction(db, operation, actor, target, outcome, details = {}) {
   console.info({ event: "admin_action", operation, actor, target, outcome, ...details });
+  try {
+    await db.prepare(`INSERT INTO admin_audit_log
+      (recorded_at, operation, actor, target, outcome, details_json) VALUES (?, ?, ?, ?, ?, ?)`)
+      .bind(Date.now(), operation, actor, target, outcome, JSON.stringify(details)).run();
+  } catch (error) {
+    logFailure("admin.audit", error);
+  }
 }

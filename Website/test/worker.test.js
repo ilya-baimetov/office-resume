@@ -5,6 +5,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { convertV4MiniflareOptions, Miniflare, Response } from "miniflare";
 import { unstable_splitSqlQuery } from "wrangler";
+import officeWorker from "../worker.js";
 
 const origin = "https://officeresume.test";
 const email = "worker-smoke@example.test";
@@ -19,6 +20,7 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   const root = new URL("../", import.meta.url);
   const sources = readdirSync(new URL("src/", root)).filter(name => name.endsWith(".js")).map(name => "src/" + name);
   let receivedChange;
+  const changes = [];
   const signInChange = new Promise(resolve => { receivedChange = resolve; });
   const destination = "https://reporting.example.test/changes";
   const worker = new Miniflare(convertV4MiniflareOptions({
@@ -51,6 +53,7 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
       if (url.href === destination) {
         assert.equal(request.headers.get("Authorization"), "Bearer mock-notification");
         const event = await request.json();
+        changes.push(event);
         assert.equal(event.type, "records.changed");
         assert.equal(event.version, 1);
         assert.ok(!JSON.stringify(event).includes(email));
@@ -210,6 +213,29 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   })).status, 201);
   const incident = await db.prepare("SELECT received_at, log_expires_at FROM incidents WHERE id = ?").bind(incidentID).first();
   assert.equal(incident.log_expires_at - incident.received_at, 30 * 86400_000);
+  const resolved = await adminCall("/admin/incidents/" + incidentID + "/resolve", {});
+  assert.equal(resolved.status, 303);
+  assert.equal((await db.prepare("SELECT outcome FROM admin_audit_log WHERE operation = 'incidents.resolve'").first()).outcome, "applied");
+  assert.equal((await adminCall("/admin/complimentary", { email, action: "grant" })).status, 303);
+  assert.equal((await db.prepare("SELECT complimentary_enabled FROM accounts WHERE id = ?").bind(buyer.id).first()).complimentary_enabled, 1);
+  assert.equal((await adminCall("/admin/complimentary", { email, action: "remove" })).status, 303);
+  assert.equal((await db.prepare("SELECT complimentary_enabled FROM accounts WHERE id = ?").bind(buyer.id).first()).complimentary_enabled, 0);
+
+  const downloadID = crypto.randomUUID();
+  await db.prepare("INSERT INTO downloads (id, downloaded_at) VALUES (?, ?)").bind(downloadID, Date.now()).run();
+  assert.equal((await post("/api/downloads/installed", { downloadID })).status, 204);
+  assert.ok((await db.prepare("SELECT installed_at FROM downloads WHERE id = ?").bind(downloadID).first()).installed_at);
+  await db.prepare(`INSERT INTO checkouts (id, account_id, created_at, handoff_expires_at)
+    VALUES ('expired-test-draft', ?, 0, 1)`).bind(buyer.id).run();
+  await db.prepare("INSERT INTO limits (key, window_started_at, request_count, expires_at) VALUES ('expired-test-limit', 0, 1, 1)").run();
+  const changesBeforeCleanup = changes.length;
+  const scheduledNotifications = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 202 }));
+  await officeWorker.scheduled(null, { ENTITLEMENTS_DB: db, REPORTING_WEBHOOK_URL: destination, REPORTING_WEBHOOK_TOKEN: "test" });
+  assert.equal(scheduledNotifications.mock.callCount(), 0);
+  scheduledNotifications.mock.restore();
+  assert.equal(await db.prepare("SELECT id FROM checkouts WHERE id = 'expired-test-draft'").first(), null);
+  assert.equal(await db.prepare("SELECT key FROM limits WHERE key = 'expired-test-limit'").first(), null);
+  assert.equal(changes.slice(changesBeforeCleanup).some(change => change.tables.includes("checkouts")), false);
   const retired = await post("/api/auth/request-link", { email });
   assert.equal(retired.status, 404);
 });

@@ -87,27 +87,58 @@ async function googleEmail(fetchImpl, { code, clientID, clientSecret, callback, 
     }),
   });
   if (!exchange.ok) return null;
-  const { access_token: accessToken } = await exchange.json();
+  const accessToken = (await exchange.json().catch(() => null))?.access_token;
   if (typeof accessToken !== "string" || !accessToken) return null;
   const profile = await fetchImpl(GOOGLE_USERINFO, {
     redirect: "manual", signal: AbortSignal.timeout(10000), headers: { authorization: "Bearer " + accessToken },
   });
   if (!profile.ok) return null;
-  const identity = await profile.json();
-  return identity.email_verified === true && typeof identity.email === "string" ? identity.email : null;
+  const identity = await profile.json().catch(() => null);
+  return identity?.email_verified === true && typeof identity.email === "string" ? identity.email : null;
 }
 
 function filters(fields) {
   const query = typeof fields.q === "string" ? fields.q.trim().toLowerCase().slice(0, 254) : "";
-  const requestedPage = Number(fields.page);
-  const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 &&
-    requestedPage <= Math.floor(Number.MAX_SAFE_INTEGER / PAGE_SIZE) ? requestedPage : 1;
-  return { query, page };
+  return { query, cursor: fields.cursor };
+}
+
+function rowPage(fields, prefix, keys) {
+  let cursor = null;
+  if (typeof fields === "string" && fields.length <= 320) {
+    try {
+      const value = JSON.parse(fields);
+      if (Array.isArray(value) && value.length === keys.length + 1 && ["before", "after"].includes(value[0]) &&
+          Number.isSafeInteger(value[1]) && typeof value[2] === "string" && value[2].length <= 128 &&
+          (keys.length === 2 || Number.isSafeInteger(value[3]))) cursor = value;
+    } catch {
+      // An invalid cursor starts from the newest page.
+    }
+  }
+  const before = cursor?.[0] === "before";
+  const columns = keys.map(key => prefix + key);
+  const operator = before ? ">" : "<";
+  return {
+    clause: cursor ? ` AND (${columns.join(", ")}) ${operator} (${keys.map(() => "?").join(", ")})` : "",
+    args: cursor?.slice(1) ?? [],
+    order: columns.map(column => `${column} ${before ? "ASC" : "DESC"}`).join(", "),
+    result(items) {
+      const more = items.length > PAGE_SIZE;
+      const rows = items.slice(0, PAGE_SIZE);
+      if (before) rows.reverse();
+      const encode = (direction, row) => JSON.stringify([direction, ...keys.map(key => row[key])]);
+      return {
+        rows,
+        previous: rows.length && (before ? more : cursor) ? encode("before", rows[0]) : null,
+        next: rows.length && (before || more) ? encode("after", rows.at(-1)) : null,
+      };
+    },
+  };
 }
 
 async function readDashboard(db, fields) {
   const state = FILTERS.has(fields.state) ? fields.state : "all";
-  const { query, page } = filters(fields);
+  const { query, cursor } = filters(fields);
+  const page = rowPage(cursor, "d.", ["downloaded_at", "id"]);
   const filter = query ? "AND (instr(d.id, ?) > 0 OR instr(COALESCE(a.email, ''), ?) > 0)" : "";
   const search = query ? [query, query] : [];
   const statements = [
@@ -116,31 +147,31 @@ async function readDashboard(db, fields) {
       FROM downloads`),
     db.prepare(`SELECT d.id, d.downloaded_at, d.installed_at, d.activated_at, a.email, d.source
       FROM downloads d LEFT JOIN accounts a ON a.id = d.account_id WHERE (${FILTERS.get(state)}) ${filter}
-      ORDER BY d.downloaded_at DESC, d.id DESC LIMIT ? OFFSET ?`).bind(...search, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE),
+      ${page.clause} ORDER BY ${page.order} LIMIT ?`).bind(...search, ...page.args, PAGE_SIZE + 1),
     db.prepare("SELECT email FROM accounts WHERE complimentary_enabled = 1 ORDER BY email"),
   ];
   const [counts, downloads, grants] = await db.batch(statements);
   return {
-    totals: counts.results[0], rows: downloads.results.slice(0, PAGE_SIZE), hasNext: downloads.results.length > PAGE_SIZE,
-    emails: grants.results.map(row => row.email), state, query, page,
+    totals: counts.results[0], ...page.result(downloads.results),
+    emails: grants.results.map(row => row.email), state, query,
   };
 }
 
 async function readInstallations(db, fields) {
-  const { query, page } = filters(fields);
+  const { query, cursor } = filters(fields);
+  const page = rowPage(cursor, "i.", ["recorded_at", "installation_id", "build"]);
   const querySource = "FROM installations i LEFT JOIN accounts a ON a.id = i.account_id";
-  const filter = query ? "WHERE instr(a.email, ?) > 0 OR instr(i.installation_id, ?) > 0" : "";
+  const filter = query ? "WHERE (instr(a.email, ?) > 0 OR instr(i.installation_id, ?) > 0)" : "WHERE 1";
   const search = query ? [query, query] : [];
   const total = query ? db.prepare(`SELECT count(*) AS total ${querySource} ${filter}`).bind(...search)
     : db.prepare("SELECT count(*) AS total FROM installations");
   const [count, items] = await db.batch([
     total,
     db.prepare(`SELECT i.installation_id, i.build, a.email, i.recorded_at ${querySource} ${filter}
-      ORDER BY i.recorded_at DESC, i.installation_id, i.build DESC LIMIT ? OFFSET ?`)
-      .bind(...search, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE),
+      ${page.clause} ORDER BY ${page.order} LIMIT ?`)
+      .bind(...search, ...page.args, PAGE_SIZE + 1),
   ]);
-  return { total: count.results[0].total, rows: items.results.slice(0, PAGE_SIZE),
-    hasNext: items.results.length > PAGE_SIZE, query, page };
+  return { total: count.results[0].total, ...page.result(items.results), query };
 }
 
 async function readAccount(db, value, byID, now) {
@@ -159,9 +190,9 @@ async function readAccount(db, value, byID, now) {
   const [sessions, checkouts] = await db.batch([
     db.prepare(`SELECT created_at, expires_at FROM sessions WHERE account_id = ? AND kind = 'app'
       AND expires_at > ? ORDER BY created_at DESC`).bind(account.id, now),
-    db.prepare(`SELECT id, state, paid_at, updates_until, refunded_cents, dispute_status, license_revoked_at
-      FROM checkouts WHERE account_id = ? AND plan = 'lifetime' AND stripe_session_id IS NOT NULL
-        AND state IN ('reserved','payment_pending','paid') ORDER BY created_at DESC LIMIT 10`).bind(account.id),
+    db.prepare(`SELECT c.id, c.plan, c.state, c.paid_at, c.updates_until, c.refunded_cents, c.dispute_status, c.license_revoked_at,
+      s.status AS subscription_status FROM checkouts c LEFT JOIN subscriptions s ON s.checkout_id = c.id
+      WHERE c.account_id = ? AND c.stripe_session_id IS NOT NULL ORDER BY c.created_at DESC, c.id DESC LIMIT 10`).bind(account.id),
   ]);
   return { ...account, sessions: sessions.results, checkouts: checkouts.results };
 }
@@ -178,7 +209,7 @@ async function readDeletionPreview(db, id) {
     (SELECT COUNT(*) FROM installations WHERE account_id = a.id) AS installations,
     (SELECT COUNT(*) FROM incidents WHERE account_id = a.id) AS incidents,
     (SELECT COUNT(*) FROM incidents WHERE account_id = a.id AND log_json IS NOT NULL) AS incident_logs,
-    (a.email_verified_at IS NOT NULL OR a.complimentary_version > 0 OR a.notion_user_page_id IS NOT NULL)
+    (a.email_verified_at IS NOT NULL OR a.complimentary_version > 0)
       + (a.complimentary_enabled = 1 OR a.notion_grant_page_id IS NOT NULL)
       + (SELECT COUNT(*) FROM downloads WHERE account_id = a.id)
       + (SELECT COUNT(*) FROM installations WHERE account_id = a.id)
@@ -186,7 +217,7 @@ async function readDeletionPreview(db, id) {
     FROM accounts a WHERE a.id = ?`).bind(id).first();
 }
 
-export function createAdminRoutes({ db, origin, clientID, clientSecret, checkBilling, recheckLifetime, helpers }) {
+export function createAdminRoutes({ db, origin, clientID, clientSecret, checkBilling, recheckLifetime, recheckSubscription, helpers }) {
   const { nowMillis, fetchImpl, escapeHTML, normalize, parseRequestBody, randomToken, timingSafeEqual, digest } = helpers;
   const callback = origin + GOOGLE_CALLBACK_PATH;
   const clearSignIn = cookie(SIGN_IN_COOKIE, "", 0);
@@ -222,7 +253,7 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, checkBil
     const token = randomToken();
     const now = nowMillis();
     await db.batch([
-      db.prepare("UPDATE accounts SET email_verified_at = COALESCE(email_verified_at, ?) WHERE id = ?").bind(now, owner.id),
+      db.prepare("UPDATE accounts SET email_verified_at = ? WHERE id = ? AND email_verified_at IS NULL").bind(now, owner.id),
       db.prepare("INSERT INTO sessions (token_hash, account_id, kind, created_at, expires_at) VALUES (?, ?, 'admin', ?, ?)")
         .bind(await digest(token), owner.id, now, now + SESSION_SECONDS * 1000),
     ]);
@@ -253,6 +284,7 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, checkBil
       }
       if (method === "POST" && path === "/admin/sign-out") {
         await db.prepare("DELETE FROM sessions WHERE kind = 'admin' AND token_hash = ?").bind(tokenHash).run();
+        await logAdminAction(db, "admin.sign_out", session.id, session.id, "applied");
         return redirect("/admin", [cookie(SESSION_COOKIE, "", 0)]);
       }
       if (path === "/admin/billing-check" && (method === "GET" || method === "POST")) {
@@ -286,17 +318,21 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, checkBil
           }
           const result = await db.prepare("DELETE FROM sessions WHERE kind = 'app' AND account_id = ?").bind(target.id).run();
           const count = Number(result.meta.changes);
-          logAdminAction("sessions.revoke_all", session.id, target.id, count ? "applied" : "no_change", { count });
+          await logAdminAction(db, "sessions.revoke_all", session.id, target.id, count ? "applied" : "no_change", { count });
           notice = "All app sessions for this account were revoked.";
         } else {
           const checkout = fields.checkout;
           if (typeof checkout !== "string" || checkout.length < 1 || checkout.length > 128) {
             return html(adminPage("Invalid checkout", '<p><a href="/admin/accounts">Account lookup</a></p>'), 400);
           }
-          const checked = await recheckLifetime(target.id, checkout);
-          logAdminAction("billing.recheck_lifetime", session.id, target.id, checked ? "completed" : "no_match",
-            checked ? { checkout } : {});
-          notice = checked ? "Lifetime payment checked against Stripe." : "No matching completed lifetime payment was found.";
+          const row = await db.prepare("SELECT plan FROM checkouts WHERE account_id = ? AND id = ?").bind(target.id, checkout).first();
+          const lifetime = row?.plan === "lifetime";
+          const recheck = lifetime ? recheckLifetime : recheckSubscription;
+          const checked = row?.plan && await recheck(target.id, checkout);
+          await logAdminAction(db, lifetime ? "billing.recheck_lifetime" : "billing.recheck_subscription",
+            session.id, target.id, checked ? "completed" : "no_match", checked ? { checkout } : {});
+          notice = checked ? (lifetime ? "Lifetime payment checked against Stripe." : "Subscription checked against Stripe.")
+            : "No matching completed Stripe checkout was found.";
         }
         const account = await readAccount(db, accountID, true, now);
         return html(accountsPage({ account, email: account?.email ?? "", notice: account ? notice : "Account not found." }, escapeHTML),
@@ -312,14 +348,12 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, checkBil
         const result = action === "grant"
           ? await db.prepare(`INSERT INTO accounts (email, created_at, complimentary_enabled, complimentary_version)
             VALUES (?, ?, 1, 1) ON CONFLICT(email) DO UPDATE SET
-              complimentary_enabled = 1, complimentary_version = accounts.complimentary_version + 1,
-              notion_user_synced_at = NULL, notion_user_retry_at = NULL
+              complimentary_enabled = 1, complimentary_version = accounts.complimentary_version + 1, notion_grant_retry_at = NULL
               WHERE accounts.complimentary_enabled = 0 RETURNING id`).bind(email, nowMillis()).first()
-          : await db.prepare(`UPDATE accounts SET complimentary_enabled = 0, complimentary_version = complimentary_version + 1,
-            notion_user_synced_at = NULL, notion_user_retry_at = NULL
+          : await db.prepare(`UPDATE accounts SET complimentary_enabled = 0, complimentary_version = complimentary_version + 1, notion_grant_retry_at = NULL
             WHERE email = ? AND complimentary_enabled = 1 RETURNING id`).bind(email).first();
         const target = result ?? await db.prepare("SELECT id FROM accounts WHERE email = ?").bind(email).first();
-        logAdminAction("complimentary." + action, session.id, target?.id ?? null, result ? "applied" : "no_change");
+        await logAdminAction(db, "complimentary." + action, session.id, target?.id ?? null, result ? "applied" : "no_change");
         return redirect("/admin?notice=" + action + "#complimentary");
       }
       if (path === "/admin/installations" && (method === "GET" || method === "POST")) {
@@ -327,20 +361,21 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, checkBil
         return html(installationsPage(await readInstallations(db, fields), escapeHTML));
       }
       if (method === "GET" && path === INCIDENTS_PATH) {
-        const { page } = filters({ page: url.searchParams.get("page") });
+        const page = rowPage(url.searchParams.get("cursor"), "i.", ["received_at", "id"]);
         const { results } = await db.prepare(`SELECT ${INCIDENT_COLUMNS} FROM incidents i LEFT JOIN accounts a ON a.id = i.account_id
-          ORDER BY i.received_at DESC, i.id DESC LIMIT ? OFFSET ?`).bind(PAGE_SIZE + 1, (page - 1) * PAGE_SIZE).all();
-        return html(incidentsPage({ rows: results.slice(0, PAGE_SIZE), page, hasNext: results.length > PAGE_SIZE }, escapeHTML));
+          WHERE 1 ${page.clause} ORDER BY ${page.order} LIMIT ?`).bind(...page.args, PAGE_SIZE + 1).all();
+        return html(incidentsPage(page.result(results), escapeHTML));
       }
       const incident = incidentRoute(path);
       if (incident) {
         const detail = `${INCIDENTS_PATH}/${incident.id}`;
         const now = nowMillis();
         if (method === "POST" && incident.action === "resolve") {
-          await db.prepare(`UPDATE incidents SET resolved_at = ?1, log_expires_at = MIN(
-            COALESCE(log_expires_at, received_at + ?2), ?3), notion_dirty = 1
+          const resolution = await db.prepare(`UPDATE incidents SET resolved_at = ?1, log_expires_at = MIN(
+            COALESCE(log_expires_at, received_at + ?2), ?3)
             WHERE id = ?4 AND resolved_at IS NULL`)
             .bind(now, LOG_MAX_AGE, now + LOG_RETENTION_AFTER_RESOLUTION, incident.id).run();
+          await logAdminAction(db, "incidents.resolve", session.id, incident.id, resolution.meta.changes ? "applied" : "no_change");
           return redirect(detail);
         }
         if (method === "GET" && incident.action === "log.txt") {

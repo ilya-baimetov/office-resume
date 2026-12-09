@@ -2,27 +2,19 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { database, verifiedSession } from "../test-support/d1.js";
 
-import { createApp, D1EntitlementStore, InMemoryEntitlementStore } from "../src/billing.js";
+import { createApp, D1EntitlementStore } from "../src/billing.js";
 import { digest } from "../src/device-login.js";
 
-function hex(buffer) {
-  const bytes = new Uint8Array(buffer);
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+function d1Store(t, now = Date.now) {
+  const { db, sql } = database(t);
+  const store = new D1EntitlementStore({ d1: db, now });
+  return Object.assign(store, { sql });
 }
 
-async function stripeSignature(secret, timestamp, payload) {
-  const encoder = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-
-  const signedPayload = `${timestamp}.${payload}`;
-  const digest = await crypto.subtle.sign("HMAC", key, encoder.encode(signedPayload));
-  return hex(digest);
+async function seedCanceledCheckout(store, entry) {
+  store.sql.prepare(`UPDATE checkouts SET plan = 'monthly', state = 'canceled',
+    stripe_session_id = 'cs_canceled', reservation_expires_at = ? WHERE handoff_token_hash = ?`)
+    .run(store.now() + 60_000, await digest(entry));
 }
 
 function createEmailSignInApp(store, options = {}) {
@@ -77,8 +69,8 @@ async function signInWithDevice(app, sent, email, options = {}) {
   return { verifyBody: await exchange.json() };
 }
 
-test("retired unbound sign-in routes issue no email or session", async () => {
-  const { app, sent } = createEmailSignInApp(new InMemoryEntitlementStore());
+test("retired unbound sign-in routes issue no email or session", async t => {
+  const { app, sent } = createEmailSignInApp(d1Store(t));
   const request = await app(new Request("https://example.com/auth/request-link", {
     method: "POST", body: new URLSearchParams({ email: "debug@example.com" }),
   }));
@@ -109,7 +101,7 @@ test("device sign-in calls Resend with the Workers fetch receiver", async (t) =>
     assert.match(message.html, /expires in 15 minutes and can complete one sign-in/);
     return reject ? Response.json({ message: email }, { status: 403 }) : Response.json({ id: messageID });
   });
-  const app = createApp(new InMemoryEntitlementStore(), {
+  const app = createApp(d1Store(t), {
     apiBasePath: "/api",
     env: { RESEND_API_KEY: "re_test_fixture", RESEND_FROM_EMAIL: from },
   });
@@ -132,8 +124,8 @@ test("device sign-in calls Resend with the Workers fetch receiver", async (t) =>
   ]);
 });
 
-test("prefixed billing forms stay on the API host and public links use the configured site origin", async () => {
-  const store = new InMemoryEntitlementStore();
+test("prefixed billing forms stay on the API host and public links use the configured site origin", async t => {
+  const store = d1Store(t);
   const { app, sent } = createEmailSignInApp(store, {
     apiBasePath: "/api",
     env: { SITE_ORIGIN: "https://public.example.test/" },
@@ -163,15 +155,15 @@ test("prefixed billing forms stay on the API host and public links use the confi
     new URL(match[1], entryBody.url).href);
   assert.deepEqual(actions, Array(3).fill("https://example.com/api/billing/checkout"));
 
-  await store.markBillingEntryUsed(entryToken);
+  await seedCanceledCheckout(store, entryToken);
   const cancelResponse = await app(new Request(`https://example.com/billing/checkout/cancel?entry=${entryToken}`));
   assert.equal(cancelResponse.status, 302);
   assert.match(cancelResponse.headers.get("location"), /^https:\/\/example\.com\/api\/billing\/pricing\?entry=/);
 });
 
-test("auth flow returns a persistent 15-day trial window", async () => {
+test("auth flow returns a persistent 15-day trial window", async t => {
   let now = Date.UTC(2026, 0, 1);
-  const store = new InMemoryEntitlementStore(() => now);
+  const store = d1Store(t, () => now);
   const { app, sent } = createEmailSignInApp(store, { now: () => now });
 
   const { verifyBody } = await signInWithDevice(app, sent, "user@example.com");
@@ -204,13 +196,13 @@ test("auth flow returns a persistent 15-day trial window", async () => {
   assert.equal(entitlement.trialEndsAt, originalTrialEndsAt);
 });
 
-test("free pass email bypasses billing checks only after verified auth", async () => {
-  const store = new InMemoryEntitlementStore();
+test("free pass email bypasses billing checks only after verified auth", async t => {
+  const store = d1Store(t);
   const { app, sent } = createEmailSignInApp(store, {
-    freePassEmails: "vip@example.com",
   });
 
   const { verifyBody } = await signInWithDevice(app, sent, "vip@example.com");
+  store.sql.prepare("UPDATE accounts SET complimentary_enabled = 1, complimentary_version = 1 WHERE email = ?").run("vip@example.com");
 
   const entitlementResponse = await app(new Request("https://example.com/entitlements/current", {
     method: "GET",
@@ -223,8 +215,8 @@ test("free pass email bypasses billing checks only after verified auth", async (
   assert.equal(entitlement.freePass, true);
 });
 
-test("billing entry requires a valid session and returns a pricing page URL for signed-in non-paid users", async () => {
-  const store = new InMemoryEntitlementStore();
+test("billing entry requires a valid session and returns a pricing page URL for signed-in non-paid users", async t => {
+  const store = d1Store(t);
   const { app, sent } = createEmailSignInApp(store, {
     checkoutSessionFactory: async () => "https://checkout.stripe.com/pay/cs_test",
   });
@@ -247,14 +239,14 @@ test("billing entry requires a valid session and returns a pricing page URL for 
   assert.match(body.url, /^https:\/\/example\.com\/billing\/pricing\?entry=/);
 });
 
-test("billing entry returns no action for free-pass users", async () => {
-  const store = new InMemoryEntitlementStore();
+test("billing entry returns no action for free-pass users", async t => {
+  const store = d1Store(t);
   const { app, sent } = createEmailSignInApp(store, {
-    freePassEmails: "vip@example.com",
     checkoutSessionFactory: async () => "https://checkout.stripe.com/pay/cs_test",
   });
 
   const { verifyBody } = await signInWithDevice(app, sent, "vip@example.com");
+  store.sql.prepare("UPDATE accounts SET complimentary_enabled = 1, complimentary_version = 1 WHERE email = ?").run("vip@example.com");
   const response = await app(new Request("https://example.com/billing/entry", {
     method: "GET",
     headers: { authorization: `Bearer ${verifyBody.sessionToken}` },
@@ -263,8 +255,9 @@ test("billing entry returns no action for free-pass users", async () => {
   assert.equal(response.status, 204);
 });
 
-test("pricing page requires a valid entry token and renders all three plans", async () => {
-  const store = new InMemoryEntitlementStore();
+test("pricing page requires a valid entry token and renders all three plans", async t => {
+  const store = d1Store(t);
+  await verifiedSession(store, "pricing@example.com");
   const entryToken = await store.createBillingEntry("pricing@example.com");
   const app = createApp(store, {
     checkoutSessionFactory: async () => "https://checkout.stripe.com/pay/cs_test",
@@ -281,8 +274,8 @@ test("pricing page requires a valid entry token and renders all three plans", as
   assert.equal(invalidResponse.status, 401);
 });
 
-test("checkout endpoint rejects invalid or expired billing entries", async () => {
-  const store = new InMemoryEntitlementStore();
+test("checkout endpoint rejects invalid or expired billing entries", async t => {
+  const store = d1Store(t);
   const app = createApp(store, {
     checkoutSessionFactory: async () => "https://checkout.stripe.com/pay/cs_test",
   });
@@ -296,9 +289,9 @@ test("checkout endpoint rejects invalid or expired billing entries", async () =>
   assert.equal(response.status, 401);
 });
 
-test("checkout endpoint creates a checkout session with verified email and immediate paid billing", async () => {
+test("checkout endpoint creates a checkout session with verified email and immediate paid billing", async t => {
   let now = Date.UTC(2026, 0, 1);
-  const store = new InMemoryEntitlementStore(() => now);
+  const store = d1Store(t, () => now);
   const captured = [];
   const { app, sent } = createEmailSignInApp(store, {
     now: () => now,
@@ -330,9 +323,9 @@ test("checkout endpoint creates a checkout session with verified email and immed
   assert.equal(captured[0].trialConfig, undefined);
 });
 
-test("checkout endpoint stays paid near the end of the no-card trial", async () => {
+test("checkout endpoint stays paid near the end of the no-card trial", async t => {
   let now = Date.UTC(2026, 0, 1);
-  const store = new InMemoryEntitlementStore(() => now);
+  const store = d1Store(t, () => now);
   const captured = [];
   const { app, sent } = createEmailSignInApp(store, {
     now: () => now,
@@ -343,7 +336,7 @@ test("checkout endpoint stays paid near the end of the no-card trial", async () 
   });
 
   const { verifyBody } = await signInWithDevice(app, sent, "almostdone@example.com");
-  now += 29.5 * 24 * 60 * 60 * 1000;
+  now += 14.5 * 24 * 60 * 60 * 1000;
 
   const entryResponse = await app(new Request("https://example.com/billing/entry", {
     method: "GET",
@@ -363,8 +356,8 @@ test("checkout endpoint stays paid near the end of the no-card trial", async () 
   assert.equal(captured[0].trialConfig, undefined);
 });
 
-test("a direct visit to the checkout return page opens the app without claiming payment or receipt delivery", async () => {
-  const store = new InMemoryEntitlementStore();
+test("a direct visit to the checkout return page opens the app without claiming payment or receipt delivery", async t => {
+  const store = d1Store(t);
   const app = createApp(store, {
     callbackScheme: "officeresume-direct",
     callbackHost: "auth",
@@ -379,14 +372,15 @@ test("a direct visit to the checkout return page opens the app without claiming 
   assert.doesNotMatch(body, /payment complete|checkout complete|receipt/i);
 });
 
-test("checkout cancel route redirects back to pricing with a fresh token and cancel state", async () => {
-  const store = new InMemoryEntitlementStore();
+test("checkout cancel route redirects back to pricing with a fresh token and cancel state", async t => {
+  const store = d1Store(t);
   const app = createApp(store, {
     checkoutSessionFactory: async () => "https://checkout.stripe.com/pay/cs_cancel",
   });
 
+  await verifiedSession(store, "cancel@example.com");
   const originalEntry = await store.createBillingEntry("cancel@example.com");
-  await store.markBillingEntryUsed(originalEntry);
+  await seedCanceledCheckout(store, originalEntry);
 
   const response = await app(new Request(`https://example.com/billing/checkout/cancel?entry=${originalEntry}`));
   assert.equal(response.status, 302);
@@ -396,23 +390,23 @@ test("checkout cancel route redirects back to pricing with a fresh token and can
   assert.ok(!location.includes(originalEntry));
 });
 
-test("paid users receive a manage-subscription billing action backed by the portal", async () => {
-  const store = new InMemoryEntitlementStore();
-  await store.upsertSubscription("paid@example.com", {
-    status: "active",
-    plan: "monthly",
-    validUntil: new Date(Date.UTC(2026, 0, 20)).toISOString(),
-    customerID: "cus_paid_123",
-  });
-
-  const { app, sent } = createEmailSignInApp(store, {
-    billingPortalFactory: async () => "https://billing.stripe.com/session/test_portal",
-  });
-
-  const { verifyBody } = await signInWithDevice(app, sent, "paid@example.com");
+test("paid users receive a manage-subscription billing action backed by the portal", async t => {
+  const store = d1Store(t);
+  const sessionToken = await verifiedSession(store, "paid@example.com");
+  const entry = await store.createBillingEntry("paid@example.com");
+  const now = store.now();
+  const { id, account_id } = store.sql.prepare(`UPDATE checkouts SET state = 'paid', plan = 'monthly',
+    reservation_expires_at = ?, stripe_price_id = 'price_monthly', currency = 'usd', subtotal_cents = 199,
+    total_cents = 199, paid_at = ?, stripe_session_id = 'cs_paid' WHERE handoff_token_hash = ?
+    RETURNING id, account_id`).get(now, now, await digest(entry));
+  store.sql.prepare(`INSERT INTO subscriptions
+    (stripe_subscription_id, account_id, checkout_id, stripe_customer_id, stripe_price_id, plan, status, period_ends_at, updated_at)
+    VALUES ('sub_paid', ?, ?, 'cus_paid_123', 'price_monthly', 'monthly', 'active', ?, ?)`)
+    .run(account_id, id, now + 86400_000, now);
+  const app = createApp(store, { billingPortalFactory: async () => "https://billing.stripe.com/session/test_portal" });
   const response = await app(new Request("https://example.com/billing/entry", {
     method: "GET",
-    headers: { authorization: `Bearer ${verifyBody.sessionToken}` },
+    headers: { authorization: `Bearer ${sessionToken}` },
   }));
 
   assert.equal(response.status, 200);
@@ -422,8 +416,8 @@ test("paid users receive a manage-subscription billing action backed by the port
   assert.equal(body.url, "https://billing.stripe.com/session/test_portal");
 });
 
-test("stripe webhook rejects invalid signatures when secret is configured", async () => {
-  const store = new InMemoryEntitlementStore();
+test("stripe webhook rejects invalid signatures when secret is configured", async t => {
+  const store = d1Store(t);
   const app = createApp(store, { stripeWebhookSecret: "whsec_test" });
 
   const response = await app(
@@ -439,73 +433,10 @@ test("stripe webhook rejects invalid signatures when secret is configured", asyn
   assert.equal(body.error, "invalid stripe signature");
 });
 
-test("stripe webhook accepts valid signatures and updates entitlement", async () => {
-  const fixedNow = Date.now();
-  const store = new InMemoryEntitlementStore(() => fixedNow);
-  const webhookSecret = "whsec_test_valid";
-  const { app, sent } = createEmailSignInApp(store, {
-    stripeWebhookSecret: webhookSecret,
-    stripePriceYearly: "price_legacy_year",
-    now: () => fixedNow,
-  });
-
-  const { verifyBody } = await signInWithDevice(app, sent, "sig@example.com");
-
-  const nowUnix = Math.floor(fixedNow / 1000);
-  const payload = JSON.stringify({
-    type: "customer.subscription.updated",
-    data: {
-      object: {
-        metadata: { email: "sig@example.com" },
-        customer: "cus_123",
-        status: "active",
-        items: {
-          data: [
-            {
-              price: {
-                id: "price_legacy_year",
-                recurring: {
-                  interval: "year",
-                },
-              },
-            },
-          ],
-        },
-        current_period_end: nowUnix + 30 * 24 * 60 * 60,
-      },
-    },
-  });
-
-  const signature = await stripeSignature(webhookSecret, nowUnix, payload);
-  const webhookResponse = await app(
-    new Request("https://example.com/webhooks/stripe", {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "stripe-signature": `t=${nowUnix},v1=${signature}`,
-      },
-      body: payload,
-    }),
-  );
-  assert.equal(webhookResponse.status, 200);
-
-  const entitlementResponse = await app(
-    new Request("https://example.com/entitlements/current", {
-      method: "GET",
-      headers: { authorization: `Bearer ${verifyBody.sessionToken}` },
-    }),
-  );
-  const entitlement = await entitlementResponse.json();
-
-  assert.equal(entitlement.isActive, true);
-  assert.equal(entitlement.plan, "yearly");
-  assert.ok(entitlement.validUntil);
-});
-
-test("the D1 baseline contains exactly the nine app tables and no rows", t => {
+test("the D1 schema contains the application and operation tables and no rows", t => {
   const { sql } = database(t);
-  const tables = ["accounts", "challenges", "checkouts", "downloads", "incidents", "installations", "limits", "sessions", "subscriptions"];
-  assert.deepEqual(sql.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all().map(row => row.name), tables);
+  const tables = ["accounts", "admin_audit_log", "challenges", "checkouts", "downloads", "incidents", "installations", "limits", "sessions", "stripe_events", "subscriptions"];
+  assert.deepEqual(sql.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => row.name), tables);
   for (const table of tables) assert.equal(sql.prepare(`SELECT count(*) AS count FROM ${table}`).get().count, 0);
   assert.deepEqual(sql.prepare("PRAGMA foreign_key_check").all(), []);
 });
@@ -526,12 +457,12 @@ test("sign-out revokes only that app session and can be retried", async t => {
   assert.equal(sql.prepare("SELECT count(*) AS n FROM sessions").get().n, 1);
 });
 
-test("device sign-in requires both email approval and the original device verifier; trial lasts exactly 15 days", async () => {
+test("device sign-in requires both email approval and the original device verifier; trial lasts exactly 15 days", async t => {
   const { digest } = await import("../src/device-login.js");
   let now = Date.UTC(2026, 8, 1);
   const start = now;
   const requests = [];
-  const app = createApp(new InMemoryEntitlementStore(() => now), {
+  const app = createApp(d1Store(t, () => now), {
     now: () => now,
     emailSender: async message => { requests.push(message); },
   });
@@ -570,37 +501,8 @@ test("device sign-in requires both email approval and the original device verifi
   assert.equal((await trial(later)).trialEndsAt, new Date(expires).toISOString());
 });
 
-test("a signed cancellation ends paid access after the free trial", async () => {
-  let now = Date.UTC(2026, 8, 1);
-  const secret = "test-fixture-secret";
-  const store = new InMemoryEntitlementStore(() => now);
-  const { app, sent } = createEmailSignInApp(store, { stripeWebhookSecret: secret, now: () => now,
-    stripePriceMonthly: "price_fixture", stripePriceYearly: "price_fixture_annual" });
-  const email = "subscriber@example.test";
-  const { verifyBody } = await signInWithDevice(app, sent, email);
-  now += 31 * 24 * 60 * 60_000;
-  const check = () => app(new Request("https://example.com/entitlements/current",
-    { headers: { authorization: "Bearer " + verifyBody.sessionToken } })).then(r => r.json());
-  const emit = async (type, status, price = "price_fixture") => {
-    const stamp = Math.floor(now / 1000);
-    const payload = JSON.stringify({ type, data: { object: { status, customer: "cus_fixture",
-      metadata: { email }, items: { data: [{ current_period_end: stamp + 3600,
-        price: { id: price, recurring: { interval: "month" } } }] } } } });
-    const signature = await stripeSignature(secret, stamp, payload);
-    return app(new Request("https://example.com/webhooks/stripe",
-      { method: "POST", headers: { "stripe-signature": `t=${stamp},v1=${signature}` }, body: payload }));
-  };
-  assert.equal((await check()).isActive, false);
-  assert.equal((await emit("customer.subscription.created", "active", "price_unrelated")).status, 200);
-  assert.equal((await check()).isActive, false);
-  assert.equal((await emit("customer.subscription.created", "active")).status, 200);
-  assert.equal((await check()).isActive, true);
-  assert.equal((await emit("customer.subscription.deleted", "canceled")).status, 200);
-  assert.equal((await check()).isActive, false);
-});
-
-test("webhook fails closed when its Stripe signing secret has not been configured", async () => {
-  const app = createApp(new InMemoryEntitlementStore());
+test("webhook fails closed when its Stripe signing secret has not been configured", async t => {
+  const app = createApp(d1Store(t));
   const response = await app(new Request("https://example.com/webhooks/stripe", {
     method: "POST", body: JSON.stringify({ type: "customer.subscription.updated" }),
   }));
@@ -649,11 +551,11 @@ test("D1 SQL atomically exchanges approved challenges and preserves the original
   assert.notEqual(sql.prepare("SELECT token_hash FROM sessions LIMIT 1").get().token_hash, winningToken);
 });
 
-test("device verification and billing pages render branded CSP-safe HTML documents", async () => {
+test("device verification and billing pages render branded CSP-safe HTML documents", async t => {
   const { digest } = await import("../src/device-login.js");
   let now = Date.UTC(2026, 11, 7);
   const requests = [];
-  const store = new InMemoryEntitlementStore(() => now);
+  const store = d1Store(t, () => now);
   const app = createApp(store, {
     now: () => now,
     apiBasePath: "/api",
@@ -764,6 +666,7 @@ test("device verification and billing pages render branded CSP-safe HTML documen
   assert.match(failureBody, /<span class="eyebrow">Account &amp; billing<\/span>/);
   assert.match(failureBody, /href="office-resume:\/\/account\/complete\?action=billingRefresh">Open Office Resume<\/a>/);
 
+  await verifiedSession(store, "brand@example.test");
   const entry = await store.createBillingEntry("brand@example.test");
   await assertBrandedHTML(
     await app(new Request(`https://officeresume.com/billing/pricing?entry=${entry}`)),

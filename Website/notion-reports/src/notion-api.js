@@ -11,8 +11,9 @@ export class NotionError extends Error {
   }
 }
 
-export function notionClient(token, fetchImpl, now, deadline) {
-  return async (method, path, body) => {
+export function notionClient(token, fetchImpl, now, deadline, budget = 0) {
+  const end = now() + budget;
+  return async function request(method, path, body, retry = true) {
     const response = await fetchImpl(NOTION_ORIGIN + path, {
       method,
       redirect: "manual",
@@ -26,9 +27,15 @@ export function notionClient(token, fetchImpl, now, deadline) {
       const limited = response.status === 429 || response.status === 529;
       const received = now();
       const due = received + seconds * 1000;
-      throw new NotionError(response.status, limited
+      const retryAt = limited
         ? (Number.isSafeInteger(due) ? Math.max(received + 1000, due) : received + RETRY_MILLIS)
-        : null);
+        : null;
+      // Only retry when the response includes a rate-limit wait and the run has time left.
+      if (retry && retryAt !== null && retryAt + 12_000 < end && !deadline.aborted) {
+        await new Promise(resolve => setTimeout(resolve, retryAt - received));
+        return request(method, path, body, false);
+      }
+      throw new NotionError(response.status, retryAt);
     }
     return response.json();
   };

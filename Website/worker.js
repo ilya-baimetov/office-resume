@@ -5,6 +5,7 @@ import { REPORTING_PATH, serveReporting } from "./src/reporting.js";
 import { publishReportingChange, trackReportingWrites } from "./src/reporting-events.js";
 import { expireIncidentLogs } from "./src/incidents.js";
 import { logFailure } from "./src/operations.js";
+import { claimLimit } from "./src/request-limits.js";
 
 const API_PREFIX = "/api";
 
@@ -25,6 +26,16 @@ async function purgeExpired(db, now) {
   ]);
 }
 
+async function publishDownloadChange(env, tables) {
+  try {
+    if (await claimLimit(env.ENTITLEMENTS_DB, "job:download-reporting-push", Date.now(), 1, 60_000)) {
+      await publishReportingChange(env, tables);
+    }
+  } catch (error) {
+    logFailure("reporting.download_cooldown", error);
+  }
+}
+
 export default {
   async scheduled(_controller, env) {
     if (!env.ENTITLEMENTS_DB) return;
@@ -32,7 +43,7 @@ export default {
     const db = changes?.db ?? env.ENTITLEMENTS_DB;
     const now = Date.now();
     const jobs = [
-      ["temporary row cleanup", () => purgeExpired(db, now)],
+      ["temporary row cleanup", () => purgeExpired(env.ENTITLEMENTS_DB, now)],
       ["incident log expiration", () => expireIncidentLogs(db, now)],
     ];
     if (env.STAGING_DB) {
@@ -77,7 +88,8 @@ export default {
         return new Response("Account service unavailable.", { status: 503, headers: { "cache-control": "no-store" } });
       } finally {
         if (changes?.tables.size) {
-          const send = publishReportingChange(env, changes.tables);
+          const send = source || url.pathname === "/api/downloads/installed"
+            ? publishDownloadChange(env, changes.tables) : publishReportingChange(env, changes.tables);
           if (context?.waitUntil) context.waitUntil(send);
           else await send;
         }

@@ -53,7 +53,7 @@ async function fixture(t) {
         id, created: now / 1000, url: "https://checkout.stripe.com/" + id, amount_total: opts.wrongTotal ? 5000 : cents,
         amount_subtotal: amounts[plan][0], currency: "usd", metadata, status: "open",
         payment_status: "unpaid", mode: f.get("mode"), client_reference_id: f.get("client_reference_id"),
-        customer_email: f.get("customer_email"), cancel_url: f.get("cancel_url"),
+        customer: f.get("customer") ?? "cus_fixture", customer_email: f.get("customer_email"), cancel_url: f.get("cancel_url"),
         payment_intent: plan === "lifetime" ? "pi_" + id : null,
         line_items: { data: [{ price: { id: price }, quantity: 1 }] },
         subscription: plan === "lifetime" ? null : { id: "sub_" + id, status: "active", metadata,
@@ -87,8 +87,8 @@ async function fixture(t) {
   const call = (path, init) => app(new Request(origin + path, init));
   const open = async (email, plan, intro = true) => call("/billing/checkout", { method: "POST",
     body: new URLSearchParams({ entry: await createEntry(email), plan, ...(intro ? { offer: "intro" } : {}), email: "unverified@example.test" }) });
-  const event = (type, object, created = now / 1000) => {
-    const body = JSON.stringify({ type, created, data: { object } });
+  const event = (type, object, created = now / 1000, id) => {
+    const body = JSON.stringify({ id, type, created, data: { object } });
     const ts = Math.floor(now / 1000);
     const sig = createHmac("sha256", env.STRIPE_WEBHOOK_SECRET).update(ts + "." + body).digest("hex");
     return call("/webhooks/stripe", { method: "POST", headers: { "stripe-signature": `t=${ts},v1=${sig}` }, body });
@@ -547,4 +547,29 @@ test("a refund for an owned payment retries when Stripe sends it before checkout
   assert.equal((await f.complete(session)).status, 200);
   assert.equal((await f.event("charge.refunded", refund)).status, 200);
   assert.equal((await f.access("early-refund@example.test")).plan, "trial");
+});
+
+
+test("a retried signed webhook is recorded once and a returning buyer reuses the account customer", async t => {
+  const f = await fixture(t);
+  const email = "customer-reuse@example.test";
+  const response = await f.open(email, "monthly", false);
+  assert.equal(response.status, 303);
+  const initial = [...f.sessions.values()].at(-1);
+  assert.equal(initial.customer_email, email);
+  f.markPaid(initial);
+  assert.equal((await f.event("checkout.session.completed", initial, initial.created, "evt_paid_once")).status, 200);
+  assert.equal((await f.event("checkout.session.completed", initial, initial.created, "evt_paid_once")).status, 200);
+  const ledger = f.sql.prepare("SELECT attempts, completed_at FROM stripe_events WHERE id = 'evt_paid_once'").get();
+  assert.equal(ledger.attempts, 1);
+  assert.ok(ledger.completed_at);
+  initial.subscription.status = "canceled";
+  const row = f.sql.prepare("SELECT account_id, id FROM checkouts WHERE stripe_session_id = ?").get(initial.id);
+  assert.equal(await f.recovery.recheckSubscription("unrelated", row.id), false);
+  assert.equal(await f.recovery.recheckSubscription(row.account_id, row.id), true);
+  assert.equal(f.sql.prepare("SELECT status FROM subscriptions").get().status, "canceled");
+  assert.equal((await f.open(email, "lifetime", false)).status, 303);
+  const returning = [...f.sessions.values()].at(-1);
+  assert.equal(returning.customer_email, null);
+  assert.equal(returning.customer, "cus_fixture");
 });

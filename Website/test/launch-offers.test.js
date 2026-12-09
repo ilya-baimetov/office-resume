@@ -61,7 +61,8 @@ function createHarness(fetchImpl, elements = {}) {
     },
   };
 
-  vm.runInNewContext(script, { document, window, fetch: fetchImpl });
+  let now = 0;
+  vm.runInNewContext(script, { document, window, fetch: fetchImpl, Date: { now: () => now } });
 
   return {
     cards: Object.fromEntries(cards.map((c) => [c.dataset.plan, c])),
@@ -72,7 +73,8 @@ function createHarness(fetchImpl, elements = {}) {
     triggerPageshow: async () => {
       await windowListeners.get("pageshow")();
     },
-    triggerVisibility: async () => {
+    triggerVisibility: async (advance = 30_000) => {
+      now += advance;
       docListeners.get("visibilitychange")();
       await new Promise((resolve) => setImmediate(resolve));
     },
@@ -151,27 +153,24 @@ test("index.html defaults fail closed and launch-offers.js wires all dynamic hoo
   assert.equal(h.cards.yearly.standard.hidden, false);
 });
 
-test("refreshLaunchOffers ignores stale out-of-order responses", async () => {
+test("offer refreshes coalesce while loading and wait for the cache window", async () => {
   const resolvers = [];
-  const h = createHarness(() => new Promise((resolve) => {
-    resolvers.push(resolve);
-  }));
-
+  const h = createHarness(() => new Promise(resolve => resolvers.push(resolve)));
   const first = h.triggerPageshow();
-  const second = h.triggerVisibility();
-  assert.equal(resolvers.length, 2);
+  await h.triggerVisibility(0);
+  assert.equal(resolvers.length, 1);
 
-  // Newer request finishes first with sold-out offers
-  resolvers[1](Response.json({ offers: { monthly: { remaining: 0 }, yearly: { remaining: 0 }, lifetime: { remaining: 0 } } }));
-  await second;
-  assert.equal(h.heroCTA.textContent, "See pricing — $19.99/year");
-
-  // Older stale request finishes second with old available offers; must be ignored
   resolvers[0](Response.json({ offers: { monthly: { remaining: 50 }, yearly: { remaining: 50 }, lifetime: { remaining: 50 } } }));
   await first;
+  await h.triggerVisibility(29_999);
+  assert.equal(resolvers.length, 1);
+  assert.equal(h.annualBadge.textContent, "50% off yr 1");
+
+  const next = h.triggerVisibility(1);
+  assert.equal(resolvers.length, 2);
+  resolvers[1](Response.json({ offers: { monthly: { remaining: 0 }, yearly: { remaining: 0 }, lifetime: { remaining: 0 } } }));
+  await next;
   assert.equal(h.heroCTA.textContent, "See pricing — $19.99/year");
-  assert.equal(h.annualBadge.textContent, "Save 44%");
-  assert.equal(h.pricingEyebrow.textContent, "§04 / Pricing");
 });
 
 test("annual savings compare available prices and impossible counts stay unknown", async () => {

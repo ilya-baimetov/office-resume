@@ -1,6 +1,6 @@
 # Office Resume D1 schema
 
-[The baseline SQL](migrations/0001_office_resume.sql) creates the nine application tables below in an empty D1 database. The [deployment guide](README.md#clean-d1-cutover) covers seeding the owner and switching the Worker binding.
+[The baseline SQL](migrations/0001_office_resume.sql) creates the core application tables below in an empty D1 database. The [deployment guide](README.md#clean-d1-cutover) covers seeding the owner and switching the Worker binding.
 
 | Table | One row represents | Ownership and lifetime |
 |---|---|---|
@@ -16,6 +16,8 @@
 
 Application timestamps and durations use Unix epoch milliseconds, and price amounts use integer cents. Stripe identifiers and Notion page IDs identify objects in those systems. D1 foreign keys cover local relationships.
 
+The [billing and audit migration](migrations/0004_billing_and_audit.sql) adds two operational tables. `stripe_events` records delivery IDs, completion, and attempts without storing event payloads. `admin_audit_log` stores action outcomes and internal IDs without copying email addresses or diagnostic logs.
+
 ## Access and payment invariants
 
 - Sessions, billing records, and optional telemetry attribution use the account ID. An entitlement lookup reads the account and its billing records in one query.
@@ -23,4 +25,4 @@ Application timestamps and durations use Unix epoch milliseconds, and price amou
 - A draft checkout carries a short-lived token hash. Stripe metadata carries the durable checkout ID. Active reservations and paid introductory purchases count against the launch allocation. The Stripe coupon is checked again when starting an introductory checkout.
 - Stripe payment verification uses the stored currency, amounts, and price ID. A recurring receipt and its initial subscription state commit together. Subscription refreshes remain tied to the Stripe subscription ID when its price changes.
 - Checkout and subscription recovery use retry timestamps on the affected rows. A full lifetime refund or a lost dispute revokes online access and keeps the receipt.
-- Notion mirrors D1 and does not grant or revoke access. Sync markers live with their source rows.
+- D1 stores and enforces access. The Notion Free Users roster accepts explicit administrator grants and removals. The scheduled pull applies those changes to D1 and reconciles the read-only Records views. Only Free Users grant sync markers remain on accounts.

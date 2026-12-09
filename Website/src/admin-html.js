@@ -69,7 +69,7 @@ function utcTime(value) {
 }
 
 export function dashboard(data, escape) {
-  const { totals, rows, emails, email, state, query, page, hasNext, notice } = data;
+  const { totals, rows, emails, email, state, query, previous, next, notice } = data;
   const filterOptions = Object.entries(FILTER_LABELS).map(([value, label]) =>
     `<option value="${value}"${value === state ? " selected" : ""}>${label}</option>`).join("");
   const downloadRows = rows.map(row => `<tr><td><code>${escape(row.id)}</code></td><td>${row.source === "in_app" ? "In-app update" : "Website"}</td>
@@ -79,9 +79,9 @@ export function dashboard(data, escape) {
     <form method="post" action="/admin/complimentary"><input type="hidden" name="email" value="${escape(address)}">
     <button class="remove" name="action" value="remove" aria-label="Remove access for ${escape(address)}">Remove</button></form>
     </td></tr>`).join("");
-  const pageButton = (number, label) => `<form method="post" action="/admin/downloads">
+  const pageButton = (cursor, label) => `<form method="post" action="/admin/downloads">
     <input type="hidden" name="q" value="${escape(query)}"><input type="hidden" name="state" value="${state}">
-    <button name="page" value="${number}">${label}</button></form>`;
+    <button name="cursor" value="${escape(cursor)}">${label}</button></form>`;
   const message = Object.hasOwn(NOTICE_TEXT, notice) ? NOTICE_TEXT[notice] : "";
   return adminPage("Office Resume dashboard", `
     <header><div><h1>Office Resume dashboard</h1><p class="muted">${escape(email)}</p></div>
@@ -109,9 +109,9 @@ export function dashboard(data, escape) {
         <th scope="col">Activated</th><th scope="col">Verified email</th></tr></thead>
         <tbody>${downloadRows || '<tr><td colspan="6">No matching downloads.</td></tr>'}</tbody>
       </table></div>
-      ${page > 1 || hasNext ? `<div class="navigation">
-        ${page > 1 ? pageButton(page - 1, "Previous") : ""}<span>Page ${page}</span>
-        ${hasNext ? pageButton(page + 1, "Next") : ""}</div>` : ""}
+      ${previous || next ? `<div class="navigation">
+        ${previous ? pageButton(previous, "Previous") : ""}
+        ${next ? pageButton(next, "Next") : ""}</div>` : ""}
     </section>
     <section class="card" id="complimentary">
       <h2>Complimentary access</h2>
@@ -133,12 +133,13 @@ export function accountsPage({ account, email, notice }, escape) {
     `<li>Signed in ${utcTime(session.created_at)} · expires ${utcTime(session.expires_at)}</li>`).join("");
   const checkouts = account?.checkouts.map(checkout => `<tr>
     <td><code>${escape(checkout.id)}</code></td>
-    <td>${escape(checkout.license_revoked_at != null ? "Revoked" : checkout.state)}</td>
+    <td>${escape(checkout.plan ?? "—")}</td>
+    <td>${escape(checkout.license_revoked_at != null ? "Revoked" : checkout.subscription_status ?? checkout.state)}</td>
     <td>${utcTime(checkout.paid_at)}</td><td>${utcTime(checkout.updates_until)}</td>
     <td>${checkout.refunded_cents}¢${checkout.dispute_status ? " · " + escape(checkout.dispute_status) : ""}</td>
     <td><form method="post" action="/admin/accounts/recheck">
       <input type="hidden" name="account" value="${escape(account.id)}">
-      <button name="checkout" value="${escape(checkout.id)}">Recheck in Stripe</button>
+      <button name="checkout" value="${escape(checkout.id)}">${checkout.plan === "lifetime" ? "Recheck in Stripe" : "Recheck subscription in Stripe"}</button>
     </form></td></tr>`).join("");
   return adminPage("Account lookup", `<header><h1>Account lookup</h1><a href="/admin">Dashboard</a></header>
     <form class="actions card" method="post" action="/admin/accounts">
@@ -166,10 +167,10 @@ export function accountsPage({ account, email, notice }, escape) {
           <label><input type="checkbox" name="confirm" value="yes" required> Confirm sign-out on all Macs</label>
           <button class="remove">Sign out all Macs</button>
         </form>` : "<p>No active app sessions.</p>"}
-      <h3>Recent lifetime checkouts</h3>
-      ${checkouts ? `<div class="table-wrap"><table><thead><tr><th>Checkout</th><th>Status</th>
+      <h3>Recent Stripe checkouts</h3>
+      ${checkouts ? `<div class="table-wrap"><table><thead><tr><th>Checkout</th><th>Plan</th><th>Status</th>
         <th>Paid</th><th>Updates through</th><th>Refunds and disputes</th><th>Action</th>
-        </tr></thead><tbody>${checkouts}</tbody></table></div>` : "<p>No lifetime checkouts.</p>"}
+        </tr></thead><tbody>${checkouts}</tbody></table></div>` : "<p>No Stripe checkouts.</p>"}
     </section>` : ""}`, false);
 }
 
@@ -212,7 +213,7 @@ export function deletionPreviewPage(preview, escape) {
   </section>`, false);
 }
 
-export function incidentsPage({ rows, page, hasNext }, escape) {
+export function incidentsPage({ rows, previous, next }, escape) {
   const entries = rows.map(row => `<tr><td><a href="/admin/incidents/${escape(row.id)}"><code>${escape(row.id)}</code></a></td>
     <td>${utcTime(row.received_at)}</td><td>${escape(row.app_version)} (${escape(row.build ?? "—")})</td>
     <td>${escape(row.account_email ?? "Signed out")}</td><td>${row.resolved_at === null ? "Open" : "Resolved"}</td></tr>`).join("");
@@ -222,8 +223,8 @@ export function incidentsPage({ rows, page, hasNext }, escape) {
     <th scope="col">Verified account</th><th scope="col">Status</th></tr></thead>
     <tbody>${entries || '<tr><td colspan="5">No reports yet.</td></tr>'}</tbody></table></div>
     <nav class="navigation" aria-label="Incident pages">
-    ${page > 1 ? `<a href="/admin/incidents?page=${page - 1}">Previous</a>` : ""}
-    ${hasNext ? `<a href="/admin/incidents?page=${page + 1}">Next</a>` : ""}</nav></section>`, false);
+    ${previous ? `<a href="/admin/incidents?cursor=${encodeURIComponent(previous)}">Previous</a>` : ""}
+    ${next ? `<a href="/admin/incidents?cursor=${encodeURIComponent(next)}">Next</a>` : ""}</nav></section>`, false);
 }
 
 export function incidentPage(row, escape) {
@@ -237,7 +238,7 @@ export function incidentPage(row, escape) {
     ${row.resolved_at === null ? `<form method="post" action="${path}/resolve"><button>Mark resolved</button></form>` : ""}`);
 }
 
-export function installationsPage({ total, rows, query, page, hasNext }, escape) {
+export function installationsPage({ total, rows, query, previous, next }, escape) {
   const items = rows.map(row => `<tr><td>${escape(row.email)}</td><td>${escape(row.build)}</td>
     <td>${utcTime(row.recorded_at)}</td><td><code>${escape(row.installation_id)}</code></td></tr>`).join("");
   return adminPage("Version installs", `
@@ -253,9 +254,9 @@ export function installationsPage({ total, rows, query, page, hasNext }, escape)
         <th scope="col">Recorded (UTC)</th><th scope="col">Installation ID</th></tr></thead>
         <tbody>${items || '<tr><td colspan="4">No matching installs.</td></tr>'}</tbody>
       </table></div>
-      ${page > 1 || hasNext ? `<form class="navigation" method="post">
+      ${previous || next ? `<form class="navigation" method="post">
         <input type="hidden" name="q" value="${escape(query)}">
-        ${page > 1 ? `<button name="page" value="${page - 1}">Previous</button>` : ""}<span>Page ${page}</span>
-        ${hasNext ? `<button name="page" value="${page + 1}">Next</button>` : ""}</form>` : ""}
+        ${previous ? `<button name="cursor" value="${escape(previous)}">Previous</button>` : ""}
+        ${next ? `<button name="cursor" value="${escape(next)}">Next</button>` : ""}</form>` : ""}
     </section>`, false);
 }

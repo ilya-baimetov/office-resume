@@ -2,43 +2,25 @@ import { timingSafeEqual } from "node:crypto";
 import { Worker } from "@notionhq/workers";
 import * as Builder from "@notionhq/workers/builder";
 import * as Schema from "@notionhq/workers/schema";
-import { publishNotionReport } from "./notion-view.js";
+import { refresh } from "./refresh.js";
 
 const worker = new Worker();
 export default worker;
 
-async function refresh(): Promise<boolean> {
-  const origin = process.env.REPORTING_ORIGIN;
-  const token = process.env.REPORTING_READ_TOKEN;
-  if (!origin || !token || !process.env.REPORTING_NOTION_TOKEN) throw new Error("Reporting settings are incomplete");
+const dependencies: Record<string, string[]> = {
+  accounts: ["users", "downloads", "installs", "incidents", "metrics", "funnel"],
+  downloads: ["downloads", "users", "metrics", "funnel"],
+  installations: ["installs", "users", "metrics", "funnel"],
+  incidents: ["incidents"],
+  checkouts: ["users", "metrics", "funnel"],
+  subscriptions: ["users", "metrics", "funnel"],
+};
 
-  const endpoint = new URL("/api/reporting/snapshot", origin);
-  if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password) {
-    throw new Error("Reporting requires an HTTPS origin");
-  }
-  const headers = { Authorization: `Bearer ${token}` };
-  const snapshot = await fetch(endpoint, {
-    method: "POST", headers, redirect: "error", signal: AbortSignal.timeout(100_000),
-  });
-  if (snapshot.status === 409) return false;
-  if (!snapshot.ok) throw new Error(`Reporting snapshot failed with HTTP ${snapshot.status}`);
-  const lease = snapshot.headers.get("Reporting-Lease");
-  if (!lease) throw new Error("Reporting snapshot did not acquire the mirror lease");
-
-  try {
-    await publishNotionReport(await snapshot.json(), process.env as Record<string, string>);
-  } finally {
-    try {
-      const released = await fetch(endpoint, {
-        method: "DELETE", headers: { ...headers, "Reporting-Lease": lease },
-        redirect: "error", signal: AbortSignal.timeout(8000),
-      });
-      if (!released.ok) console.error("Reporting lease release failed", released.status);
-    } catch {
-      console.error("Reporting lease release failed");
-    }
-  }
-  return true;
+function viewsForEvents(events: { body: Record<string, unknown> }[]): string[] | undefined {
+  const tables = events.flatMap(({ body }) => Array.isArray(body.tables) && body.tables.length ? body.tables : [null]);
+  if (!Array.isArray(tables) || !tables.length ||
+      tables.some(table => typeof table !== "string" || !Object.prototype.hasOwnProperty.call(dependencies, table))) return undefined;
+  return [...new Set<string>(tables.flatMap(table => dependencies[table]))];
 }
 
 worker.webhook("onRecordsChanged", {
@@ -60,7 +42,7 @@ worker.webhook("onRecordsChanged", {
     }
     return { status: 202 };
   },
-  execute: async () => { await refresh(); },
+  execute: async events => { await refresh(process.env, viewsForEvents(events)); },
 });
 
 // Notion schedules sync capabilities. A separate status row lets both the
@@ -78,7 +60,7 @@ worker.sync("pullOfficeResume", {
   mode: "incremental",
   execute: async () => {
     if (!process.env.REPORTING_READ_TOKEN || !process.env.REPORTING_NOTION_TOKEN) return { changes: [], hasMore: false };
-    const refreshed = await refresh();
+    const refreshed = await refresh(process.env);
     return {
       changes: refreshed ? [{
         type: "upsert" as const, key: "Office Resume",

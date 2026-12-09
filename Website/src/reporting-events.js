@@ -36,7 +36,12 @@ export function trackReportingWrites(db) {
   return {
     tables,
     db: {
-      prepare: sql => wrap(db.prepare(sql), sql.match(reportingWrite)?.[1].toLowerCase()),
+      prepare: sql => {
+        const table = sql.match(reportingWrite)?.[1].toLowerCase();
+        // Checkout inserts are private pricing handoffs. Their later state
+        // changes are what the reporting views use.
+        return wrap(db.prepare(sql), table === "checkouts" && /^\s*INSERT\b/i.test(sql) ? null : table);
+      },
       async batch(prepared) {
         const native = prepared.map(statement => statements.get(statement));
         const results = await db.batch(native.map(({ statement }) => statement));

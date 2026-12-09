@@ -12,7 +12,11 @@ async function upsertPage(notion, source, key, value, id, properties, lock = tru
     try {
       return await updatePage(notion, id, properties, lock);
     } catch (error) {
-      if (!(error instanceof NotionError) || error.status !== 404) throw error;
+      if (!(error instanceof NotionError) || ![400, 404].includes(error.status)) throw error;
+      if (error.status === 400) {
+        const page = await notion("GET", `/pages/${id}`);
+        if (!page.in_trash && !page.archived) throw error;
+      }
     }
   }
   const matches = await notion("POST", `/data_sources/${source}/query`, {
@@ -107,14 +111,17 @@ async function syncFreeUsers(db, notion, source, now, acceptAfter) {
     if (!row.notion_grant_page_id || row.notion_grant_version !== row.complimentary_version ||
         row.notion_grant_retry_at > now) continue;
     const page = pages.get(row.notion_grant_page_id);
-    if (page && row.complimentary_enabled && (page.is_locked || plain(page.properties?.Email?.title) !== row.email ||
-        plain(page.properties?.["Sync status"]?.rich_text) !== ACTIVE_GRANT)) {
-      actions++;
-      // Notion disables Move to Trash for locked rows. Keep the roster
-      // removable and repair an edited email from D1's canonical identity.
-      await updatePage(notion, page.id, { Email: title(row.email), "Sync status": { rich_text: [richText(ACTIVE_GRANT)] } }, false);
-    } else if (!page && row.complimentary_enabled) {
-      actions++;
+    const needsRepair = page && (page.is_locked || plain(page.properties?.Email?.title) !== row.email ||
+        plain(page.properties?.["Sync status"]?.rich_text) !== ACTIVE_GRANT);
+    if (!row.complimentary_enabled || (page && !needsRepair)) continue;
+    actions++;
+    await syncRows("free_users", [row], now, async () => {
+      if (needsRepair) {
+        // Notion disables Move to Trash for locked rows. Keep the roster
+        // removable and repair an edited email from D1's canonical identity.
+        await updatePage(notion, page.id, { Email: title(row.email), "Sync status": { rich_text: [richText(ACTIVE_GRANT)] } }, false);
+        return;
+      }
       let missing = null;
       try { missing = await notion("GET", `/pages/${row.notion_grant_page_id}`); }
       catch (error) {
@@ -124,15 +131,16 @@ async function syncFreeUsers(db, notion, source, now, acceptAfter) {
       if (!missing?.in_trash && !missing?.archived) {
         await db.prepare(`UPDATE accounts SET notion_grant_retry_at = ? WHERE id = ? AND complimentary_version = ?`)
           .bind(now + RETRY_MILLIS, row.id, row.complimentary_version).run();
-        continue;
+        return;
       }
       const removed = await db.prepare(`UPDATE accounts SET complimentary_enabled = 0,
         complimentary_version = complimentary_version + 1, notion_grant_version = complimentary_version + 1,
-        notion_user_synced_at = NULL, notion_user_retry_at = NULL, notion_grant_retry_at = NULL
+        notion_grant_retry_at = NULL
         WHERE id = ? AND complimentary_version = ? AND notion_grant_page_id = ? RETURNING id`)
         .bind(row.id, row.complimentary_version, row.notion_grant_page_id).first();
-      if (removed) logAdminAction("complimentary.remove", "notion", removed.id, "applied");
-    }
+      if (removed) await logAdminAction(db, "complimentary.remove", "notion", removed.id, "applied");
+    }, (failed, retryAt) => db.prepare(`UPDATE accounts SET notion_grant_retry_at = ?
+      WHERE id = ? AND complimentary_version = ?`).bind(retryAt, failed.id, failed.complimentary_version).run());
   }
 
   for (const page of pages.values()) {
@@ -146,15 +154,17 @@ async function syncFreeUsers(db, notion, source, now, acceptAfter) {
     actions++;
     // Remember the page in the same write as the grant. A failed Notion
     // acknowledgement can be retried without granting twice or changing trial dates.
-    const granted = await db.prepare(`INSERT INTO accounts
-      (email, created_at, complimentary_enabled, complimentary_version, notion_grant_page_id)
-      VALUES (?, ?, 1, 1, ?) ON CONFLICT(email) DO UPDATE SET
-        complimentary_enabled = 1, complimentary_version = accounts.complimentary_version + 1,
-        notion_grant_page_id = excluded.notion_grant_page_id, notion_grant_version = NULL,
-        notion_grant_retry_at = NULL, notion_user_synced_at = NULL, notion_user_retry_at = NULL
-      WHERE accounts.complimentary_enabled = 0 AND accounts.complimentary_version = ? RETURNING id`)
-      .bind(email, now, page.id, existing?.complimentary_version ?? 0).first();
-    if (granted) logAdminAction("complimentary.grant", "notion", granted.id, "applied");
+    await syncRows("free_users", [page], now, async () => {
+      const granted = await db.prepare(`INSERT INTO accounts
+        (email, created_at, complimentary_enabled, complimentary_version, notion_grant_page_id)
+        VALUES (?, ?, 1, 1, ?) ON CONFLICT(email) DO UPDATE SET
+          complimentary_enabled = 1, complimentary_version = accounts.complimentary_version + 1,
+          notion_grant_page_id = excluded.notion_grant_page_id, notion_grant_version = NULL,
+          notion_grant_retry_at = NULL
+        WHERE accounts.complimentary_enabled = 0 AND accounts.complimentary_version = ? RETURNING id`)
+        .bind(email, now, page.id, existing?.complimentary_version ?? 0).first();
+      if (granted) await logAdminAction(db, "complimentary.grant", "notion", granted.id, "applied");
+    }, async () => {});
   }
   await syncAccess(db, notion, source, now, true);
 }
@@ -213,11 +223,11 @@ export async function syncNotionGrants(env, { fetchImpl = fetch.bind(globalThis)
   else await syncAccess(db, notion, NOTION_FREE_USERS, stamp);
 }
 
-export async function readNotionReport(db, now, origin) {
-  const [users, downloads, installs, incidents, metrics, funnel] = await db.batch([
-    db.prepare(`WITH users AS (
+export async function readNotionReport(db, now, origin, views = null) {
+  const queries = {
+    users: () => db.prepare(`WITH users AS (
       SELECT id, email, email_verified_at, trial_ends_at, complimentary_enabled
-      FROM accounts WHERE email_verified_at IS NOT NULL OR complimentary_version > 0 OR notion_user_page_id IS NOT NULL
+      FROM accounts WHERE email_verified_at IS NOT NULL OR complimentary_version > 0
     )
   SELECT users.*, sub.plan AS subscription_plan,
     (SELECT MAX(updates_until) FROM checkouts WHERE account_id = users.id AND plan = 'lifetime'
@@ -234,13 +244,13 @@ export async function readNotionReport(db, now, origin) {
   FROM users LEFT JOIN subscriptions sub ON sub.stripe_subscription_id = (
     SELECT stripe_subscription_id FROM subscriptions WHERE account_id = users.id AND status IN ('active','trialing')
       AND period_ends_at > ? ORDER BY period_ends_at DESC LIMIT 1)`).bind(now),
-    db.prepare(`SELECT d.id, d.source, d.downloaded_at, d.installed_at, d.activated_at, a.email
+    downloads: () => db.prepare(`SELECT d.id, d.source, d.downloaded_at, d.installed_at, d.activated_at, a.email
       FROM downloads d LEFT JOIN accounts a ON a.id = d.account_id ORDER BY d.id`),
-    db.prepare(`SELECT i.installation_id, i.build, i.recorded_at, a.email
+    installs: () => db.prepare(`SELECT i.installation_id, i.build, i.recorded_at, a.email
       FROM installations i LEFT JOIN accounts a ON a.id = i.account_id ORDER BY i.installation_id, i.build`),
-    db.prepare(`SELECT i.id, i.received_at, a.email, i.app_version, i.build, i.resolved_at, i.log_json IS NOT NULL AS has_log
+    incidents: () => db.prepare(`SELECT i.id, i.received_at, a.email, i.app_version, i.build, i.resolved_at, i.log_json IS NOT NULL AS has_log
       FROM incidents i LEFT JOIN accounts a ON a.id = i.account_id ORDER BY i.id`),
-    db.prepare(`SELECT count(*) AS downloads, count(installed_at) AS installed, count(activated_at) AS activated,
+    metrics: () => db.prepare(`SELECT count(*) AS downloads, count(installed_at) AS installed, count(activated_at) AS activated,
     count(CASE WHEN source = 'website' THEN 1 END) AS website,
     count(CASE WHEN source = 'in_app' THEN 1 END) AS in_app,
     (SELECT count(*) FROM installations) AS builds,
@@ -249,10 +259,12 @@ export async function readNotionReport(db, now, origin) {
     (SELECT count(*) FROM checkouts WHERE intro_applied = 1 AND state = 'paid' AND plan = 'yearly') AS yearly,
     (SELECT count(*) FROM checkouts WHERE intro_applied = 1 AND state = 'paid' AND plan = 'lifetime') AS lifetime
     FROM downloads`),
-    weeklyFunnelQuery(db, now),
-  ]);
+    funnel: () => weeklyFunnelQuery(db, now),
+  };
+  const names = views ? [...views] : Object.keys(queries);
+  const results = await db.batch(names.map(name => queries[name]()));
   return {
-    version: 1, origin, generatedAt: now, metrics: metrics.results[0], funnel: funnel.results,
-    users: users.results, downloads: downloads.results, installs: installs.results, incidents: incidents.results,
+    version: 1, origin, generatedAt: now,
+    ...Object.fromEntries(names.map((name, index) => [name, name === "metrics" ? results[index].results[0] : results[index].results])),
   };
 }

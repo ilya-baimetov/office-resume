@@ -165,7 +165,13 @@ export class LaunchCheckouts {
         WHERE state = 'reserved' AND stripe_session_id IS NULL AND reconcile_after <= ?`).bind(now),
       this.db.prepare(`UPDATE OR IGNORE checkouts SET state = 'reserved', plan = ?2, intro_applied = ?3,
         stripe_price_id = ?4, stripe_coupon_id = ?5, currency = 'usd', subtotal_cents = ?6, total_cents = ?7,
-        reservation_expires_at = ?8, reconcile_after = ?9 + ?10
+        reservation_expires_at = ?8, reconcile_after = ?9 + ?10,
+        stripe_customer_id = COALESCE(
+          (SELECT c.stripe_customer_id FROM checkouts c WHERE c.account_id = checkouts.account_id
+            AND c.state = 'paid' AND c.stripe_customer_id IS NOT NULL ORDER BY c.paid_at DESC, c.id LIMIT 1),
+          (SELECT s.stripe_customer_id FROM subscriptions s WHERE s.account_id = checkouts.account_id
+            AND s.stripe_customer_id IS NOT NULL ORDER BY s.updated_at DESC, s.stripe_subscription_id LIMIT 1)
+        )
         WHERE id = ?1 AND state = 'draft' AND handoff_expires_at > ?9
           AND (?3 = 0 OR (SELECT count(*) FROM checkouts WHERE plan = ?2 AND intro_applied = 1 AND state IN (${INTRO_CHECKOUTS})) < ?11)
           AND NOT EXISTS (SELECT 1 FROM accounts WHERE id = checkouts.account_id AND complimentary_enabled = 1)
@@ -186,11 +192,16 @@ export class LaunchCheckouts {
   async createSession(row, successURL, cancelURL) {
     const mode = row.plan === "lifetime" ? "payment" : "subscription";
     const form = new URLSearchParams({
-      mode, success_url: successURL, cancel_url: cancelURL, customer_email: row.email, client_reference_id: row.account_id,
+      mode, success_url: successURL, cancel_url: cancelURL, client_reference_id: row.account_id,
       "payment_method_types[0]": "card", "line_items[0][price]": row.stripe_price_id, "line_items[0][quantity]": "1",
       "metadata[office_resume_checkout]": row.id, expires_at: String(row.reservation_expires_at / 1000),
       "adaptive_pricing[enabled]": "false",
     });
+    if (row.stripe_customer_id) form.set("customer", row.stripe_customer_id);
+    else {
+      form.set("customer_email", row.email);
+      if (mode === "payment") form.set("customer_creation", "always");
+    }
     const metadata = mode === "subscription" ? "subscription_data" : "payment_intent_data";
     form.set(`${metadata}[metadata][office_resume_checkout]`, row.id);
     if (row.stripe_coupon_id) form.set("discounts[0][coupon]", row.stripe_coupon_id);
@@ -304,6 +315,7 @@ export class LaunchCheckouts {
     const lifetime = row.plan === "lifetime";
     if (session.status !== "complete" || session.payment_status !== "paid" || session.id !== row.stripe_session_id ||
         session.metadata?.office_resume_checkout !== row.id || session.client_reference_id !== row.account_id ||
+        (row.stripe_customer_id && objectID(session.customer ?? session.subscription?.customer) !== row.stripe_customer_id) ||
         session.mode !== (lifetime ? "payment" : "subscription") || session.currency !== row.currency ||
         session.line_items?.has_more || session.line_items?.data?.length !== 1 || line?.quantity !== 1 ||
         line.price?.id !== row.stripe_price_id || session.amount_subtotal !== row.subtotal_cents || session.amount_total !== row.total_cents) {
@@ -328,18 +340,18 @@ export class LaunchCheckouts {
     }
     // Lifetime Checkout uses automatic card capture. The successful charge
     // anchors coverage even when Checkout or a webhook was created earlier or later.
-    return { id, chargeID: charge.id, paidAt, refunded: charge.amount_refunded, disputed: charge.disputed === true };
+    return { id, chargeID: charge.id, paidAt, refunded: charge.amount_refunded, disputed: charge.disputed === true, customerID: objectID(session.customer) };
   }
 
   saveLifetimePayment(row, payment, disputeStatus = null, repair = false) {
     return this.db.prepare(`UPDATE checkouts SET state = 'paid', paid_at = ?, updates_until = ?,
-      stripe_payment_intent_id = ?, refunded_cents = MAX(refunded_cents, ?),
+      stripe_payment_intent_id = ?, stripe_customer_id = COALESCE(?, stripe_customer_id), refunded_cents = MAX(refunded_cents, ?),
       dispute_status = CASE WHEN dispute_status = 'lost' THEN dispute_status ELSE COALESCE(?, dispute_status) END,
       license_revoked_at = CASE WHEN ? >= total_cents OR ? = 'lost'
         THEN COALESCE(license_revoked_at, ?) ELSE license_revoked_at END, reconcile_after = NULL
       WHERE id = ? AND account_id = ? AND stripe_session_id = ?
         AND (state IN (${OPEN_CHECKOUTS}) OR (? = 1 AND state = 'paid'))
-      RETURNING id`).bind(payment.paidAt, updateAnniversary(payment.paidAt), payment.id, payment.refunded,
+      RETURNING id`).bind(payment.paidAt, updateAnniversary(payment.paidAt), payment.id, payment.customerID, payment.refunded,
       disputeStatus, payment.refunded, disputeStatus, this.options.nowMillis(), row.id, row.account_id,
       row.stripe_session_id, Number(repair)).first();
   }
@@ -386,8 +398,8 @@ export class LaunchCheckouts {
         WHERE id = ?1 AND state IN (${OPEN_CHECKOUTS})`)
         .bind(row.id, sub.id, fields.customerID, fields.price, fields.plan, fields.status,
           fields.periodEnd, fields.trialEnd, this.options.nowMillis()),
-      this.db.prepare(`UPDATE checkouts SET state = 'paid', paid_at = ?, reconcile_after = NULL
-        WHERE id = ? AND state IN (${OPEN_CHECKOUTS})`).bind(paidAt, row.id),
+      this.db.prepare(`UPDATE checkouts SET state = 'paid', paid_at = ?, stripe_customer_id = COALESCE(?, stripe_customer_id), reconcile_after = NULL
+        WHERE id = ? AND state IN (${OPEN_CHECKOUTS})`).bind(paidAt, fields.customerID, row.id),
     ]);
   }
 
@@ -426,6 +438,20 @@ export class LaunchCheckouts {
       WHERE stripe_subscription_id = ? AND refresh_generation = ?`)
       .bind(fields.status, fields.plan, fields.customerID, fields.price, fields.periodEnd, fields.trialEnd,
         refreshedAt, nextSubscriptionRefresh(fields, refreshedAt), id, claim.refresh_generation).run();
+    return true;
+  }
+
+  async recheckSubscription(accountID, checkoutID) {
+    const row = await this.db.prepare(`SELECT s.stripe_subscription_id FROM subscriptions s
+      WHERE s.account_id = ? AND s.checkout_id = ?`).bind(accountID, checkoutID).first();
+    if (row) return this.refreshSubscription(row.stripe_subscription_id);
+    const checkout = await this.db.prepare(`SELECT * FROM checkouts WHERE id = ? AND account_id = ?
+      AND plan IN ('monthly', 'yearly') AND stripe_session_id IS NOT NULL AND state IN (${OPEN_CHECKOUTS})`)
+      .bind(checkoutID, accountID).first();
+    if (!checkout) return false;
+    const session = await this.retrieveSession(checkout.stripe_session_id);
+    if (session.status !== "complete" || session.payment_status !== "paid") return false;
+    await this.recordPayment(checkout, session, session.created);
     return true;
   }
 
@@ -483,15 +509,4 @@ export class LaunchCheckouts {
       CASE WHEN ? = 'lost' THEN COALESCE(license_revoked_at, ?) ELSE license_revoked_at END WHERE id = ?`)
       .bind(dispute.status, dispute.status, this.options.nowMillis(), checkout.id).run();
   }
-}
-
-export function subscriptionFields(plan, price, sub) {
-  const item = sub.items?.data?.find(item => item.price?.id === price);
-  const end = item?.current_period_end ?? sub.current_period_end;
-  return {
-    status: sub.status ?? "inactive", plan,
-    validUntil: Number.isFinite(end) ? isoDate(end * 1000) : null,
-    trialEndsAt: sub.trial_end ? isoDate(sub.trial_end * 1000) : null,
-    customerID: objectID(sub.customer),
-  };
 }

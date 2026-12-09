@@ -1,4 +1,5 @@
-let latestOfferRequest = 0;
+let offerRequest;
+let lastOfferRequestAt = -Infinity;
 
 function parseRemaining(offers, plan) {
   const remaining = offers?.[plan]?.remaining;
@@ -6,20 +7,24 @@ function parseRemaining(offers, plan) {
   return { remaining, known, available: known && remaining > 0 };
 }
 
-async function refreshLaunchOffers() {
+function refreshLaunchOffers() {
+  if (offerRequest || Date.now() - lastOfferRequestAt < 30_000) return offerRequest;
+  lastOfferRequestAt = Date.now();
+  offerRequest = loadLaunchOffers().finally(() => { offerRequest = undefined; });
+  return offerRequest;
+}
+
+async function loadLaunchOffers() {
   const cards = document.querySelectorAll("[data-plan]");
   if (!cards.length) return;
 
-  const requestId = ++latestOfferRequest;
   let offers;
   try {
-    const response = await fetch("/api/billing/offers", { cache: "no-store" });
+    const response = await fetch("/api/billing/offers");
     if (response.ok) offers = (await response.json()).offers;
   } catch {
     // Checkout can still confirm the buyer's price if counts are unavailable.
   }
-
-  if (requestId !== latestOfferRequest) return;
 
   for (const card of cards) {
     const { remaining, known, available } = parseRemaining(offers, card.dataset.plan);

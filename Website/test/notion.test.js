@@ -3,6 +3,7 @@ import { database } from "../test-support/d1.js";
 import { expireIncidentLogs, LOG_RETENTION_AFTER_RESOLUTION } from "../src/incidents.js";
 import test from "node:test";
 import { readNotionReport, syncNotionGrants, weeklyLaunchFunnel } from "../src/notion.js";
+import { refresh } from "../notion-reports/src/refresh.js";
 import { publishNotionReport } from "../notion-reports/src/notion-view.js";
 import { serveReporting } from "../src/reporting.js";
 import { trackReportingWrites } from "../src/reporting-events.js";
@@ -191,7 +192,7 @@ test("Notion mirrors D1 records and applies only deliberate Free Users row addit
 
   time += 120_000;
   sql.prepare("UPDATE downloads SET activated_at = ? WHERE id = ?").run(time, "web-download");
-  sql.prepare("UPDATE incidents SET resolved_at = ?, log_expires_at = ?, notion_dirty = 1 WHERE id = ?")
+  sql.prepare("UPDATE incidents SET resolved_at = ?, log_expires_at = ? WHERE id = ?")
     .run(time, time + LOG_RETENTION_AFTER_RESOLUTION, incidentID);
   time += LOG_RETENTION_AFTER_RESOLUTION;
   await expireIncidentLogs(db, time);
@@ -279,4 +280,48 @@ test("the weekly funnel attributes trial and payment once to the original websit
   assert.deepEqual({ ...rows[0] }, { week, website: 4, installed: 2, trials: 0, paid: 0, updater: 1 });
   assert.deepEqual({ ...rows[1] }, { week: previous, website: 1, installed: 1, trials: 1, paid: 1, updater: 0 });
   assert.equal(rows[7].week, week - 49 * day);
+});
+
+
+test("an incident-only push reads and reconciles only the full incident view", async t => {
+  const { db } = database(t);
+  const env = { ENTITLEMENTS_DB: db, REPORTING_READ_TOKEN: "read-secret",
+    REPORTING_NOTION_TOKEN: "notion-secret", REPORTING_INCIDENTS: "incidents" };
+  const url = "https://officeresume.test/api/reporting/snapshot?views=incidents";
+  const request = new Request(url, { method: "POST", headers: { Authorization: "Bearer read-secret" } });
+  const response = await serveReporting(request, env);
+  const report = await response.json();
+  assert.deepEqual(Object.keys(report).sort(), ["generatedAt", "incidents", "origin", "version"]);
+  const seen = [];
+  const fetchImpl = async url => {
+    seen.push(new URL(url).pathname);
+    return Response.json({ results: [], has_more: false });
+  };
+  await publishNotionReport(report, env, { fetchImpl, views: ["incidents"] });
+  assert.deepEqual(seen, ["/v1/data_sources/incidents/query"]);
+});
+
+test("a broken Records database leaves subsequent views running without pruning the broken one", async () => {
+  const env = { REPORTING_NOTION_TOKEN: "notion-secret", REPORTING_DOWNLOADS: "downloads", REPORTING_INCIDENTS: "incidents" };
+  const seen = [];
+  const fetchImpl = async (url, init) => {
+    const path = new URL(url).pathname;
+    seen.push([init.method, path]);
+    return Response.json({ results: path.endsWith("/downloads/query") ? [{ id: "missing-key" }] : [], has_more: false });
+  };
+  await assert.rejects(publishNotionReport({ version: 1, downloads: [], incidents: [] }, env,
+    { fetchImpl, views: ["downloads", "incidents"] }), /Reporting views failed: downloads/);
+  assert.deepEqual(seen, [["POST", "/v1/data_sources/downloads/query"], ["POST", "/v1/data_sources/incidents/query"]]);
+});
+
+
+test("a busy reporting lease makes the consumer skip Notion and leave the active lease alone", async () => {
+  const env = { REPORTING_ORIGIN: "https://officeresume.test", REPORTING_READ_TOKEN: "read", REPORTING_NOTION_TOKEN: "notion" };
+  const requests = [];
+  const fetchImpl = async (url, init) => {
+    requests.push([url.origin, url.search, init.method]);
+    return new Response(null, { status: 409 });
+  };
+  assert.equal(await refresh(env, ["incidents"], fetchImpl), false);
+  assert.deepEqual(requests, [["https://officeresume.test", "?views=incidents", "POST"]]);
 });

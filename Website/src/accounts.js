@@ -6,7 +6,8 @@ export const accountConfirmation = `
   ON CONFLICT(email) DO UPDATE SET
     email_verified_at = COALESCE(accounts.email_verified_at, excluded.email_verified_at),
     trial_started_at = COALESCE(accounts.trial_started_at, excluded.trial_started_at),
-    trial_ends_at = COALESCE(accounts.trial_ends_at, excluded.trial_ends_at)`;
+    trial_ends_at = COALESCE(accounts.trial_ends_at, excluded.trial_ends_at)
+  WHERE accounts.email_verified_at IS NULL OR accounts.trial_started_at IS NULL OR accounts.trial_ends_at IS NULL`;
 
 export function isoDate(value) {
   return value == null ? null : new Date(value).toISOString();

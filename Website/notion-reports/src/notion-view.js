@@ -1,4 +1,4 @@
-import { notionClient, richText, title, date, plain, updatePage, RUN_MILLIS } from "./notion-api.js";
+import { notionClient, richText, title, date, plain, updatePage, NotionError, RUN_MILLIS } from "./notion-api.js";
 
 const linkedText = (content, url) => ({ rich_text: [{ type: "text", text: { content, link: { url } } }] });
 const METRICS = ["Downloads", "Version installs", "Free users", "Launch discounts", "Last synced"];
@@ -58,7 +58,7 @@ async function updateFunnel(notion, funnel, rows) {
   }
 }
 
-async function updateDashboard(notion, page, funnelPage, { metrics: snapshot, funnel, generatedAt: now }) {
+async function updateDashboard(notion, page, { metrics: snapshot, generatedAt: now }) {
   const blocks = await findDashboard(notion, page);
   const values = {
     Downloads: `${snapshot.downloads} total · ${snapshot.website} website · ${snapshot.in_app} in-app`,
@@ -72,8 +72,6 @@ async function updateDashboard(notion, page, funnelPage, { metrics: snapshot, fu
       await notion("PATCH", `/blocks/${id}`, { [type]: { rich_text: [richText(label, { bold: true }), richText(` · ${value}`)] } });
     }
   }
-  if (funnelPage) await updateFunnel(notion, funnelPage, funnel);
-
   const { id, type, content } = blocks["Last synced"];
   const cadence = 5 * 60_000;
   const utc = new Date(Math.floor(now / cadence) * cadence).toISOString().slice(0, 16).replace("T", " ");
@@ -184,16 +182,39 @@ async function reconcileRecords(notion, source, key, rows, format, report) {
   }
 }
 
-export async function publishNotionReport(report, env, { fetchImpl = fetch.bind(globalThis) } = {}) {
+/** @param {{fetchImpl?: typeof fetch, views?: string[]}} [options] */
+export async function publishNotionReport(report, env, options = {}) {
+  const { fetchImpl = fetch.bind(globalThis), views } = options;
   if (!env.REPORTING_NOTION_TOKEN) throw new Error("Notion reporting integration is not configured");
-  if (report?.version !== 1 || !report.metrics || !Array.isArray(report.funnel) ||
-      !reportTables.every(([name]) => Array.isArray(report[name]))) {
+  const selected = new Set(views ?? [...reportTables.map(([name]) => name), "metrics", "funnel"]);
+  const tables = reportTables.filter(([name]) => selected.has(name));
+  if (report?.version !== 1 || (selected.has("metrics") && !report.metrics) ||
+      (selected.has("funnel") && !Array.isArray(report.funnel)) ||
+      !tables.every(([name]) => Array.isArray(report[name]))) {
     throw new Error("Incomplete reporting snapshot");
   }
-  const notion = notionClient(env.REPORTING_NOTION_TOKEN, fetchImpl, Date.now, AbortSignal.timeout(RUN_MILLIS));
-  for (const [name, setting, key, format] of reportTables) {
-    if (!env[setting]) throw new Error(`Missing ${setting}`);
-    await reconcileRecords(notion, env[setting], key, report[name], format, report);
+  const deadline = AbortSignal.timeout(RUN_MILLIS);
+  const notion = notionClient(env.REPORTING_NOTION_TOKEN, fetchImpl, Date.now, deadline, RUN_MILLIS);
+  const failures = [];
+  async function update(name, apply) {
+    try {
+      await apply();
+    } catch (error) {
+      if (deadline.aborted || (error instanceof NotionError && error.retryAt !== null)) throw error;
+      failures.push(name);
+    }
   }
-  if (env.REPORTING_HOME_PAGE) await updateDashboard(notion, env.REPORTING_HOME_PAGE, env.REPORTING_FUNNEL_PAGE, report);
+  for (const [name, setting, key, format] of tables) {
+    await update(name, () => {
+      if (!env[setting]) throw new Error(`Missing ${setting}`);
+      return reconcileRecords(notion, env[setting], key, report[name], format, report);
+    });
+  }
+  if (selected.has("metrics") && env.REPORTING_HOME_PAGE) {
+    await update("dashboard", () => updateDashboard(notion, env.REPORTING_HOME_PAGE, report));
+  }
+  if (selected.has("funnel") && env.REPORTING_FUNNEL_PAGE) {
+    await update("funnel", () => updateFunnel(notion, env.REPORTING_FUNNEL_PAGE, report.funnel));
+  }
+  if (failures.length) throw new Error(`Reporting views failed: ${failures.join(", ")}`);
 }

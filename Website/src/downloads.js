@@ -1,3 +1,5 @@
+import { claimLimit, digest } from "./request-limits.js";
+
 export const downloadPath = "/downloads/Office-Resume.dmg";
 const updateArchive = /^\/updates\/OfficeResume-[0-9]+\.[0-9]+\.[0-9]+-[0-9]+\.zip$/;
 
@@ -29,9 +31,13 @@ export async function serveDownload(request, env, source, db = env.ENTITLEMENTS_
   if (!trackable || asset.status !== 200) return asset;
 
   try {
-    await db.prepare(
-      "INSERT INTO downloads (id, downloaded_at, source) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING",
-    ).bind(id, Date.now(), source).run();
+    const ip = request.headers.get("CF-Connecting-IP") ?? "local";
+    const now = Date.now();
+    if (await claimLimit(db, await digest("download-ip:" + ip), now, 30, 15 * 60_000)) {
+      await db.prepare(
+        "INSERT INTO downloads (id, downloaded_at, source) VALUES (?, ?, ?) ON CONFLICT(id) DO NOTHING",
+      ).bind(id, now, source).run();
+    }
   } catch {
     console.warn("Could not record an Office Resume download.");
   }

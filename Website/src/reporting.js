@@ -4,6 +4,7 @@ import { logFailure } from "./operations.js";
 export const REPORTING_PATH = "/api/reporting/snapshot";
 const LEASE = "job:reporting-mirror";
 const LEASE_MILLIS = 4 * 60_000;
+const VIEW_NAMES = new Set(["users", "downloads", "installs", "incidents", "metrics", "funnel"]);
 const headers = { "Cache-Control": "private, no-store" };
 
 async function authorized(request, expected) {
@@ -27,7 +28,13 @@ export async function serveReporting(request, env) {
     const lease = request.headers.get("Reporting-Lease");
     if (!lease || !/^\d{13}$/.test(lease)) return new Response(null, { status: 400, headers });
     try {
-      await release(db, Number(lease));
+      const retryAt = Number(request.headers.get("Reporting-Retry-At"));
+      if (Number.isSafeInteger(retryAt) && retryAt > now) {
+        await db.prepare("UPDATE limits SET expires_at = ? WHERE key = ? AND window_started_at = ?")
+          .bind(Math.min(retryAt, now + 10 * 60_000), LEASE, Number(lease)).run();
+      } else {
+        await release(db, Number(lease));
+      }
       return new Response(null, { status: 204, headers });
     } catch (error) {
       logFailure("reporting.release", error);
@@ -37,6 +44,9 @@ export async function serveReporting(request, env) {
   if (request.method !== "GET" && request.method !== "POST") {
     return new Response(null, { status: 405, headers: { ...headers, Allow: "GET, POST, DELETE" } });
   }
+  const requested = new URL(request.url).searchParams.get("views");
+  const views = requested === null ? null : new Set(requested.split(","));
+  if (views && [...views].some(name => !VIEW_NAMES.has(name))) return new Response(null, { status: 400, headers });
   const origin = env.SITE_ORIGIN ?? "https://officeresume.com";
   let locked = false;
   try {
@@ -51,12 +61,12 @@ export async function serveReporting(request, env) {
       if (!acquired) return new Response(null, { status: 409, headers });
       locked = true;
       try {
-        await syncNotionGrants(env);
+        if (!views) await syncNotionGrants(env);
       } catch (error) {
         logFailure("notion.grants", error);
       }
     }
-    const report = await readNotionReport(db, Date.now(), origin);
+    const report = await readNotionReport(db, Date.now(), origin, views);
     return Response.json(report, { headers: { ...headers, ...(locked && { "Reporting-Lease": String(now) }) } });
   } catch (error) {
     logFailure("reporting.snapshot", error);

@@ -1,3 +1,8 @@
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  X-Frame-Options: DENY
+
 /downloads/Office-Resume.dmg
   Content-Type: application/x-apple-diskimage
   Content-Disposition: attachment; filename="OfficeResume.dmg"
