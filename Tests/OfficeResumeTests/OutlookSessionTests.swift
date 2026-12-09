@@ -437,20 +437,24 @@ final class OutlookSessionTests: XCTestCase {
         XCTAssertFalse(published)
     }
 
-    func testQuitRechecksMembershipAfterDurableWriteBeforeTerminating() throws {
+    func testQuitRechecksMembershipAfterDurableWriteBeforeTerminating() async throws {
         let rows: [OutlookEntry] = [["kind": "mainWindow", "view": "mail view"]]
         var windows = [1], reads = 0
         let verifyBeforeTermination = try validateOutlookBeforeQuit(saved: rows, verifyMailbox: { _ in XCTFail() },
             inspectLive: { (rows, windows) }, currentWindows: { reads += 1; return windows },
             isDraftSaved: { _, _ in XCTFail(); return false }, recheckContents: { _, _ in },
             writeFinal: { _ in windows.append(2) })
-        XCTAssertThrowsError(try requestPlannedQuit(verify: verifyBeforeTermination,
-                                                   terminate: { XCTFail("Unexpected termination"); return true },
-                                                   startExitTimeout: { XCTFail("Unexpected timer") }))
+        var requests: [Bool] = []
+        let warnings = try await finishPlannedQuit(prepareForExit: verifyBeforeTermination) { force in
+            requests.append(force)
+            return true
+        }
+        XCTAssertEqual(requests, [false])
+        XCTAssertEqual(warnings.count, 1)
         XCTAssertEqual(reads, 2)
     }
 
-    func testQuitWithholdsTerminationWhenTheDraftChangesDuringTheWrite() throws {
+    func testQuitReportsDraftChangesDuringTheWriteButStillTerminates() async throws {
         let draft: OutlookEntry = ["kind": "draftText", "subject": "Draft", "bodyText": "original",
                                    "title": "Draft • Work", "accountLabel": "Work", "verifiedInDrafts": true]
         var body = "original"
@@ -459,16 +463,19 @@ final class OutlookSessionTests: XCTestCase {
             recheckContents: { entries, _ in
                 try verifyOutlookDraftUnchanged(entries[0], fields: ["subject": "Draft", "bodyText": body])
             }, writeFinal: { _ in body = "edited" })
-        XCTAssertThrowsError(try requestPlannedQuit(verify: verify, terminate: {
-            XCTFail("Changed draft must remain open"); return true
-        }, startExitTimeout: { XCTFail("Unexpected timer") }))
-
-        body = "original"
         var steps = [String]()
-        XCTAssertTrue(try requestPlannedQuit(verify: { try verify(); steps.append("verified") },
-                                            terminate: { steps.append("quit"); return true },
-                                            startExitTimeout: { steps.append("timer") }))
-        XCTAssertEqual(steps, ["verified", "quit", "timer"])
+        let warnings = try await finishPlannedQuit(prepareForExit: {
+            steps.append("verify")
+            try verify()
+        }, requestExit: { force in
+            XCTAssertFalse(force)
+            steps.append("quit")
+            return true
+        })
+        XCTAssertEqual(steps, ["verify", "quit"])
+        XCTAssertEqual(warnings.count, 1)
+        XCTAssertTrue(warnings[0].contains("draft changed"))
+
     }
 
     func testFolderInventoryUsesOnlyTypedMainWindowsAndPropagatesAnUnreadableView() throws {
@@ -737,7 +744,8 @@ final class OutlookSessionTests: XCTestCase {
             throw Failure("An unexpected Outlook item is open.")
         }
         let verify = try validateOutlookBeforeQuit(at: capture)
-        guard try requestPlannedQuit(verify: verify, terminate: { process.terminate() }, startExitTimeout: {}) else { throw Failure("Outlook declined to exit.") }
+        try verify()
+        guard process.terminate() else { throw Failure("Outlook declined to exit.") }
         for _ in 0..<100 where !process.isTerminated { try await Task.sleep(nanoseconds: 100_000_000) }
         guard process.isTerminated else { throw Failure("Outlook remained open.") }
         try await restoreOutlookSession(from: capture)

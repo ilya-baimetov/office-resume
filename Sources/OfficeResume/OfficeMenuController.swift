@@ -455,6 +455,9 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
             do {
                 _ = quit ? try await quitPlannedOffice(supportLog: supportLog) : try await resumePlannedOffice(supportLog: supportLog)
                 await supportLog.record(command, .finish, .succeeded, started: started)
+            } catch let warning as QuitRecoveryWarning {
+                issue = ("Office closed with recovery warnings", warning.details)
+                await supportLog.record(command, .finish, .succeeded, error: warning, started: started)
             } catch {
                 if quit { issue = ("Quit Office was incomplete", error.localizedDescription) }
                 else if let layout = error as? ResumeLayoutIssue {

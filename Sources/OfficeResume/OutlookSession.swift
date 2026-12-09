@@ -334,7 +334,7 @@ private func inspectOutlook(_ process: NSRunningApplication, file: URL, save: Bo
         }
     }
     if requireAllViews && matched.count != enriched.count {
-        throw Failure("An Outlook window closed during inventory.")
+        throw Failure("An Outlook inventory entry had no matching Accessibility window.")
     }
     if automatic {
         return enriched.enumerated().compactMap { index, entry in
@@ -349,9 +349,9 @@ private func inspectOutlook(_ process: NSRunningApplication, file: URL, save: Bo
         }
         return enriched + Array(repeating: ["kind": "unprotected"], count: unidentifiedViews)
     }
-    guard matched.count == enriched.count else { throw Failure("An Outlook window closed during inventory.") }
+    guard matched.count == enriched.count else { throw Failure("An Outlook inventory entry had no matching Accessibility window.") }
     guard enriched.allSatisfy({ ["mainWindow", "draft", "message", "draftText"].contains($0["kind"] as? String ?? "") })
-    else { throw Failure("An Outlook window could not be protected and remains open.") }
+    else { throw Failure("An Outlook window could not be verified for recovery.") }
     return enriched
 }
 
@@ -1225,7 +1225,7 @@ private func finishOutlookCapture(at file: URL, process: NSRunningApplication, s
     guard !process.isTerminated else { throw Failure("Outlook closed during capture.") }
     var entries = try inspectOutlook(process, file: file, save: true, initial: state)
     let navigation = DraftNavigation(process)
-    let skipped = try navigation.preservingSelection {
+    let skipped = try navigation.preservingSelection(bestEffortReturn: true) {
         try saveOutlookDrafts(&entries) { entry, dispatched in
             let view = try composeEntryWindow(entry, process)
             if !dispatched {
@@ -1240,7 +1240,7 @@ private func finishOutlookCapture(at file: URL, process: NSRunningApplication, s
     }
     let checkpoint: [String: Any] = ["version": 1, "windows": entries]
     try persist(JSONSerialization.data(withJSONObject: checkpoint, options: [.sortedKeys]), to: file)
-    if skipped > 0 || failedPopOuts > 0 { throw Failure("Outlook kept its windows open because some items could not be verified.") }
+    if skipped > 0 || failedPopOuts > 0 { throw Failure("Some Outlook items could not be verified for recovery.") }
 }
 
 private func comparableEntries(_ entries: [OutlookEntry]) throws -> [Data] {
@@ -1331,7 +1331,7 @@ func validateOutlookBeforeQuit(at file: URL) throws -> () throws -> Void {
             if !scriptableDrafts.isEmpty {
                 guard let fresh = try outlookScript("capture", file: file)["windows"] as? [OutlookEntry],
                       try comparableEntries(fresh.filter { $0["kind"] as? String == "draft" }) == comparableEntries(scriptableDrafts) else {
-                    throw Failure("An Outlook draft changed before quit. Outlook kept it open.")
+                    throw Failure("An Outlook draft changed after it was captured.")
                 }
             }
             for entry in entries {
@@ -1361,7 +1361,7 @@ func validateOutlookBeforeQuit(at file: URL) throws -> () throws -> Void {
 
 func verifyOutlookDraftUnchanged(_ entry: OutlookEntry, fields: [String: String]?) throws {
     guard let fields, sameCompose(entry, fields) else {
-        throw Failure("An Outlook draft changed before quit. Outlook kept it open.")
+        throw Failure("An Outlook draft changed after it was captured.")
     }
 }
 
@@ -1369,7 +1369,7 @@ func verifyOutlookDraftUnchanged(_ entry: OutlookEntry, fields: [String: String]
 // folder and title after mailbox verification has restored the user's selections.
 func finalOutlookEntries(saved: [OutlookEntry], live: [OutlookEntry]) throws -> [OutlookEntry] {
     guard try comparableEntries(live) == comparableEntries(saved) else {
-        throw Failure("The open Outlook windows or draft contents changed. Outlook kept them open.")
+        throw Failure("The Outlook windows or draft contents changed after capture.")
     }
     let current = live.filter { $0["kind"] as? String == "mainWindow" }
     for prior in saved where prior["folderPath"] is [String] {

@@ -91,11 +91,13 @@ struct PlannedSession: Codable {
     }
 }
 
+private struct OfficeSessionBusy: LocalizedError {
+    var errorDescription: String? { "Another Office session command is in progress." }
+}
+
 private func checkpointLock(_ root: URL) throws -> WordCommandLock {
     _ = try profileDestination(root.path)
-    guard let lock = try WordCommandLock(root) else {
-        throw Failure("Another Office session command is in progress.")
-    }
+    guard let lock = try WordCommandLock(root) else { throw OfficeSessionBusy() }
     return lock
 }
 
@@ -273,42 +275,52 @@ private struct OfficeHostAdapter {
     }
 }
 
-private func quitCapturedHost(_ app: Office, entry: PlannedHost, root: URL, process: NSRunningApplication) async throws {
-    guard entry.matches(process) else { throw Failure("The application was restarted during capture. Its new windows were left open.") }
-    if process.isTerminated { return }
-    let verifyBeforeTermination = try await OfficeHostAdapter.forApp(app).closeBeforeQuit(entry.directory(app, in: root))
-    // Launch Services can briefly omit a live host while its last window closes.
-    // Keep checking the exact process captured before document close.
-    if process.isTerminated { return }
+private func quitCapturedHost(_ app: Office, entry: PlannedHost?, root: URL,
+                              process: NSRunningApplication) async throws -> [String] {
+    if let entry, !entry.matches(process) {
+        throw Failure("The application was restarted during capture. Its new windows were left open.")
+    }
+    if process.isTerminated { return [] }
     let exit = DispatchSource.makeProcessSource(identifier: process.processIdentifier, eventMask: .exit, queue: .global())
     let (events, completion) = AsyncStream<Bool>.makeStream()
     exit.setEventHandler { completion.yield(true) }
     exit.activate()
-    let timeout = DispatchWorkItem { completion.yield(false) }
-    defer { timeout.cancel(); exit.cancel(); completion.finish() }
-    if process.isTerminated { return }
-    guard try requestPlannedQuit(verify: verifyBeforeTermination, terminate: { process.terminate() },
-                                 startExitTimeout: {
-                                     DispatchQueue.global().asyncAfter(deadline: .now() + 10, execute: timeout)
-                                 }) else {
-        if process.isTerminated || (kill(process.processIdentifier, 0) != 0 && errno == ESRCH) { return }
-        throw Failure("The application declined to quit.")
+    defer { exit.cancel(); completion.finish() }
+    var pendingExit = events.makeAsyncIterator()
+
+    func hasExited() -> Bool {
+        process.isTerminated || (kill(process.processIdentifier, 0) != 0 && errno == ESRCH)
     }
-    for await exited in events {
-        if exited || process.isTerminated { return }
-        break
-    }
-    try Task.checkCancellation()
-    if process.isTerminated || (kill(process.processIdentifier, 0) != 0 && errno == ESRCH) { return }
-    throw Failure("The application is still open. Its checkpoint was retained.")
+
+    return try await finishPlannedQuit(prepareForExit: {
+        if let entry, !process.isTerminated {
+            let verify = try await OfficeHostAdapter.forApp(app).closeBeforeQuit(entry.directory(app, in: root))
+            try verify?()
+        }
+    }, requestExit: { force in
+        if process.isTerminated { return true }
+        guard force ? process.forceTerminate() : process.terminate() else { return hasExited() }
+        let timeout = DispatchWorkItem { completion.yield(false) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + (force ? 3 : 10), execute: timeout)
+        defer { timeout.cancel() }
+        return await pendingExit.next() == true || hasExited()
+    })
 }
 
-func requestPlannedQuit(verify: (() throws -> Void)?, terminate: () -> Bool, startExitTimeout: () -> Void) throws -> Bool {
-    try verify?()
+func finishPlannedQuit(prepareForExit: () async throws -> Void,
+                       requestExit: (_ forced: Bool) async -> Bool) async throws -> [String] {
+    var warnings: [String] = []
+    do { try await prepareForExit() }
+    catch is CancellationError { throw CancellationError() }
+    catch { warnings.append(error.localizedDescription) }
     try Task.checkCancellation()
-    guard terminate() else { return false }
-    startExitTimeout()
-    return true
+    if await requestExit(false) { return warnings }
+    try Task.checkCancellation()
+    let exited = await requestExit(true)
+    try Task.checkCancellation()
+    guard exited else { throw Failure("The application is still open after a force-quit request.") }
+    warnings.append("The application did not quit normally and was force quit. Recent edits may be missing.")
+    return warnings
 }
 
 enum HostOperation<T> {
@@ -405,36 +417,76 @@ func beginPreparedHostRecovery(_ app: Office, entry: PlannedHost, process: NSRun
     return try await OfficeHostAdapter.forApp(app).resume(process, launch, folder, entry, false, [], metrics)
 }
 
+struct QuitRecoveryWarning: LocalizedError {
+    let details: String
+    var errorDescription: String? { details }
+}
+
+struct OfficeQuitReport {
+    var warnings: [String] = []
+    var failures: [String] = []
+}
+
 func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.allCases, supportLog: SupportLog? = nil,
                        monitorDirectory: URL = officeSupportDirectory.appendingPathComponent("Monitor")) async throws -> String {
-    let lock = try checkpointLock(root)
+    let candidates = apps.compactMap { app in app.running.map { (app, $0) } }
+    guard !candidates.isEmpty else { return "Office is already closed" }
+
+    var preparationWarnings: [String] = []
+    let lock: WordCommandLock?
+    do { lock = try checkpointLock(root) }
+    catch let busy as OfficeSessionBusy { throw busy }
+    catch {
+        lock = nil
+        preparationWarnings.append("The recovery checkpoint location could not be accessed.")
+        await supportLog?.record(.quitOffice, .checkpoint, .failed, error: error)
+    }
     defer { withExtendedLifetime(lock) {} }
     var legacyWordLock: WordCommandLock?
-    if root == plannedSessionRoot && apps.contains(.word) &&
+    var preserveLegacyWord = false
+    if lock != nil, root == plannedSessionRoot && candidates.contains(where: { $0.0 == .word }) &&
        FileManager.default.fileExists(atPath: wordSessionRoot.appendingPathComponent("state.json").path) {
-        guard let wordLock = try WordCommandLock(wordSessionRoot) else {
-            throw Failure("Word recovery is in progress.")
-        }
-        legacyWordLock = wordLock
-        if try wordMonitorState(wordSessionRoot)?.pending == true {
-            throw Failure("Resume the pending Word session before quitting Word again.")
+        do {
+            guard let wordLock = try WordCommandLock(wordSessionRoot) else { throw Failure("Word recovery is in progress.") }
+            legacyWordLock = wordLock
+            preserveLegacyWord = try wordMonitorState(wordSessionRoot)?.pending == true
+        } catch {
+            preserveLegacyWord = true
+            preparationWarnings.append("Word: " + error.localizedDescription)
         }
     }
     defer { withExtendedLifetime(legacyWordLock) {} }
-    let previous = try PlannedSession.read(root)
-    let candidates = apps.compactMap { app in app.running.map { (app, $0) } }
-    guard !candidates.isEmpty else { return "Office is already closed" }
+    let previous: PlannedSession?
+    let canPublish: Bool
+    do {
+        previous = try lock == nil ? nil : PlannedSession.read(root)
+        canPublish = lock != nil
+    } catch {
+        previous = nil
+        canPublish = false
+        preparationWarnings.append("The existing recovery checkpoint could not be read and was preserved.")
+        await supportLog?.record(.quitOffice, .checkpoint, .failed, error: error)
+    }
     let generation = UUID()
     var saved = PlannedSession(version: 1, hosts: previous?.pendingHosts() ?? [:])
     saved.outstandingOutlook = previous?.outstandingOutlook
-    var ready: [Office] = []
-    var errors: [String] = []
+    var prepared: Set<Office> = []
     let processes = Dictionary(uniqueKeysWithValues: candidates)
     let previousHosts = saved.hosts
     let captureTopology = await MainActor.run { EditorDisplayTopology.current() }
     let preparationStarted = ContinuousClock.now
-    try await runHostOperations(candidates.map { $0.0 }, perform: { app in
+
+    func keep(_ entry: PlannedHost, for app: Office) {
+        if app == .outlook, let prior = previousHosts[app.rawValue], prior.generation != entry.generation {
+            saved.outstandingOutlook = (saved.outstandingOutlook ?? []) + [prior]
+        }
+        saved.hosts[app.rawValue] = entry
+    }
+
+    let captureApps = lock == nil ? [] : candidates.map { $0.0 }
+    try await runHostOperations(captureApps, perform: { app in
         guard let process = processes[app] else { throw Failure("The application closed before preparation.") }
+        if app == .word && preserveLegacyWord { throw Failure("The pending Word recovery checkpoint was preserved.") }
         return try await prepareHost(app, process: process, previous: previousHosts[app.rawValue],
                                      generation: generation, root: root, monitorDirectory: monitorDirectory)
     }) { app, outcome in
@@ -442,80 +494,89 @@ func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.a
         case .success(var entry):
             entry.capturedAt = Date()
             if app != .outlook { entry.displayTopology = captureTopology }
+            keep(entry, for: app)
+            prepared.insert(app)
             await supportLog?.record(.quitOffice, .prepare, .succeeded, app: app, started: preparationStarted)
-            if app == .outlook, let prior = previousHosts[app.rawValue], prior.generation != entry.generation {
-                saved.outstandingOutlook = (saved.outstandingOutlook ?? []) + [prior]
-            }
-            saved.hosts[app.rawValue] = entry
-            ready.append(app)
         case .failure(let error):
-            let stage = preparingFile(app, in: root)
-            if var staged = try interruptedHost(app, in: root), staged.matches(processes[app]) {
-                staged.quitIncomplete = true
-                try persist(JSONEncoder().encode(staged), to: stage)
-            }
-            if var entry = saved.hosts[app.rawValue], entry.matches(processes[app]) {
-                entry.quitIncomplete = true
-                var candidate = saved
-                candidate.hosts[app.rawValue] = entry
-                try saved.publish(candidate, to: root)
+            if error is CancellationError { throw error }
+            if var entry = (try? interruptedHost(app, in: root)) ?? previousHosts[app.rawValue],
+               entry.matches(processes[app]) {
+                entry.quitIncomplete = nil
+                entry.recoverWhenOpened = true
+                keep(entry, for: app)
             }
             await supportLog?.record(.quitOffice, .prepare, .failed, app: app, error: error, started: preparationStarted)
-            errors.append("\(app): \(error.localizedDescription)")
+            preparationWarnings.append("\(app.displayName): \(error.localizedDescription)")
         }
     }
-    // Publish before closing even a single host. A failed write leaves every host running.
-    errors += try await publishAndQuit(saved, ready: ready, root: root, supportLog: supportLog, previous: previous) { app, entry, root in
+    let report = try await publishAndQuit(saved, apps: candidates.map { $0.0 }, prepared: prepared,
+                                          root: root, supportLog: supportLog, previous: previous,
+                                          canPublish: canPublish) { app, entry, root in
         guard let process = processes[app] else { throw Failure("Missing captured process.") }
-        try await quitCapturedHost(app, entry: entry, root: root, process: process)
+        return try await quitCapturedHost(app, entry: entry, root: root, process: process)
     }
-    if !errors.isEmpty { throw Failure(errors.joined(separator: "\n")) }
+    let warnings = preparationWarnings + report.warnings
+    if !report.failures.isEmpty { throw Failure((report.failures + warnings).joined(separator: "\n")) }
+    if !warnings.isEmpty { throw QuitRecoveryWarning(details: warnings.joined(separator: "\n")) }
     return "Office session saved and closed"
 }
 
-func publishAndQuit(_ session: PlannedSession, ready: [Office], root: URL, supportLog: SupportLog? = nil,
-                    previous: PlannedSession? = nil,
-                    stop: @escaping (Office, PlannedHost, URL) async throws -> Void) async throws -> [String] {
-    guard !ready.isEmpty else { return [] }
-    do {
-        try session.write(root)
-        await supportLog?.record(.quitOffice, .checkpoint, .succeeded)
-    } catch {
-        await supportLog?.record(.quitOffice, .checkpoint, .failed, error: error)
-        throw error
-    }
-    var published = session
-    var failures: [String] = []
-    let closeStarted = ContinuousClock.now
-    try await runHostOperations(ready, perform: { app in
-        guard let entry = session.hosts[app.rawValue] else { throw Failure("Missing host checkpoint.") }
-        let stage = preparingFile(app, in: root)
-        if FileManager.default.fileExists(atPath: stage.path) {
-            let staged = try JSONDecoder().decode(PlannedHost.self, from: Data(contentsOf: stage))
-            guard staged.generation == entry.generation else { throw Failure("Another recovery checkpoint needs attention.") }
-            try FileManager.default.removeItem(at: stage)
+func publishAndQuit(_ session: PlannedSession, apps: [Office], prepared: Set<Office>, root: URL,
+                    supportLog: SupportLog? = nil, previous: PlannedSession? = nil, canPublish: Bool = true,
+                    stop: @escaping (Office, PlannedHost?, URL) async throws -> [String]) async throws -> OfficeQuitReport {
+    var report = OfficeQuitReport()
+    var published: PlannedSession?
+    if canPublish, !session.hosts.isEmpty {
+        do {
+            try session.write(root)
+            published = session
+            await supportLog?.record(.quitOffice, .checkpoint, .succeeded)
+        } catch {
+            report.warnings.append("The recovery checkpoint could not be published. Office was asked to quit anyway.")
+            await supportLog?.record(.quitOffice, .checkpoint, .failed, error: error)
         }
-        try await stop(app, entry, root)
-        return .finished(())
+    }
+    let checkpoint = published
+    let closeStarted = ContinuousClock.now
+    try await runHostOperations(apps, perform: { app in
+        var notes: [String] = []
+        var entry = checkpoint?.hosts[app.rawValue]
+        let stage = preparingFile(app, in: root)
+        if let generation = entry?.generation, FileManager.default.fileExists(atPath: stage.path) {
+            do {
+                let staged = try JSONDecoder().decode(PlannedHost.self, from: Data(contentsOf: stage))
+                guard staged.generation == generation else { throw Failure("Another recovery checkpoint was preserved.") }
+                try FileManager.default.removeItem(at: stage)
+            } catch {
+                entry = nil
+                notes.append(error.localizedDescription)
+            }
+        }
+        notes += try await stop(app, prepared.contains(app) ? entry : nil, root)
+        return .finished(notes)
     }) { app, outcome in
         switch outcome {
-        case .success:
-            if let older = previous?.hosts[app.rawValue], let replacement = session.hosts[app.rawValue] {
+        case .success(let notes):
+            if notes.isEmpty, prepared.contains(app), let older = previous?.hosts[app.rawValue],
+               let replacement = checkpoint?.hosts[app.rawValue] {
                 retireSupersededEditorInventory(app, previous: older, replacement: replacement, root: root)
             }
-            await supportLog?.record(.quitOffice, .close, .succeeded, app: app, started: closeStarted)
+            let warning = notes.isEmpty ? nil : QuitRecoveryWarning(details: notes.joined(separator: "\n"))
+            await supportLog?.record(.quitOffice, .close, .succeeded, app: app, error: warning, started: closeStarted)
+            report.warnings += notes.map { "\(app.displayName): \($0)" }
         case .failure(let error):
-            if var entry = published.hosts[app.rawValue] {
+            if error is CancellationError { throw error }
+            if var candidate = published, var entry = candidate.hosts[app.rawValue] {
                 entry.quitIncomplete = true
-                var candidate = published
                 candidate.hosts[app.rawValue] = entry
-                try published.publish(candidate, to: root)
+                do { try published?.publish(candidate, to: root) }
+                catch { report.warnings.append("\(app.displayName): The failed quit could not be recorded.") }
             }
             await supportLog?.record(.quitOffice, .close, .failed, app: app, error: error, started: closeStarted)
-            failures.append("\(app): \(error.localizedDescription)")
+            report.failures.append("\(app.displayName): \(error.localizedDescription)")
         }
     }
-    return failures
+    return report
 }
 
 struct ResumeLayoutIssue: LocalizedError {

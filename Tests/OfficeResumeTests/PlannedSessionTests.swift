@@ -87,11 +87,13 @@ final class PlannedSessionTests: XCTestCase {
         try FileManager.default.removeItem(at: unrelated)
         let old = PlannedSession(version: 1, hosts: [Office.word.rawValue: previous])
         try old.write(root)
-        let failures = try await publishAndQuit(candidate, ready: [.word], root: root, previous: old) { _, _, root in
+        let report = try await publishAndQuit(candidate, apps: [.word], prepared: [.word], root: root, previous: old) { _, _, root in
             XCTAssertEqual(try PlannedSession.read(root)?.hosts[Office.word.rawValue]?.generation, replacement.generation)
             XCTAssertTrue(FileManager.default.fileExists(atPath: older.path))
+            return []
         }
-        XCTAssertTrue(failures.isEmpty)
+        XCTAssertTrue(report.failures.isEmpty)
+        XCTAssertTrue(report.warnings.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: older.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: newer.path))
     }
@@ -169,7 +171,7 @@ final class PlannedSessionTests: XCTestCase {
         XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 3)
     }
 
-    func testPublicationFailureLeavesEveryHostOpenAndStagingIntact() async throws {
+    func testPublicationFailureQuitsWithoutClosingDocumentsFirstAndPreservesStaging() async throws {
         let host = PlannedHost(generation: UUID(), launch: Date(), pid: 1, windows: [])
         let state = PlannedSession(version: 1, hosts: [Office.word.rawValue: host, Office.excel.rawValue: host])
         let stage = preparingFile(.word, in: root)
@@ -177,14 +179,54 @@ final class PlannedSessionTests: XCTestCase {
         // A directory at the destination makes the atomic rename fail, even as a privileged user.
         try FileManager.default.createDirectory(at: root.appendingPathComponent("current.json"), withIntermediateDirectories: false)
         let stopped = RecordedHosts()
-        do {
-            _ = try await publishAndQuit(state, ready: [.word, .excel], root: root) { app, _, _ in await stopped.append(app) }
-            XCTFail("Publication should have failed")
-        } catch {
-            let calls = await stopped.apps
-            XCTAssertTrue(calls.isEmpty)
-            XCTAssertTrue(FileManager.default.fileExists(atPath: stage.path))
+        let report = try await publishAndQuit(state, apps: [.word, .excel], prepared: [.word, .excel], root: root) { app, entry, _ in
+            XCTAssertNil(entry)
+            await stopped.append(app)
+            return []
         }
+        let calls = await stopped.apps
+        XCTAssertEqual(Set(calls), [.word, .excel])
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertTrue(report.failures.isEmpty)
+        XCTAssertEqual(report.warnings.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stage.path))
+    }
+
+    func testFailedSaveStillRequestsNormalQuitAndRetriesWithForceOnlyIfNeeded() async throws {
+        var requests: [Bool] = []
+        let warnings = try await finishPlannedQuit(prepareForExit: { throw Failure("Could not verify draft") }) { force in
+            requests.append(force)
+            return force
+        }
+        XCTAssertEqual(requests, [false, true])
+        XCTAssertEqual(warnings.count, 2)
+        XCTAssertTrue(warnings[0].contains("Could not verify draft"))
+        XCTAssertTrue(warnings[1].contains("force quit"))
+
+        requests = []
+        let normalWarnings = try await finishPlannedQuit(prepareForExit: {}) { force in
+            requests.append(force)
+            return true
+        }
+        XCTAssertEqual(requests, [false])
+        XCTAssertTrue(normalWarnings.isEmpty)
+    }
+
+    func testHostWithoutPreparedCheckpointStillReceivesQuitAndKeepsOlderRecovery() async throws {
+        let earlier = PlannedHost(generation: UUID(), launch: Date(), pid: 1, windows: [])
+        let state = PlannedSession(version: 1, hosts: [Office.outlook.rawValue: earlier])
+        let apps: [Office] = [.word, .outlook]
+        let stopped = RecordedHosts()
+        let report = try await publishAndQuit(state, apps: apps, prepared: [], root: root) { app, entry, _ in
+            XCTAssertNil(entry)
+            await stopped.append(app)
+            return []
+        }
+        let calls = await stopped.apps
+        XCTAssertEqual(Set(calls), Set(apps))
+        XCTAssertEqual(calls.count, 2)
+        XCTAssertTrue(report.failures.isEmpty)
+        XCTAssertEqual(try PlannedSession.read(root)?.hosts[Office.outlook.rawValue]?.generation, earlier.generation)
     }
 
     func testBackgroundWorkOverlapsAndForegroundWaitsForCompletions() async throws {
@@ -246,21 +288,29 @@ final class PlannedSessionTests: XCTestCase {
         let other = PlannedHost(generation: UUID(), launch: Date(), pid: 2, windows: [])
         try JSONEncoder().encode(other).write(to: stage)
         let stopped = RecordedHosts()
-        let failures = try await publishAndQuit(state, ready: apps, root: root) { app, _, root in
+        let report = try await publishAndQuit(state, apps: apps, prepared: Set(apps), root: root) { app, entry, root in
             let disk = try XCTUnwrap(PlannedSession.read(root))
             XCTAssertEqual(Set(disk.pendingHosts().keys), Set(apps.map(\.rawValue)))
             await stopped.append(app)
             if app == .word { throw Failure("Fixture refused to quit") }
+            if app == .excel { XCTAssertNil(entry) }
+            return []
         }
         let initial = await stopped.apps
-        XCTAssertEqual(initial.count, 2)
-        XCTAssertEqual(Set(initial), [.word, .powerpoint])
-        XCTAssertEqual(failures.count, 2)
-        XCTAssertTrue(failures.contains { $0.contains("Fixture refused") })
+        XCTAssertEqual(initial.count, 3)
+        XCTAssertEqual(Set(initial), Set(apps))
+        XCTAssertEqual(report.failures.count, 1)
+        XCTAssertTrue(report.failures.contains { $0.contains("Fixture refused") })
+        XCTAssertEqual(report.warnings.count, 1)
+        XCTAssertEqual(try PlannedSession.read(root)?.hosts[Office.word.rawValue]?.quitIncomplete, true)
         XCTAssertEqual(try JSONDecoder().decode(PlannedHost.self, from: Data(contentsOf: stage)).generation, other.generation)
         try JSONEncoder().encode(host).write(to: stage)
-        let retry = try await publishAndQuit(state, ready: [.word, .excel], root: root) { app, _, _ in await stopped.append(app) }
-        XCTAssertTrue(retry.isEmpty)
+        let retry = try await publishAndQuit(state, apps: [.word, .excel], prepared: [.word, .excel], root: root) { app, _, _ in
+            await stopped.append(app)
+            return []
+        }
+        XCTAssertTrue(retry.failures.isEmpty)
+        XCTAssertTrue(retry.warnings.isEmpty)
         let retried = await stopped.apps.dropFirst(initial.count)
         XCTAssertEqual(retried.count, 2)
         XCTAssertEqual(Set(retried), [.word, .excel])

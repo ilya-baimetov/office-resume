@@ -367,24 +367,25 @@ final class RecoveryHarnessTests: XCTestCase {
         let seed = PlannedSession(version: 1, hosts: Dictionary(uniqueKeysWithValues: apps.map { ($0.rawValue, host) }))
 
         let run = Task {
-            try await publishAndQuit(seed, ready: apps, root: root) { app, entry, root in
+            try await publishAndQuit(seed, apps: apps, prepared: Set(apps), root: root) { app, entry, root in
                 let checkpoint = try XCTUnwrap(PlannedSession.read(root))
-                XCTAssertEqual(checkpoint.hosts[app.rawValue]?.generation, entry.generation)
+                XCTAssertEqual(checkpoint.hosts[app.rawValue]?.generation, entry?.generation)
                 await fixture.recordQuit(app)
                 reachedQuit.fulfill()
                 if let gate = release[app] {
                     for await _ in gate.stream { break }
                 }
-                if app == .outlook { throw Failure("Draft still saving") }
+                if app == .outlook { throw Failure("Fixture declined to quit") }
+                return []
             }
         }
         await fulfillment(of: [reachedQuit], timeout: 3)
         release.values.forEach { $0.continuation.finish() }
-        let failures = try await run.value
+        let report = try await run.value
         let received = await fixture.quitRequests
         XCTAssertEqual(Set(received), Set(apps))
         XCTAssertEqual(received.count, apps.count)
-        XCTAssertEqual(failures.count, 1)
+        XCTAssertEqual(report.failures.count, 1)
         XCTAssertEqual(try PlannedSession.read(root)?.hosts[Office.outlook.rawValue]?.quitIncomplete, true)
     }
 }

@@ -1153,7 +1153,7 @@ func prepareEditorSession(_ app: Office, in directory: URL, checkpoint: [Window]
             else { issues.append("\(item.name): \(error.localizedDescription)") }
         }
     }
-    if untitledIssue { issues.append("Some work is still open in the editor.") }
+    if untitledIssue { issues.append("Some untitled documents could not be captured.") }
     if issues.isEmpty, state.items.allSatisfy({ $0.protected && !$0.path.isEmpty }) {
         state.nativeQuit = true
     }
@@ -1173,7 +1173,7 @@ func closeEditorDocuments(_ app: Office, in directory: URL) async throws {
         let expected = Set(state.items.map(\.path))
         guard Set(initial.keys).isSubset(of: expected),
               initial.values.allSatisfy({ $0.count == 1 }) else {
-            throw Failure("The documents changed after checkpoint capture. The editor kept them open.")
+            throw Failure("The documents changed after checkpoint capture.")
         }
         // Native Quit can close the entire verified editor in one command. If an
         // original was edited again, use the normal protected save and close path.
@@ -1199,10 +1199,10 @@ func closeEditorDocuments(_ app: Office, in directory: URL) async throws {
             else { issues.append("\(item.name): \(error.localizedDescription)") }
         }
     }
-    if untitledIssue { issues.append("Some work is still pending in the editor.") }
+    if untitledIssue { issues.append("Some untitled documents could not be closed individually.") }
     try state.write(directory, durable: true)
     guard try EditorInstance(app) == state.instance else { throw Failure("Editor relaunched before quit") }
-    if try !host.list().isEmpty { issues.append("Documents are still open in the editor.") }
+    if try !host.list().isEmpty { issues.append("Some documents could not be closed individually.") }
     if !issues.isEmpty { throw Failure(issues.joined(separator: "\n")) }
 }
 
