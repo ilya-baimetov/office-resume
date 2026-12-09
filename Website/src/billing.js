@@ -1,4 +1,4 @@
-import { LaunchCheckouts, launchCatalog, plans, stripeKeyFromEnvironment, subscriptionFields } from "./launch-checkouts.js";
+import { LaunchCheckouts, checkStripeBilling, launchCatalog, plans, stripeKeyFromEnvironment, subscriptionFields } from "./launch-checkouts.js";
 import { createDeviceRoutes, DeviceLoginStore, digest } from "./device-login.js";
 import { isDownloadID, markDownloadInstalled, recordInstallations } from "./downloads.js";
 import { createAdminRoutes, isAdminPath } from "./admin.js";
@@ -273,7 +273,7 @@ async function sendMagicLinkEmail({ email, verifyURL, options }) {
   const apiKey = String(options.resendApiKey ?? "").trim();
   const fromEmail = String(options.resendFromEmail ?? "").trim();
   if (!apiKey || !fromEmail) {
-    throw new Error("Resend is not configured");
+    throw Object.assign(new Error("Resend is not configured"), { name: "ResendConfigurationError" });
   }
 
   const response = await options.fetchImpl("https://api.resend.com/emails", {
@@ -299,8 +299,9 @@ async function sendMagicLinkEmail({ email, verifyURL, options }) {
   });
 
   if (!response.ok) {
-    throw new Error(`Resend request failed with status ${response.status}`);
+    throw Object.assign(new Error("Resend request failed"), { status: response.status });
   }
+  return (await response.json().catch(() => null))?.id;
 }
 
 async function createStripeBillingPortalURL({ customerID, options }) {
@@ -590,6 +591,7 @@ export function createApp(store = null, options = {}) {
       adminRoutes ??= createAdminRoutes({
         db: resolvedStore.d1, origin: options.adminOrigin ?? settings.SITE_ORIGIN ?? "https://officeresume.com",
         clientID: settings.ADMIN_GOOGLE_CLIENT_ID, clientSecret: settings.ADMIN_GOOGLE_CLIENT_SECRET,
+        checkBilling: () => checkStripeBilling(resolvedOptions, settings.STRIPE_TEST_MODE_ONLY === "true"),
         recheckLifetime: (accountID, checkoutID) => launch.recheckLifetime(accountID, checkoutID),
         helpers: { nowMillis, fetchImpl, escapeHTML, normalize, parseRequestBody, randomToken, timingSafeEqual, digest },
       });

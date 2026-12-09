@@ -11,3 +11,7 @@ export function logBacklog(operation, dueAt, now) {
     console.warn({ event: "job_backlog", operation, overdueSeconds: Math.floor((now - dueAt) / 1000) });
   }
 }
+
+export function logAdminAction(operation, actor, target, outcome, details = {}) {
+  console.info({ event: "admin_action", operation, actor, target, outcome, ...details });
+}

@@ -1,4 +1,4 @@
-import { logBacklog, logFailure } from "./operations.js";
+import { logAdminAction, logBacklog, logFailure } from "./operations.js";
 
 const NOTION_ORIGIN = "https://api.notion.com/v1";
 const NOTION_VERSION = "2025-09-03";
@@ -234,11 +234,12 @@ async function syncFreeUsers(db, notion, source, now, acceptAfter) {
           .bind(now + RETRY_MILLIS, row.id, row.complimentary_version).run();
         continue;
       }
-      await db.prepare(`UPDATE accounts SET complimentary_enabled = 0,
+      const removed = await db.prepare(`UPDATE accounts SET complimentary_enabled = 0,
         complimentary_version = complimentary_version + 1, notion_grant_version = complimentary_version + 1,
         notion_user_synced_at = NULL, notion_user_retry_at = NULL, notion_grant_retry_at = NULL
-        WHERE id = ? AND complimentary_version = ? AND notion_grant_page_id = ?`)
-        .bind(row.id, row.complimentary_version, row.notion_grant_page_id).run();
+        WHERE id = ? AND complimentary_version = ? AND notion_grant_page_id = ? RETURNING id`)
+        .bind(row.id, row.complimentary_version, row.notion_grant_page_id).first();
+      if (removed) logAdminAction("complimentary.remove", "notion", removed.id, "applied");
     }
   }
 
@@ -253,14 +254,15 @@ async function syncFreeUsers(db, notion, source, now, acceptAfter) {
     actions++;
     // Remember the page in the same write as the grant. A failed Notion
     // acknowledgement can be retried without granting twice or changing trial dates.
-    await db.prepare(`INSERT INTO accounts
+    const granted = await db.prepare(`INSERT INTO accounts
       (email, created_at, complimentary_enabled, complimentary_version, notion_grant_page_id)
       VALUES (?, ?, 1, 1, ?) ON CONFLICT(email) DO UPDATE SET
         complimentary_enabled = 1, complimentary_version = accounts.complimentary_version + 1,
         notion_grant_page_id = excluded.notion_grant_page_id, notion_grant_version = NULL,
         notion_grant_retry_at = NULL, notion_user_synced_at = NULL, notion_user_retry_at = NULL
-      WHERE accounts.complimentary_enabled = 0 AND accounts.complimentary_version = ?`)
-      .bind(email, now, page.id, existing?.complimentary_version ?? 0).run();
+      WHERE accounts.complimentary_enabled = 0 AND accounts.complimentary_version = ? RETURNING id`)
+      .bind(email, now, page.id, existing?.complimentary_version ?? 0).first();
+    if (granted) logAdminAction("complimentary.grant", "notion", granted.id, "applied");
   }
   await syncAccess(db, notion, source, now, true);
 }

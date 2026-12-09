@@ -15,6 +15,7 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   let code;
   let checkout;
   let charge;
+  let disputeReadDenied = false;
   const root = new URL("../", import.meta.url);
   const sources = readdirSync(new URL("src/", root)).filter(name => name.endsWith(".js")).map(name => "src/" + name);
   const worker = new Miniflare(convertV4MiniflareOptions({
@@ -30,6 +31,7 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
       RESEND_API_KEY: "mock-resend",
       RESEND_FROM_EMAIL: "sign-in@example.test",
       STRIPE_SECRET_KEY: "sk_test_worker_smoke",
+      STRIPE_TEST_MODE_ONLY: "true",
       STRIPE_WEBHOOK_SECRET: webhookSecret,
       STRIPE_LAUNCH_PRICE_MONTHLY: "price_monthly",
       STRIPE_LAUNCH_COUPON_MONTHLY: "coupon_monthly",
@@ -44,9 +46,27 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
         const message = await request.json();
         assert.deepEqual(message.to, [email]);
         code = /[?&]code=([a-f0-9]{64})/.exec(message.html)?.[1];
-        return Response.json({ id: "mock-email" });
+        return Response.json({ id: "dc564651-34c7-451b-9c36-431245a66811" });
       }
       if (url.origin !== "https://api.stripe.com") throw new Error("Unexpected outbound origin");
+      const catalog = { monthly: [299, 200, "month"], yearly: [1999, 1000, "year"], lifetime: [2999, 1000, null] };
+      const price = /^\/v1\/prices\/price_(monthly|yearly|lifetime)$/.exec(url.pathname)?.[1];
+      if (price) {
+        const [amount, , interval] = catalog[price];
+        return Response.json({ id: "price_" + price, livemode: false, active: true, currency: "usd", unit_amount: amount,
+          type: interval ? "recurring" : "one_time",
+          recurring: interval && { interval, interval_count: 1, usage_type: "licensed" } });
+      }
+      const coupon = /^\/v1\/coupons\/coupon_(monthly|yearly|lifetime)$/.exec(url.pathname)?.[1];
+      if (coupon) return Response.json({ id: "coupon_" + coupon, livemode: false, valid: coupon !== "lifetime",
+        currency: "usd", amount_off: catalog[coupon][1], max_redemptions: 100, times_redeemed: 0,
+        duration: coupon === "monthly" ? "repeating" : "once", duration_in_months: coupon === "monthly" ? 12 : null });
+      if (request.method === "GET" && ["/v1/checkout/sessions", "/v1/subscriptions", "/v1/payment_intents", "/v1/disputes"].includes(url.pathname)) {
+        if (disputeReadDenied && url.pathname === "/v1/disputes") {
+          return Response.json({ error: { message: "provider-only detail" } }, { status: 403 });
+        }
+        return Response.json({ object: "list", data: [] });
+      }
       if (url.pathname === "/v1/checkout/sessions" && request.method === "POST") {
         const fields = new URLSearchParams(await request.text());
         assert.equal(fields.get("customer_email"), email);
@@ -110,7 +130,7 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
     captured: true, status: "succeeded", currency: "usd", amount_captured: 2999, amount_refunded: 0,
   };
   checkout = { ...checkout, status: "complete", payment_status: "paid" };
-  const payload = JSON.stringify({ id: "evt_worker", type: "checkout.session.completed",
+  const payload = JSON.stringify({ id: "evt_worker", type: "checkout.session.completed", livemode: false,
     created: paid + 20, data: { object: checkout } });
   const timestamp = Math.floor(Date.now() / 1000);
   const signature = createHmac("sha256", webhookSecret).update(timestamp + "." + payload).digest("hex");
@@ -133,8 +153,22 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
     headers: { origin, cookie: "__Host-office-resume-admin=" + adminToken, ...headers },
   });
   assert.equal((await call("/admin/accounts")).status, 401);
+  assert.equal((await call("/admin/billing-check")).status, 401);
   assert.equal((await adminCall("/admin/accounts", { email }, { origin: "https://other.test" })).status, 403);
   assert.match(await (await adminCall("/admin/accounts", { email })).text(), /Current access<\/dt><dd>Lifetime/);
+  const stripeCheck = await adminCall("/admin/billing-check", {});
+  assert.equal(stripeCheck.status, 200);
+  assert.match(await stripeCheck.text(), /Promotion unavailable/);
+  disputeReadDenied = true;
+  const blocked = await adminCall("/admin/billing-check", {});
+  assert.equal(blocked.status, 503);
+  const checks = await blocked.text();
+  assert.match(checks, /Payment Disputes<\/td>\s*<td>Fail<\/td><td>Stripe HTTP 403/);
+  assert.doesNotMatch(checks, /provider-only detail/);
+  const deletion = await adminCall("/admin/accounts/deletion-preview", { account: buyer.id });
+  assert.equal(deletion.status, 200);
+  assert.match(await deletion.text(), /Paid checkout receipts<\/td><td>1<\/td>/);
+  assert.equal((await (await call("/api/entitlements/current", auth)).json()).plan, "lifetime");
   charge.amount_refunded = charge.amount_captured;
   const repair = await adminCall("/admin/accounts/recheck", { account: buyer.id, checkout: checkout.metadata.office_resume_checkout });
   assert.equal(repair.status, 200);

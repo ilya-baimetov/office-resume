@@ -86,6 +86,7 @@ export function dashboard(data, escape) {
   return adminPage("Office Resume dashboard", `
     <header><div><h1>Office Resume dashboard</h1><p class="muted">${escape(email)}</p></div>
     <div class="actions"><a class="button" href="/admin/accounts">Account lookup</a>
+    <a class="button" href="/admin/billing-check">Stripe release check</a>
     <a class="button" href="/admin/installations">Version installs</a>
     <a class="button" href="/admin/incidents">Support incidents</a>
     <form method="post" action="/admin/sign-out"><button>Sign out</button></form></div></header>
@@ -155,6 +156,9 @@ export function accountsPage({ account, email, notice }, escape) {
         <dt>Last Stripe subscription sync</dt><dd>${utcTime(account.stripe_synced_at)}</dd>
         <dt>Lifetime updates through</dt><dd>${utcTime(account.updates_until)}</dd>
       </dl>
+      <form method="post" action="/admin/accounts/deletion-preview">
+        <button name="account" value="${escape(account.id)}">Preview account deletion</button>
+      </form>
       <h3>Active app sessions</h3>
       ${sessions ? `<ul>${sessions}</ul>
         <form class="actions" method="post" action="/admin/accounts/sign-out">
@@ -167,6 +171,45 @@ export function accountsPage({ account, email, notice }, escape) {
         <th>Paid</th><th>Updates through</th><th>Refunds and disputes</th><th>Action</th>
         </tr></thead><tbody>${checkouts}</tbody></table></div>` : "<p>No lifetime checkouts.</p>"}
     </section>` : ""}`, false);
+}
+
+export function billingCheckPage(checks, escape) {
+  const rows = checks?.map(check => `<tr><td>${escape(check.name)}</td>
+    <td>${check.ok ? "Pass" : "Fail"}</td><td>${escape(check.detail)}</td></tr>`).join("");
+  return adminPage("Stripe release check", `<header><h1>Stripe release check</h1><a href="/admin">Dashboard</a></header>
+    <section class="card">
+      <p>Verify prices, coupons, and read permissions using this Worker’s Stripe key.</p>
+      <form method="post" action="/admin/billing-check"><button class="primary">Run read-only check</button></form>
+      ${rows ? `<div class="table-wrap"><table><thead><tr><th>Check</th><th>Result</th>
+        <th>Details</th></tr></thead><tbody>${rows}</tbody></table></div>` : ""}
+    </section>`, false);
+}
+
+export function deletionPreviewPage(preview, escape) {
+  const header = '<header><h1>Account deletion preview</h1><a href="/admin/accounts">Account lookup</a></header>';
+  if (!preview) return adminPage("Account deletion preview", header + '<p>Account not found.</p>', false);
+  const items = [
+    ["App and admin sessions", preview.sessions, "Revoke"],
+    ["Pending sign-in challenges", preview.challenges, "Remove"],
+    ["Paid checkout receipts", preview.receipts, "Preserve receipt and license history"],
+    ["Open checkouts", preview.pending_checkouts, "Resolve in Stripe first"],
+    ["Unused, expired, or canceled checkouts", preview.unused_checkouts, "Review for removal"],
+    ["Stripe subscriptions", preview.subscriptions, "Review billing and access before closing"],
+    ["Download records", preview.downloads, "Remove account association"],
+    ["Installation records", preview.installations, "Remove account association"],
+    ["Support incidents", preview.incidents, "Remove account association"],
+    ["Stored incident logs", preview.incident_logs, "Review for removal"],
+    ["Linked Notion pages", preview.notion_pages, "Review copies and remove personal information"],
+  ];
+  return adminPage("Account deletion preview", header + `<section class="card">
+    <h2>${escape(preview.email)}</h2>
+    <p>This preview reads the records. Verify the requester's identity before changing account data.</p>
+    ${preview.is_admin ? '<p><strong>Administrator account.</strong> Arrange another authorized administrator before processing deletion.</p>' : ""}
+    <div class="table-wrap"><table><thead><tr><th>Records</th><th>Count</th><th>Operator step</th></tr></thead>
+      <tbody>${items.map(([label, count, step]) => `<tr><td>${label}</td><td>${count}</td><td>${step}</td></tr>`).join("")}</tbody>
+    </table></div>
+    <p>Search Stripe and Notion for any unlinked records before closing the request.</p>
+  </section>`, false);
 }
 
 export function incidentsPage({ rows, page, hasNext }, escape) {

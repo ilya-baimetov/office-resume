@@ -34,12 +34,58 @@ async function couponRemaining(plan, options) {
   const { price, coupon } = options.catalog[plan];
   if (!price || !coupon || !options.stripeSecretKey) return 0;
   const c = await stripe(options, "coupons/" + encodeURIComponent(coupon));
-  const durationOK = plan === "monthly" ? c.duration === "repeating" && c.duration_in_months === 12 : c.duration === "once";
-  if (c.id !== coupon || !durationOK || c.currency !== "usd" || c.amount_off !== plans[plan].discount ||
-      c.max_redemptions !== LIMIT || !Number.isInteger(c.times_redeemed)) {
-    throw new Error("Stripe coupon does not match the launch terms");
-  }
+  if (!validCoupon(plan, coupon, c)) throw new Error("Stripe coupon does not match the launch terms");
   return c.valid ? Math.max(0, LIMIT - c.times_redeemed) : 0;
+}
+
+function validCoupon(plan, id, coupon) {
+  const { duration, duration_in_months, currency, amount_off, max_redemptions, times_redeemed } = coupon;
+  const durationOK = plan === "monthly" ? duration === "repeating" && duration_in_months === 12 : duration === "once";
+  return coupon.id === id && durationOK && currency === "usd" && amount_off === plans[plan].discount &&
+    max_redemptions === LIMIT && Number.isInteger(times_redeemed) && times_redeemed >= 0;
+}
+
+export async function checkStripeBilling(options, testMode) {
+  const mode = testMode ? "test" : "live";
+  const validKey = new RegExp(`^(sk|rk|rkcs)_${mode}_`).test(options.stripeSecretKey);
+  const checks = [{ name: "Stripe mode", ok: validKey, detail: validKey ? mode : "Missing or wrong-mode key" }];
+  if (!validKey) return checks;
+
+  const probe = async (name, path, validate, success = () => "OK") => {
+    if (!path) return { name, ok: false, detail: "Missing configuration" };
+    try {
+      const data = await stripe(options, path);
+      return validate(data) ? { name, ok: true, detail: success(data) }
+        : { name, ok: false, detail: "Unexpected Stripe response or configuration" };
+    } catch (error) {
+      logFailure("stripe.release_check", error, { check: name });
+      return { name, ok: false, detail: Number.isInteger(error.status) ? "Stripe HTTP " + error.status : "Stripe unavailable" };
+    }
+  };
+
+  checks.push(...await Promise.all(Object.entries(plans).flatMap(([plan, { label, cents }]) => {
+    const { price, coupon } = options.catalog[plan];
+    const interval = { monthly: "month", yearly: "year" }[plan];
+    return [
+      probe(label + " price", price && "prices/" + encodeURIComponent(price), object =>
+        object.id === price && object.livemode === !testMode && object.active === true &&
+        object.currency === "usd" && object.unit_amount === cents &&
+        (interval ? object.type === "recurring" && object.recurring?.interval === interval &&
+          object.recurring.interval_count === 1 && object.recurring.usage_type === "licensed"
+          : object.type === "one_time")),
+      probe(label + " coupon", coupon && "coupons/" + encodeURIComponent(coupon),
+        object => object.livemode === !testMode && validCoupon(plan, coupon, object),
+        object => object.valid ? "OK" : "Promotion unavailable"),
+    ];
+  })));
+  const apis = [
+    ["Checkout Sessions", "checkout/sessions"], ["Subscriptions", "subscriptions"],
+    ["PaymentIntents and charge expansion", "payment_intents"], ["Payment Disputes", "disputes"],
+  ];
+  checks.push(...await Promise.all(apis.map(([name, path]) => probe(name, path + "?limit=1" +
+    (path === "payment_intents" ? "&expand[]=data.latest_charge" : ""),
+  object => object.object === "list" && Array.isArray(object.data) && object.data.every(row => row.livemode === !testMode)))));
+  return checks;
 }
 
 function updateAnniversary(paidAt) {

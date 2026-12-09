@@ -1,6 +1,7 @@
 import { isDownloadID, markDownloadActivated } from "./downloads.js";
 import { APP_SESSION_MILLIS, SIGN_IN_MILLIS, TRIAL_MILLIS, accountConfirmation } from "./accounts.js";
 import { escapeHTML, renderBrandPage, siteURL } from "./brand-page.js";
+import { logFailure } from "./operations.js";
 
 const tokenPattern = /^[a-f0-9]{64}$/;
 const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -159,8 +160,16 @@ export function createDeviceRoutes({ store, options, devices, canSignIn, helpers
             await devices.put(token, account, challenge);
             const verify = url("/auth/device/verify", endpoint.origin, options);
             verify.searchParams.set("code", token);
-            try { await send({ email: account, verifyURL: verify.toString(), options }); }
-            catch { return json({ error: "Sign-in email is temporarily unavailable." }, 503); }
+            try {
+                const messageID = await send({ email: account, verifyURL: verify.toString(), options });
+                const hasMessageID = typeof messageID === "string" &&
+                    /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(messageID);
+                console.info({ event: "email_accepted", operation: "resend.sign_in", ...(hasMessageID && { messageID }) });
+            } catch (error) {
+                logFailure("resend.sign_in", error,
+                    error?.name === "ResendConfigurationError" ? { reason: "missing_configuration" } : {});
+                return json({ error: "Sign-in email is temporarily unavailable." }, 503);
+            }
             return json({ ok: true }, 202);
         }
         if (path === "/auth/device/verify" && ["GET", "POST"].includes(request.method)) {

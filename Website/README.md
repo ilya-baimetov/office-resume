@@ -47,11 +47,17 @@ The production cron also refreshes active subscriptions from Stripe at their rec
 
 Workers Logs records structured billing and sync failures and overdue work. Search by the `operation` field. Automatic request logs and traces are disabled, and the messages exclude sign-in URLs, credentials, and report contents. Usage shares the account's Workers Logs allowance. [Cloudflare Observability pricing](https://developers.cloudflare.com/observability/pricing/)
 
+For sign-in mail, filter by `operation = resend.sign_in`. An `operation_failed` entry shows the provider HTTP status or transport error class. An `email_accepted` entry includes the Resend message ID. Look that ID up in the Resend email dashboard to check delivery, suppression, or bounce status. [Resend sending dashboard](https://resend.com/docs/dashboard/emails/introduction)
+
+For access changes, filter by `event = admin_action`. Successful complimentary changes, account-wide sign-outs, and completed receipt rechecks show the operation, opaque account IDs and outcome. Changes initiated from the Notion roster identify Notion as the actor.
+
 The Mac app signs out locally and sends `POST /api/auth/sign-out` with the session being revoked. The endpoint accepts repeated requests and revokes only that Mac's app session. Server-side revocation requires the app to reach the backend.
 
 Verify `notify.officeresume.com` for sending in Resend and leave click tracking off for sign-in links. Add the required sending records to the subdomain and its return path. [Resend domain verification](https://resend.com/docs/dashboard/domains/introduction)
 
 Run `npm test --prefix Website` to test the Worker. Deploy the named Preview with `npx wrangler preview --config Website/wrangler.jsonc --name staging --ignore-base-config`. Use its separate Stripe sandbox and D1 database to verify sign-in, Checkout, and the resulting entitlement. The Preview has its own Resend and Stripe secrets.
+
+Run **Stripe release check** from the admin dashboard before promoting a Worker from staging and again after updating production or rotating its Stripe key. It uses the deployed credential to read the catalog and probe Checkout Sessions, subscriptions, PaymentIntents with latest-charge expansion, and disputes. The staging purchase smoke test verifies operations that write to Stripe.
 
 Run `python3 scripts/publish-release.py --build --deploy` from a release checkout with the signing credentials configured. Omit `--build` to use an existing signed package, or pass its directory with `--artifacts`. The command checks the D1 binding, verifies the notarized DMG and Sparkle signatures, preserves earlier public archives even in a fresh checkout, deploys the Worker and assets together, and compares the live files byte for byte. Run without flags for preflight or with `--verify-live` to check an already published release. The command uses macOS signing tools and OpenSSL with Ed25519 support. [Cloudflare deployments](https://developers.cloudflare.com/workers/versions-and-deployments/)
 
@@ -89,6 +95,8 @@ Use **Complimentary access** to grant or remove free product access. The recipie
 `accounts.is_admin` grants dashboard eligibility. Google sign-in issues an admin session. The Google OAuth client uses `https://officeresume.com/admin/google/callback` and requests the `openid email` scopes. Add authorized dashboard administrators to Google Auth Platform's test audience while the project is in testing mode.
 
 Use **Account lookup** to inspect access and active app sessions by email or revoke all app sessions for an account. **Recheck in Stripe** re-reads a lifetime checkout, its successful charge and disputes. Use it when a refund or dispute event was missed or a D1 restore rolled back a bound checkout or receipt. Stripe API keys used for billing need read access to PaymentIntents, charges and disputes.
+
+For an account-deletion request, verify the requester's identity and open **Preview account deletion** in Account lookup. Use the inventory to plan session revocation, diagnostic log removal, and detachment of analytics and support data. For paid accounts, review active subscriptions, open Checkout Sessions, and lifetime entitlements before touching the account. Keep the billing history and check Stripe and Notion for copies that lack a current D1 link. The preview is read-only.
 
 The installed app reports each observed build with a random installation ID and its existing account session. Each installation and build pair counts once and belongs to the verified email on its first report. A returning customer can link a fresh DMG download or in-app update to the same verified account after installation. A release before 0.4.4 can download an update that counts in **Downloads**, though the older app does not carry its download ID across the relaunch.
 

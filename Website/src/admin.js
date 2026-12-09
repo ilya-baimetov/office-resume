@@ -1,8 +1,8 @@
-import { accountsPage, dashboard, installationsPage, incidentsPage, incidentPage, loginPage, adminPage } from "./admin-html.js";
+import { accountsPage, billingCheckPage, dashboard, deletionPreviewPage, installationsPage, incidentsPage, incidentPage, loginPage, adminPage } from "./admin-html.js";
 import { incidentText, LOG_MAX_AGE, LOG_RETENTION_AFTER_RESOLUTION } from "./incidents.js";
 import { isDownloadID } from "./downloads.js";
 import { latestSubscription } from "./entitlements.js";
-import { logFailure } from "./operations.js";
+import { logAdminAction, logFailure } from "./operations.js";
 
 const SESSION_COOKIE = "__Host-office-resume-admin";
 const SIGN_IN_COOKIE = "__Host-office-resume-google";
@@ -31,7 +31,7 @@ function incidentRoute(path) {
 
 function incidentDestination(path) {
   if (path === INCIDENTS_PATH) return path;
-  if (path === "/admin/accounts") return path;
+  if (["/admin/accounts", "/admin/billing-check"].includes(path)) return path;
   const incident = incidentRoute(path);
   return incident ? `${INCIDENTS_PATH}/${incident.id}` : "/admin";
 }
@@ -166,7 +166,26 @@ async function readAccount(db, value, byID, now) {
   return { ...account, sessions: sessions.results, checkouts: checkouts.results };
 }
 
-export function createAdminRoutes({ db, origin, clientID, clientSecret, recheckLifetime, helpers }) {
+async function readDeletionPreview(db, id) {
+  return db.prepare(`SELECT a.email, a.is_admin,
+    (SELECT COUNT(*) FROM sessions WHERE account_id = a.id) AS sessions,
+    (SELECT COUNT(*) FROM challenges WHERE account_id = a.id OR email = a.email) AS challenges,
+    (SELECT COUNT(*) FROM checkouts WHERE account_id = a.id AND state = 'paid') AS receipts,
+    (SELECT COUNT(*) FROM checkouts WHERE account_id = a.id AND state IN ('reserved','payment_pending')) AS pending_checkouts,
+    (SELECT COUNT(*) FROM checkouts WHERE account_id = a.id AND state IN ('draft','expired','canceled')) AS unused_checkouts,
+    (SELECT COUNT(*) FROM subscriptions WHERE account_id = a.id) AS subscriptions,
+    (SELECT COUNT(*) FROM downloads WHERE account_id = a.id) AS downloads,
+    (SELECT COUNT(*) FROM installations WHERE account_id = a.id) AS installations,
+    (SELECT COUNT(*) FROM incidents WHERE account_id = a.id) AS incidents,
+    (SELECT COUNT(*) FROM incidents WHERE account_id = a.id AND log_json IS NOT NULL) AS incident_logs,
+    (a.notion_user_page_id IS NOT NULL) + (a.notion_grant_page_id IS NOT NULL)
+      + (SELECT COUNT(*) FROM downloads WHERE account_id = a.id AND notion_page_id IS NOT NULL)
+      + (SELECT COUNT(*) FROM installations WHERE account_id = a.id AND notion_page_id IS NOT NULL)
+      + (SELECT COUNT(*) FROM incidents WHERE account_id = a.id AND notion_page_id IS NOT NULL) AS notion_pages
+    FROM accounts a WHERE a.id = ?`).bind(id).first();
+}
+
+export function createAdminRoutes({ db, origin, clientID, clientSecret, checkBilling, recheckLifetime, helpers }) {
   const { nowMillis, fetchImpl, escapeHTML, normalize, parseRequestBody, randomToken, timingSafeEqual, digest } = helpers;
   const callback = origin + GOOGLE_CALLBACK_PATH;
   const clearSignIn = cookie(SIGN_IN_COOKIE, "", 0);
@@ -224,7 +243,7 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, recheckL
 
       const token = requestCookie(request, SESSION_COOKIE);
       const tokenHash = db && TOKEN.test(token) ? await digest(token) : null;
-      const session = tokenHash && await db.prepare(`SELECT a.email FROM sessions s JOIN accounts a ON a.id = s.account_id
+      const session = tokenHash && await db.prepare(`SELECT a.id, a.email FROM sessions s JOIN accounts a ON a.id = s.account_id
         WHERE s.kind = 'admin' AND a.is_admin = 1 AND s.token_hash = ? AND s.expires_at > ?`)
         .bind(tokenHash, nowMillis()).first();
 
@@ -235,6 +254,10 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, recheckL
         await db.prepare("DELETE FROM sessions WHERE kind = 'admin' AND token_hash = ?").bind(tokenHash).run();
         return redirect("/admin", [cookie(SESSION_COOKIE, "", 0)]);
       }
+      if (path === "/admin/billing-check" && (method === "GET" || method === "POST")) {
+        const checks = method === "POST" ? await checkBilling() : null;
+        return html(billingCheckPage(checks, escapeHTML), checks?.some(check => !check.ok) ? 503 : 200);
+      }
       if (path === "/admin/accounts" && (method === "GET" || method === "POST")) {
         const fields = method === "POST" ? await parseRequestBody(request) : {};
         const email = normalize(fields.email);
@@ -242,27 +265,37 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, recheckL
         const notice = method === "POST" && !result ? "No account found for that email." : "";
         return html(accountsPage({ account: result, email, notice }, escapeHTML));
       }
-      if (method === "POST" && ["/admin/accounts/sign-out", "/admin/accounts/recheck"].includes(path)) {
+      if (method === "POST" && ["/admin/accounts/sign-out", "/admin/accounts/recheck", "/admin/accounts/deletion-preview"].includes(path)) {
         const fields = await parseRequestBody(request);
         const accountID = fields.account;
         if (typeof accountID !== "string" || accountID.length < 1 || accountID.length > 128) {
           return html(adminPage("Invalid account", '<p><a href="/admin/accounts">Account lookup</a></p>'), 400);
         }
+        if (path.endsWith("/deletion-preview")) {
+          const preview = await readDeletionPreview(db, accountID);
+          return html(deletionPreviewPage(preview, escapeHTML), preview ? 200 : 404);
+        }
+        const target = await db.prepare("SELECT id FROM accounts WHERE id = ?").bind(accountID).first();
+        if (!target) return html(accountsPage({ email: "", notice: "Account not found." }, escapeHTML), 404);
         const now = nowMillis();
         let notice;
         if (path.endsWith("/sign-out")) {
           if (fields.confirm !== "yes") {
             return html(adminPage("Confirmation required", '<p><a href="/admin/accounts">Account lookup</a></p>'), 400);
           }
-          await db.prepare("DELETE FROM sessions WHERE kind = 'app' AND account_id = ?").bind(accountID).run();
+          const result = await db.prepare("DELETE FROM sessions WHERE kind = 'app' AND account_id = ?").bind(target.id).run();
+          const count = Number(result.meta.changes);
+          logAdminAction("sessions.revoke_all", session.id, target.id, count ? "applied" : "no_change", { count });
           notice = "All app sessions for this account were revoked.";
         } else {
           const checkout = fields.checkout;
           if (typeof checkout !== "string" || checkout.length < 1 || checkout.length > 128) {
             return html(adminPage("Invalid checkout", '<p><a href="/admin/accounts">Account lookup</a></p>'), 400);
           }
-          notice = await recheckLifetime(accountID, checkout) ? "Lifetime payment checked against Stripe."
-            : "No matching completed lifetime payment was found.";
+          const checked = await recheckLifetime(target.id, checkout);
+          logAdminAction("billing.recheck_lifetime", session.id, target.id, checked ? "completed" : "no_match",
+            checked ? { checkout } : {});
+          notice = checked ? "Lifetime payment checked against Stripe." : "No matching completed lifetime payment was found.";
         }
         const account = await readAccount(db, accountID, true, now);
         return html(accountsPage({ account, email: account?.email ?? "", notice: account ? notice : "Account not found." }, escapeHTML),
@@ -275,17 +308,17 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, recheckL
         if (email.length > 254 || !EMAIL.test(email) || (action !== "grant" && action !== "remove")) {
           return redirect("/admin?notice=invalid#complimentary");
         }
-        if (action === "grant") {
-          await db.prepare(`INSERT INTO accounts (email, created_at, complimentary_enabled, complimentary_version)
+        const result = action === "grant"
+          ? await db.prepare(`INSERT INTO accounts (email, created_at, complimentary_enabled, complimentary_version)
             VALUES (?, ?, 1, 1) ON CONFLICT(email) DO UPDATE SET
               complimentary_enabled = 1, complimentary_version = accounts.complimentary_version + 1,
               notion_user_synced_at = NULL, notion_user_retry_at = NULL
-              WHERE accounts.complimentary_enabled = 0`).bind(email, nowMillis()).run();
-        } else {
-          await db.prepare(`UPDATE accounts SET complimentary_enabled = 0, complimentary_version = complimentary_version + 1,
+              WHERE accounts.complimentary_enabled = 0 RETURNING id`).bind(email, nowMillis()).first()
+          : await db.prepare(`UPDATE accounts SET complimentary_enabled = 0, complimentary_version = complimentary_version + 1,
             notion_user_synced_at = NULL, notion_user_retry_at = NULL
-            WHERE email = ? AND complimentary_enabled = 1`).bind(email).run();
-        }
+            WHERE email = ? AND complimentary_enabled = 1 RETURNING id`).bind(email).first();
+        const target = result ?? await db.prepare("SELECT id FROM accounts WHERE email = ?").bind(email).first();
+        logAdminAction("complimentary." + action, session.id, target?.id ?? null, result ? "applied" : "no_change");
         return redirect("/admin?notice=" + action + "#complimentary");
       }
       if (path === "/admin/installations" && (method === "GET" || method === "POST")) {

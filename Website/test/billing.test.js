@@ -93,6 +93,10 @@ test("retired unbound sign-in routes issue no email or session", async () => {
 test("device sign-in calls Resend with the Workers fetch receiver", async (t) => {
   const email = "customer@example.test";
   const from = "Office Resume <no-reply@notify.officeresume.com>";
+  const messageID = "251795da-b654-448b-8530-75a0f4d1bfd1";
+  let reject = false;
+  const accepted = t.mock.method(console, "info", () => {});
+  const failed = t.mock.method(console, "error", () => {});
   const send = t.mock.method(globalThis, "fetch", async function (url, request) {
     assert.equal(this, globalThis);
     assert.equal(url, "https://api.resend.com/emails");
@@ -103,22 +107,29 @@ test("device sign-in calls Resend with the Workers fetch receiver", async (t) =>
     assert.match(message.html, /https:\/\/officeresume\.com\/api\/auth\/device\/verify\?code=[a-f0-9]{64}/);
     assert.match(message.html, /reopen this link on the Mac where you started sign-in/);
     assert.match(message.html, /expires in 15 minutes and can complete one sign-in/);
-    return Response.json({ id: "message_fixture" });
+    return reject ? Response.json({ message: email }, { status: 403 }) : Response.json({ id: messageID });
   });
   const app = createApp(new InMemoryEntitlementStore(), {
     apiBasePath: "/api",
     env: { RESEND_API_KEY: "re_test_fixture", RESEND_FROM_EMAIL: from },
   });
 
-  const response = await app(new Request("https://officeresume.com/auth/device/start", {
+  const start = () => app(new Request("https://officeresume.com/auth/device/start", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ email, challenge: "0".repeat(64) }),
   }));
 
+  const response = await start();
   assert.equal(response.status, 202);
   assert.deepEqual(await response.json(), { ok: true });
   assert.equal(send.mock.callCount(), 1);
+  assert.deepEqual(accepted.mock.calls[0].arguments, [{ event: "email_accepted", operation: "resend.sign_in", messageID }]);
+  reject = true;
+  assert.equal((await start()).status, 503);
+  assert.deepEqual(failed.mock.calls[0].arguments, [
+    { event: "operation_failed", operation: "resend.sign_in", kind: "upstream_http", status: 403 },
+  ]);
 });
 
 test("prefixed billing forms stay on the API host and public links use the configured site origin", async () => {
