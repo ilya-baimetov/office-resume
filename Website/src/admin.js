@@ -1,6 +1,7 @@
-import { dashboard, installationsPage, incidentsPage, incidentPage, loginPage, adminPage } from "./admin-html.js";
-import { incidentText, LOG_RETENTION_AFTER_RESOLUTION } from "./incidents.js";
+import { accountsPage, dashboard, installationsPage, incidentsPage, incidentPage, loginPage, adminPage } from "./admin-html.js";
+import { incidentText, LOG_MAX_AGE, LOG_RETENTION_AFTER_RESOLUTION } from "./incidents.js";
 import { isDownloadID } from "./downloads.js";
+import { latestSubscription } from "./entitlements.js";
 import { logFailure } from "./operations.js";
 
 const SESSION_COOKIE = "__Host-office-resume-admin";
@@ -30,6 +31,7 @@ function incidentRoute(path) {
 
 function incidentDestination(path) {
   if (path === INCIDENTS_PATH) return path;
+  if (path === "/admin/accounts") return path;
   const incident = incidentRoute(path);
   return incident ? `${INCIDENTS_PATH}/${incident.id}` : "/admin";
 }
@@ -141,7 +143,30 @@ async function readInstallations(db, fields) {
     hasNext: items.results.length > PAGE_SIZE, query, page };
 }
 
-export function createAdminRoutes({ db, origin, clientID, clientSecret, helpers }) {
+async function readAccount(db, value, byID, now) {
+  const account = await db.prepare(`SELECT a.id, a.email, a.email_verified_at, a.trial_ends_at,
+    s.plan, s.status, s.period_ends_at, s.updated_at AS stripe_synced_at,
+    (SELECT MAX(updates_until) FROM checkouts WHERE account_id = a.id AND plan = 'lifetime'
+      AND state = 'paid' AND license_revoked_at IS NULL) AS updates_until,
+    CASE WHEN a.complimentary_enabled = 1 THEN 'Complimentary'
+      WHEN s.status IN ('active','trialing') AND s.period_ends_at > ?2 THEN 'Subscription'
+      WHEN EXISTS (SELECT 1 FROM checkouts WHERE account_id = a.id AND plan = 'lifetime'
+        AND state = 'paid' AND license_revoked_at IS NULL) THEN 'Lifetime'
+      WHEN a.trial_ends_at > ?2 THEN 'Trial' ELSE 'None' END AS access
+    FROM accounts a LEFT JOIN subscriptions s ON s.stripe_subscription_id = (${latestSubscription})
+    WHERE a.${byID ? "id" : "email"} = ?1`).bind(value, now).first();
+  if (!account) return null;
+  const [sessions, checkouts] = await db.batch([
+    db.prepare(`SELECT created_at, expires_at FROM sessions WHERE account_id = ? AND kind = 'app'
+      AND expires_at > ? ORDER BY created_at DESC`).bind(account.id, now),
+    db.prepare(`SELECT id, state, paid_at, updates_until, refunded_cents, dispute_status, license_revoked_at
+      FROM checkouts WHERE account_id = ? AND plan = 'lifetime' AND stripe_session_id IS NOT NULL
+        AND state IN ('reserved','payment_pending','paid') ORDER BY created_at DESC LIMIT 10`).bind(account.id),
+  ]);
+  return { ...account, sessions: sessions.results, checkouts: checkouts.results };
+}
+
+export function createAdminRoutes({ db, origin, clientID, clientSecret, recheckLifetime, helpers }) {
   const { nowMillis, fetchImpl, escapeHTML, normalize, parseRequestBody, randomToken, timingSafeEqual, digest } = helpers;
   const callback = origin + GOOGLE_CALLBACK_PATH;
   const clearSignIn = cookie(SIGN_IN_COOKIE, "", 0);
@@ -210,6 +235,39 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, helpers 
         await db.prepare("DELETE FROM sessions WHERE kind = 'admin' AND token_hash = ?").bind(tokenHash).run();
         return redirect("/admin", [cookie(SESSION_COOKIE, "", 0)]);
       }
+      if (path === "/admin/accounts" && (method === "GET" || method === "POST")) {
+        const fields = method === "POST" ? await parseRequestBody(request) : {};
+        const email = normalize(fields.email);
+        const result = email.length <= 254 && EMAIL.test(email) ? await readAccount(db, email, false, nowMillis()) : null;
+        const notice = method === "POST" && !result ? "No account found for that email." : "";
+        return html(accountsPage({ account: result, email, notice }, escapeHTML));
+      }
+      if (method === "POST" && ["/admin/accounts/sign-out", "/admin/accounts/recheck"].includes(path)) {
+        const fields = await parseRequestBody(request);
+        const accountID = fields.account;
+        if (typeof accountID !== "string" || accountID.length < 1 || accountID.length > 128) {
+          return html(adminPage("Invalid account", '<p><a href="/admin/accounts">Account lookup</a></p>'), 400);
+        }
+        const now = nowMillis();
+        let notice;
+        if (path.endsWith("/sign-out")) {
+          if (fields.confirm !== "yes") {
+            return html(adminPage("Confirmation required", '<p><a href="/admin/accounts">Account lookup</a></p>'), 400);
+          }
+          await db.prepare("DELETE FROM sessions WHERE kind = 'app' AND account_id = ?").bind(accountID).run();
+          notice = "All app sessions for this account were revoked.";
+        } else {
+          const checkout = fields.checkout;
+          if (typeof checkout !== "string" || checkout.length < 1 || checkout.length > 128) {
+            return html(adminPage("Invalid checkout", '<p><a href="/admin/accounts">Account lookup</a></p>'), 400);
+          }
+          notice = await recheckLifetime(accountID, checkout) ? "Lifetime payment checked against Stripe."
+            : "No matching completed lifetime payment was found.";
+        }
+        const account = await readAccount(db, accountID, true, now);
+        return html(accountsPage({ account, email: account?.email ?? "", notice: account ? notice : "Account not found." }, escapeHTML),
+          account ? 200 : 404);
+      }
       if (method === "POST" && path === "/admin/complimentary") {
         const fields = await parseRequestBody(request);
         const email = normalize(fields.email);
@@ -245,8 +303,10 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, helpers 
         const detail = `${INCIDENTS_PATH}/${incident.id}`;
         const now = nowMillis();
         if (method === "POST" && incident.action === "resolve") {
-          await db.prepare(`UPDATE incidents SET resolved_at = ?, log_expires_at = ?, notion_dirty = 1
-            WHERE id = ? AND resolved_at IS NULL`).bind(now, now + LOG_RETENTION_AFTER_RESOLUTION, incident.id).run();
+          await db.prepare(`UPDATE incidents SET resolved_at = ?1, log_expires_at = MIN(
+            COALESCE(log_expires_at, received_at + ?2), ?3), notion_dirty = 1
+            WHERE id = ?4 AND resolved_at IS NULL`)
+            .bind(now, LOG_MAX_AGE, now + LOG_RETENTION_AFTER_RESOLUTION, incident.id).run();
           return redirect(detail);
         }
         if (method === "GET" && incident.action === "log.txt") {
@@ -257,8 +317,9 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, helpers 
             "content-disposition": `attachment; filename="OfficeResume-${row.id}.txt"` });
         }
         if (method === "GET" && !incident.action) {
-          const row = await db.prepare(`SELECT ${INCIDENT_COLUMNS}, (log_json IS NOT NULL AND
-            (log_expires_at IS NULL OR log_expires_at > ?)) AS log_available FROM incidents WHERE id = ?`).bind(now, incident.id).first();
+          const row = await db.prepare(`SELECT ${INCIDENT_COLUMNS}, (i.log_json IS NOT NULL AND
+            (i.log_expires_at IS NULL OR i.log_expires_at > ?)) AS log_available
+            FROM incidents i LEFT JOIN accounts a ON a.id = i.account_id WHERE i.id = ?`).bind(now, incident.id).first();
           if (row) return html(incidentPage(row, escapeHTML));
         }
       }

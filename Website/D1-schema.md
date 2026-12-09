@@ -12,7 +12,7 @@
 | `limits` | A rate-limit window keyed by a scoped hash | Expiry indexed. Covers signed-out requests. |
 | `downloads` | A website or updater download with installation and activation milestones | Attribution is optional. Account deletion clears the association. |
 | `installations` | An observed build on one installation, keyed by installation ID and build | Account deletion clears the association. Counts are used for reporting. Accounts can use the app on multiple Macs. |
-| `incidents` | A support incident and its optional diagnostic log | Attribution is optional. Account deletion clears the association. Resolved logs are purged after their retention window. |
+| `incidents` | A support incident and its optional diagnostic log | Attribution is optional. Account deletion clears the association. The payload expires 30 days after upload or seven days after resolution, whichever comes first. |
 
 Application timestamps and durations use Unix epoch milliseconds, and price amounts use integer cents. Stripe identifiers and Notion page IDs identify objects in those systems. D1 foreign keys cover local relationships.
 

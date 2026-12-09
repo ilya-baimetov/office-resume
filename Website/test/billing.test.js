@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { database, verifiedSession } from "../test-support/d1.js";
 
 import { createApp, D1EntitlementStore, InMemoryEntitlementStore } from "../src/billing.js";
+import { digest } from "../src/device-login.js";
 
 function hex(buffer) {
   const bytes = new Uint8Array(buffer);
@@ -24,7 +25,7 @@ async function stripeSignature(secret, timestamp, payload) {
   return hex(digest);
 }
 
-function createMagicLinkApp(store, options = {}) {
+function createEmailSignInApp(store, options = {}) {
   const sent = [];
   const app = createApp(store, {
     ...options,
@@ -54,53 +55,39 @@ function backendRequestURL(externalURL, options = {}) {
   return url.toString();
 }
 
-async function signInWithMagicLink(app, sent, email, options = {}) {
-  const linkResponse = await app(new Request("https://example.com/auth/request-link", {
+async function signInWithDevice(app, sent, email, options = {}) {
+  const verifier = "a".repeat(64);
+  const challenge = await digest(verifier);
+  const post = (endpoint, body) => app(new Request(endpoint, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ email }),
+    body: JSON.stringify(body),
   }));
-  const linkBody = await linkResponse.json();
-
-  assert.equal(linkResponse.status, 202);
-  assert.equal(linkBody.ok, true);
-  assert.equal("debugToken" in linkBody, false);
+  const response = await post("https://example.com/auth/device/start", { email, challenge });
+  assert.equal(response.status, 202);
+  assert.deepEqual(await response.json(), { ok: true });
   assert.ok(sent.length > 0);
-
-  const verifyURL = sent[sent.length - 1].verifyURL;
+  const verifyURL = sent.at(-1).verifyURL;
+  const code = new URL(verifyURL).searchParams.get("code");
   const verifyEndpoint = backendRequestURL(verifyURL, options);
-  const preview = await app(new Request(verifyEndpoint));
-  assert.equal(preview.status, 200);
-  const verifyResponse = await app(new Request(verifyEndpoint, {
-    method: "POST", body: new URLSearchParams({ token: new URL(verifyURL).searchParams.get("token") }),
-  }));
-  assert.equal(verifyResponse.status, 302);
-  const location = verifyResponse.headers.get("location");
-  const callbackURL = new URL(location);
-  const verifyBody = {
-    ok: true,
-    sessionToken: callbackURL.searchParams.get("sessionToken"),
-    email: callbackURL.searchParams.get("email"),
-  };
-  return { linkBody, verifyBody, location };
+  assert.equal((await app(new Request(verifyEndpoint))).status, 200);
+  assert.equal((await post(verifyEndpoint, { code })).status, 200);
+  const exchange = await post("https://example.com/auth/device/exchange", { code, verifier });
+  assert.equal(exchange.status, 200);
+  return { verifyBody: await exchange.json() };
 }
 
-test("request-link sends email and does not expose the raw token", async () => {
-  const store = new InMemoryEntitlementStore();
-  const { app, sent } = createMagicLinkApp(store);
-
-  const response = await app(new Request("https://example.com/auth/request-link", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ email: "debug@example.com" }),
+test("retired unbound sign-in routes issue no email or session", async () => {
+  const { app, sent } = createEmailSignInApp(new InMemoryEntitlementStore());
+  const request = await app(new Request("https://example.com/auth/request-link", {
+    method: "POST", body: new URLSearchParams({ email: "debug@example.com" }),
   }));
-
-  assert.equal(response.status, 202);
-  const body = await response.json();
-  assert.equal(body.ok, true);
-  assert.equal("debugToken" in body, false);
-  assert.equal(sent.length, 1);
-  assert.match(sent[0].verifyURL, /\/auth\/verify\?token=/);
+  assert.equal(request.status, 404);
+  const verify = await app(new Request("https://example.com/auth/verify", {
+    method: "POST", body: new URLSearchParams({ token: "a".repeat(64) }),
+  }));
+  assert.equal(verify.status, 404);
+  assert.equal(sent.length, 0);
 });
 
 test("device sign-in calls Resend with the Workers fetch receiver", async (t) => {
@@ -134,38 +121,18 @@ test("device sign-in calls Resend with the Workers fetch receiver", async (t) =>
   assert.equal(send.mock.callCount(), 1);
 });
 
-test("legacy sign-in email instructs the user to open the single-use link on their Mac", async () => {
-  let message;
-  const app = createApp(new InMemoryEntitlementStore(), {
-    env: { RESEND_API_KEY: "re_fixture", RESEND_FROM_EMAIL: "no-reply@example.test" },
-    fetchImpl: async (_url, request) => {
-      message = JSON.parse(request.body);
-      return Response.json({ id: "message_fixture" });
-    },
-  });
-  const response = await app(new Request("https://example.com/auth/request-link", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ email: "customer@example.test" }),
-  }));
-  assert.equal(response.status, 202);
-  assert.match(message.html, /Open this link on your Mac to sign in/);
-  assert.match(message.html, /expires in 15 minutes and can only be opened once/);
-  assert.doesNotMatch(message.html, /reopen/i);
-});
-
 test("prefixed billing forms stay on the API host and public links use the configured site origin", async () => {
   const store = new InMemoryEntitlementStore();
-  const { app, sent } = createMagicLinkApp(store, {
+  const { app, sent } = createEmailSignInApp(store, {
     apiBasePath: "/api",
     env: { SITE_ORIGIN: "https://public.example.test/" },
     checkoutSessionFactory: async () => "https://checkout.stripe.com/pay/cs_test",
   });
 
-  const { verifyBody } = await signInWithMagicLink(app, sent, "prefixed@example.com", {
+  const { verifyBody } = await signInWithDevice(app, sent, "prefixed@example.com", {
     apiBasePath: "/api",
   });
-  assert.match(sent[0].verifyURL, /^https:\/\/example\.com\/api\/auth\/verify\?token=/);
+  assert.match(sent[0].verifyURL, /^https:\/\/example\.com\/api\/auth\/device\/verify\?code=/);
 
   const entryResponse = await app(new Request("https://example.com/billing/entry", {
     method: "GET",
@@ -194,9 +161,9 @@ test("prefixed billing forms stay on the API host and public links use the confi
 test("auth flow returns a persistent 15-day trial window", async () => {
   let now = Date.UTC(2026, 0, 1);
   const store = new InMemoryEntitlementStore(() => now);
-  const { app, sent } = createMagicLinkApp(store, { now: () => now });
+  const { app, sent } = createEmailSignInApp(store, { now: () => now });
 
-  const { verifyBody } = await signInWithMagicLink(app, sent, "user@example.com");
+  const { verifyBody } = await signInWithDevice(app, sent, "user@example.com");
 
   let entitlementResponse = await app(new Request("https://example.com/entitlements/current", {
     method: "GET",
@@ -228,11 +195,11 @@ test("auth flow returns a persistent 15-day trial window", async () => {
 
 test("free pass email bypasses billing checks only after verified auth", async () => {
   const store = new InMemoryEntitlementStore();
-  const { app, sent } = createMagicLinkApp(store, {
+  const { app, sent } = createEmailSignInApp(store, {
     freePassEmails: "vip@example.com",
   });
 
-  const { verifyBody } = await signInWithMagicLink(app, sent, "vip@example.com");
+  const { verifyBody } = await signInWithDevice(app, sent, "vip@example.com");
 
   const entitlementResponse = await app(new Request("https://example.com/entitlements/current", {
     method: "GET",
@@ -247,7 +214,7 @@ test("free pass email bypasses billing checks only after verified auth", async (
 
 test("billing entry requires a valid session and returns a pricing page URL for signed-in non-paid users", async () => {
   const store = new InMemoryEntitlementStore();
-  const { app, sent } = createMagicLinkApp(store, {
+  const { app, sent } = createEmailSignInApp(store, {
     checkoutSessionFactory: async () => "https://checkout.stripe.com/pay/cs_test",
   });
 
@@ -256,7 +223,7 @@ test("billing entry requires a valid session and returns a pricing page URL for 
   }));
   assert.equal(unauthorizedResponse.status, 401);
 
-  const { verifyBody } = await signInWithMagicLink(app, sent, "billable@example.com");
+  const { verifyBody } = await signInWithDevice(app, sent, "billable@example.com");
   const response = await app(new Request("https://example.com/billing/entry", {
     method: "GET",
     headers: { authorization: `Bearer ${verifyBody.sessionToken}` },
@@ -271,12 +238,12 @@ test("billing entry requires a valid session and returns a pricing page URL for 
 
 test("billing entry returns no action for free-pass users", async () => {
   const store = new InMemoryEntitlementStore();
-  const { app, sent } = createMagicLinkApp(store, {
+  const { app, sent } = createEmailSignInApp(store, {
     freePassEmails: "vip@example.com",
     checkoutSessionFactory: async () => "https://checkout.stripe.com/pay/cs_test",
   });
 
-  const { verifyBody } = await signInWithMagicLink(app, sent, "vip@example.com");
+  const { verifyBody } = await signInWithDevice(app, sent, "vip@example.com");
   const response = await app(new Request("https://example.com/billing/entry", {
     method: "GET",
     headers: { authorization: `Bearer ${verifyBody.sessionToken}` },
@@ -322,7 +289,7 @@ test("checkout endpoint creates a checkout session with verified email and immed
   let now = Date.UTC(2026, 0, 1);
   const store = new InMemoryEntitlementStore(() => now);
   const captured = [];
-  const { app, sent } = createMagicLinkApp(store, {
+  const { app, sent } = createEmailSignInApp(store, {
     now: () => now,
     checkoutSessionFactory: async (payload) => {
       captured.push(payload);
@@ -330,7 +297,7 @@ test("checkout endpoint creates a checkout session with verified email and immed
     },
   });
 
-  const { verifyBody } = await signInWithMagicLink(app, sent, "trialing@example.com");
+  const { verifyBody } = await signInWithDevice(app, sent, "trialing@example.com");
   const entryResponse = await app(new Request("https://example.com/billing/entry", {
     method: "GET",
     headers: { authorization: `Bearer ${verifyBody.sessionToken}` },
@@ -356,7 +323,7 @@ test("checkout endpoint stays paid near the end of the no-card trial", async () 
   let now = Date.UTC(2026, 0, 1);
   const store = new InMemoryEntitlementStore(() => now);
   const captured = [];
-  const { app, sent } = createMagicLinkApp(store, {
+  const { app, sent } = createEmailSignInApp(store, {
     now: () => now,
     checkoutSessionFactory: async (payload) => {
       captured.push(payload);
@@ -364,7 +331,7 @@ test("checkout endpoint stays paid near the end of the no-card trial", async () 
     },
   });
 
-  const { verifyBody } = await signInWithMagicLink(app, sent, "almostdone@example.com");
+  const { verifyBody } = await signInWithDevice(app, sent, "almostdone@example.com");
   now += 29.5 * 24 * 60 * 60 * 1000;
 
   const entryResponse = await app(new Request("https://example.com/billing/entry", {
@@ -427,11 +394,11 @@ test("paid users receive a manage-subscription billing action backed by the port
     customerID: "cus_paid_123",
   });
 
-  const { app, sent } = createMagicLinkApp(store, {
+  const { app, sent } = createEmailSignInApp(store, {
     billingPortalFactory: async () => "https://billing.stripe.com/session/test_portal",
   });
 
-  const { verifyBody } = await signInWithMagicLink(app, sent, "paid@example.com");
+  const { verifyBody } = await signInWithDevice(app, sent, "paid@example.com");
   const response = await app(new Request("https://example.com/billing/entry", {
     method: "GET",
     headers: { authorization: `Bearer ${verifyBody.sessionToken}` },
@@ -465,13 +432,13 @@ test("stripe webhook accepts valid signatures and updates entitlement", async ()
   const fixedNow = Date.now();
   const store = new InMemoryEntitlementStore(() => fixedNow);
   const webhookSecret = "whsec_test_valid";
-  const { app, sent } = createMagicLinkApp(store, {
+  const { app, sent } = createEmailSignInApp(store, {
     stripeWebhookSecret: webhookSecret,
     stripePriceYearly: "price_legacy_year",
     now: () => fixedNow,
   });
 
-  const { verifyBody } = await signInWithMagicLink(app, sent, "sig@example.com");
+  const { verifyBody } = await signInWithDevice(app, sent, "sig@example.com");
 
   const nowUnix = Math.floor(fixedNow / 1000);
   const payload = JSON.stringify({
@@ -522,20 +489,6 @@ test("stripe webhook accepts valid signatures and updates entitlement", async ()
   assert.equal(entitlement.isActive, true);
   assert.equal(entitlement.plan, "yearly");
   assert.ok(entitlement.validUntil);
-});
-
-test("magic link verify endpoint redirects to app callback URL", async () => {
-  const store = new InMemoryEntitlementStore();
-  const { app, sent } = createMagicLinkApp(store, {
-    callbackScheme: "officeresume-direct",
-    callbackHost: "auth",
-    callbackPath: "/complete",
-  });
-
-  const { location } = await signInWithMagicLink(app, sent, "callback@example.com");
-  assert.match(location, /^officeresume-direct:\/\/auth\/complete\?/);
-  assert.match(location, /sessionToken=/);
-  assert.match(location, /email=callback%40example.com/);
 });
 
 test("the D1 baseline contains exactly the nine app tables and no rows", t => {
@@ -610,10 +563,10 @@ test("a signed cancellation ends paid access after the free trial", async () => 
   let now = Date.UTC(2026, 8, 1);
   const secret = "test-fixture-secret";
   const store = new InMemoryEntitlementStore(() => now);
-  const { app, sent } = createMagicLinkApp(store, { stripeWebhookSecret: secret, now: () => now,
+  const { app, sent } = createEmailSignInApp(store, { stripeWebhookSecret: secret, now: () => now,
     stripePriceMonthly: "price_fixture", stripePriceYearly: "price_fixture_annual" });
   const email = "subscriber@example.test";
-  const { verifyBody } = await signInWithMagicLink(app, sent, email);
+  const { verifyBody } = await signInWithDevice(app, sent, email);
   now += 31 * 24 * 60 * 60_000;
   const check = () => app(new Request("https://example.com/entitlements/current",
     { headers: { authorization: "Bearer " + verifyBody.sessionToken } })).then(r => r.json());

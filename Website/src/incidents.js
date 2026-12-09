@@ -3,6 +3,7 @@ import { isDownloadID } from "./downloads.js";
 const MAX_REPORT_BYTES = 64 * 1024;
 const MAX_EVENTS = 256;
 export const LOG_RETENTION_AFTER_RESOLUTION = 7 * 24 * 60 * 60 * 1000;
+export const LOG_MAX_AGE = 30 * 24 * 60 * 60 * 1000;
 const OFFICE_APPS = ["Word", "Excel", "PowerPoint", "Outlook"];
 const VERSION = /^(?:unknown|[0-9.]{1,24})$/;
 const UTC_TIMESTAMP = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/;
@@ -89,11 +90,11 @@ export async function receiveIncident(request, { db, accountID, now, json }) {
   const report = validateReport(payload.report);
   if (!report) return json({ error: "Invalid diagnostic log." }, 400);
   const build = report.appBuild === "unknown" ? null : Number(report.appBuild);
-  const row = await db.prepare(`INSERT INTO incidents (id, received_at, account_id, app_version, build, log_json)
-    VALUES (?, ?, ?, ?, ?, ?)
+  const row = await db.prepare(`INSERT INTO incidents (id, received_at, account_id, app_version, build, log_json, log_expires_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET id = excluded.id
     WHERE incidents.account_id IS excluded.account_id AND incidents.log_json = excluded.log_json
-    RETURNING id`).bind(payload.incidentID, now, accountID, report.appVersion, build, JSON.stringify(report)).first();
+    RETURNING id`).bind(payload.incidentID, now, accountID, report.appVersion, build, JSON.stringify(report), now + LOG_MAX_AGE).first();
   return row ? json({ incidentID: row.id }, 201) : json({ error: "This incident ID already exists." }, 409);
 }
 

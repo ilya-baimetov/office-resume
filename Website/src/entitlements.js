@@ -1,11 +1,11 @@
-import { APP_SESSION_MILLIS, SIGN_IN_MILLIS, TRIAL_MILLIS, accountConfirmation, isoDate, randomToken } from "./accounts.js";
+import { isoDate, randomToken } from "./accounts.js";
 import { digest } from "./device-login.js";
 
 const HANDOFF_MILLIS = 15 * 60_000;
 
 const normalize = email => email.trim().toLowerCase();
 
-const latestSubscription = `
+export const latestSubscription = `
   SELECT stripe_subscription_id FROM subscriptions WHERE account_id = a.id
   ORDER BY status IN ('active','trialing') DESC,
     status IN ('past_due','unpaid','paused','incomplete') DESC,
@@ -21,32 +21,6 @@ export class D1EntitlementStore {
   constructor({ d1, now = Date.now }) {
     this.d1 = d1;
     this.now = now;
-  }
-
-  async createMagicLink(email) {
-    const code = randomToken();
-    const now = this.now();
-    await this.d1.prepare("INSERT INTO challenges (code_hash, email, created_at, expires_at) VALUES (?, ?, ?, ?)")
-      .bind(await digest(code), normalize(email), now, now + SIGN_IN_MILLIS).run();
-    return code;
-  }
-
-  async exchangeMagicLink(code) {
-    const key = await digest(code);
-    const sessionToken = randomToken();
-    const now = this.now();
-    const challenge = "code_hash = ?1 AND verifier_hash IS NULL AND expires_at > ?2";
-    const [, , redeemed] = await this.d1.batch([
-      this.d1.prepare(`INSERT INTO accounts (email, created_at, email_verified_at, trial_started_at, trial_ends_at)
-        SELECT email, ?2, ?2, ?2, ?3 FROM challenges WHERE ${challenge} ${accountConfirmation}`)
-        .bind(key, now, now + TRIAL_MILLIS),
-      this.d1.prepare(`INSERT INTO sessions (token_hash, account_id, kind, created_at, expires_at)
-        SELECT ?3, accounts.id, 'app', ?2, ?4 FROM challenges JOIN accounts USING (email)
-        WHERE ${challenge}`).bind(key, now, await digest(sessionToken), now + APP_SESSION_MILLIS),
-      this.d1.prepare(`DELETE FROM challenges WHERE ${challenge} RETURNING email`).bind(key, now),
-    ]);
-    const email = redeemed.results[0]?.email;
-    return email ? { email, sessionToken } : null;
   }
 
   async sessionByToken(sessionToken) {

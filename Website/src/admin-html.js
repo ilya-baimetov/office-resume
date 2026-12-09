@@ -85,7 +85,8 @@ export function dashboard(data, escape) {
   const message = Object.hasOwn(NOTICE_TEXT, notice) ? NOTICE_TEXT[notice] : "";
   return adminPage("Office Resume dashboard", `
     <header><div><h1>Office Resume dashboard</h1><p class="muted">${escape(email)}</p></div>
-    <div class="actions"><a class="button" href="/admin/installations">Version installs</a>
+    <div class="actions"><a class="button" href="/admin/accounts">Account lookup</a>
+    <a class="button" href="/admin/installations">Version installs</a>
     <a class="button" href="/admin/incidents">Support incidents</a>
     <form method="post" action="/admin/sign-out"><button>Sign out</button></form></div></header>
     <dl class="counts" aria-label="All-time totals">
@@ -124,6 +125,48 @@ export function dashboard(data, escape) {
         <tbody>${grantRows || '<tr><td colspan="2">No complimentary accounts.</td></tr>'}</tbody>
       </table></div>
     </section>`, false);
+}
+
+export function accountsPage({ account, email, notice }, escape) {
+  const sessions = account?.sessions.map(session =>
+    `<li>Signed in ${utcTime(session.created_at)} · expires ${utcTime(session.expires_at)}</li>`).join("");
+  const checkouts = account?.checkouts.map(checkout => `<tr>
+    <td><code>${escape(checkout.id)}</code></td>
+    <td>${escape(checkout.license_revoked_at != null ? "Revoked" : checkout.state)}</td>
+    <td>${utcTime(checkout.paid_at)}</td><td>${utcTime(checkout.updates_until)}</td>
+    <td>${checkout.refunded_cents}¢${checkout.dispute_status ? " · " + escape(checkout.dispute_status) : ""}</td>
+    <td><form method="post" action="/admin/accounts/recheck">
+      <input type="hidden" name="account" value="${escape(account.id)}">
+      <button name="checkout" value="${escape(checkout.id)}">Recheck in Stripe</button>
+    </form></td></tr>`).join("");
+  return adminPage("Account lookup", `<header><h1>Account lookup</h1><a href="/admin">Dashboard</a></header>
+    <form class="actions card" method="post" action="/admin/accounts">
+      <label>Account email <input type="email" name="email" value="${escape(email)}" required maxlength="254"></label>
+      <button>Look up account</button>
+    </form>
+    ${notice ? `<p role="status">${escape(notice)}</p>` : ""}
+    ${account ? `<section class="card"><h2>${escape(account.email)}</h2>
+      <dl>
+        <dt>Current access</dt><dd>${escape(account.access)}</dd>
+        <dt>Email verified</dt><dd>${utcTime(account.email_verified_at)}</dd>
+        <dt>Trial ends</dt><dd>${utcTime(account.trial_ends_at)}</dd>
+        <dt>Subscription</dt><dd>${account.plan ? escape(account.plan + " · " + account.status) : "—"}</dd>
+        <dt>Subscription period ends</dt><dd>${utcTime(account.period_ends_at)}</dd>
+        <dt>Last Stripe subscription sync</dt><dd>${utcTime(account.stripe_synced_at)}</dd>
+        <dt>Lifetime updates through</dt><dd>${utcTime(account.updates_until)}</dd>
+      </dl>
+      <h3>Active app sessions</h3>
+      ${sessions ? `<ul>${sessions}</ul>
+        <form class="actions" method="post" action="/admin/accounts/sign-out">
+          <input type="hidden" name="account" value="${escape(account.id)}">
+          <label><input type="checkbox" name="confirm" value="yes" required> Confirm sign-out on all Macs</label>
+          <button class="remove">Sign out all Macs</button>
+        </form>` : "<p>No active app sessions.</p>"}
+      <h3>Recent lifetime checkouts</h3>
+      ${checkouts ? `<div class="table-wrap"><table><thead><tr><th>Checkout</th><th>Status</th>
+        <th>Paid</th><th>Updates through</th><th>Refunds and disputes</th><th>Action</th>
+        </tr></thead><tbody>${checkouts}</tbody></table></div>` : "<p>No lifetime checkouts.</p>"}
+    </section>` : ""}`, false);
 }
 
 export function incidentsPage({ rows, page, hasNext }, escape) {

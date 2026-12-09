@@ -245,14 +245,15 @@ export class LaunchCheckouts {
       if (!["reserved", "payment_pending"].includes(row.state)) throw new Error("Paid checkout is not reserved.");
       await this.recordPayment(row, await this.retrieveSession(object.id), event.created);
     }
-    const confirmedAt = event.created * 1000;
-    if (Number.isSafeInteger(confirmedAt) && confirmedAt > 0) {
-      await this.db.prepare("UPDATE checkouts SET paid_at = ?, updates_until = ? WHERE id = ? AND state = 'paid' AND paid_at < ?")
-        .bind(confirmedAt, row.plan === "lifetime" ? updateAnniversary(confirmedAt) : null, id, confirmedAt).run();
+    // Recurring checkout receipts use the webhook timestamp when it is available.
+    const paidAt = event.created * 1000;
+    if (row.plan !== "lifetime" && Number.isSafeInteger(paidAt) && paidAt > 0) {
+      await this.db.prepare("UPDATE checkouts SET paid_at = ? WHERE id = ? AND state = 'paid' AND paid_at < ?")
+        .bind(paidAt, row.id, paidAt).run();
     }
   }
 
-  async recordPayment(row, session, confirmedAt) {
+  verifyPaidSession(row, session) {
     const line = session.line_items?.data?.[0];
     const lifetime = row.plan === "lifetime";
     if (session.status !== "complete" || session.payment_status !== "paid" || session.id !== row.stripe_session_id ||
@@ -262,26 +263,86 @@ export class LaunchCheckouts {
         line.price?.id !== row.stripe_price_id || session.amount_subtotal !== row.subtotal_cents || session.amount_total !== row.total_cents) {
       throw new Error("Checkout does not match the reserved Office Resume price.");
     }
+  }
+
+  async lifetimePayment(row, session) {
+    const id = objectID(session.payment_intent);
+    if (!id || (row.stripe_payment_intent_id && row.stripe_payment_intent_id !== id)) {
+      throw new Error("PaymentIntent does not match the lifetime checkout.");
+    }
+    const intent = await stripe(this.options, "payment_intents/" + encodeURIComponent(id) + "?expand[]=latest_charge");
+    const charge = intent.latest_charge;
+    const paidAt = charge?.created * 1000;
+    if (intent.id !== id || intent.status !== "succeeded" || intent.metadata?.office_resume_checkout !== row.id ||
+        !charge?.id || objectID(charge.payment_intent) !== id || charge.status !== "succeeded" ||
+        charge.paid !== true || charge.captured !== true || charge.currency !== row.currency ||
+        charge.amount_captured !== row.total_cents || !Number.isSafeInteger(paidAt) || paidAt <= 0 ||
+        !Number.isSafeInteger(charge.amount_refunded) || charge.amount_refunded < 0) {
+      throw new Error("Stripe charge does not match the paid lifetime checkout.");
+    }
+    // Lifetime Checkout uses automatic card capture. The successful charge
+    // anchors coverage even when Checkout or a webhook was created earlier or later.
+    return { id, chargeID: charge.id, paidAt, refunded: charge.amount_refunded, disputed: charge.disputed === true };
+  }
+
+  saveLifetimePayment(row, payment, disputeStatus = null, repair = false) {
+    return this.db.prepare(`UPDATE checkouts SET state = 'paid', paid_at = ?, updates_until = ?,
+      stripe_payment_intent_id = ?, refunded_cents = MAX(refunded_cents, ?),
+      dispute_status = CASE WHEN dispute_status = 'lost' THEN dispute_status ELSE COALESCE(?, dispute_status) END,
+      license_revoked_at = CASE WHEN ? >= total_cents OR ? = 'lost'
+        THEN COALESCE(license_revoked_at, ?) ELSE license_revoked_at END, reconcile_after = NULL
+      WHERE id = ? AND account_id = ? AND stripe_session_id = ?
+        AND (state IN (${OPEN_CHECKOUTS}) OR (? = 1 AND state = 'paid'))
+      RETURNING id`).bind(payment.paidAt, updateAnniversary(payment.paidAt), payment.id, payment.refunded,
+      disputeStatus, payment.refunded, disputeStatus, this.options.nowMillis(), row.id, row.account_id,
+      row.stripe_session_id, Number(repair)).first();
+  }
+
+  async recheckLifetime(accountID, checkoutID) {
+    const row = await this.db.prepare(`SELECT * FROM checkouts WHERE account_id = ? AND id = ?
+      AND plan = 'lifetime' AND stripe_session_id IS NOT NULL AND state IN ('paid', ${OPEN_CHECKOUTS})`)
+      .bind(accountID, checkoutID).first();
+    if (!row) return false;
+    const session = await this.retrieveSession(row.stripe_session_id);
+    if (session.status !== "complete" || session.payment_status !== "paid") return false;
+    this.verifyPaidSession(row, session);
+    const payment = await this.lifetimePayment(row, session);
+    let disputeStatus = null;
+    if (payment.disputed || row.dispute_status) {
+      const disputes = await stripe(this.options, "disputes?limit=100&charge=" + encodeURIComponent(payment.chargeID));
+      if (disputes.has_more !== false || !Array.isArray(disputes.data) || disputes.data.some(dispute =>
+        objectID(dispute.payment_intent) !== payment.id || objectID(dispute.charge) !== payment.chargeID ||
+        typeof dispute.status !== "string") || (!disputes.data.length && payment.disputed)) {
+        throw new Error("Stripe disputes do not match the lifetime charge.");
+      }
+      disputeStatus = (disputes.data.find(item => item.status === "lost") ?? disputes.data[0])?.status;
+    }
+    return Boolean(await this.saveLifetimePayment(row, payment, disputeStatus, true));
+  }
+
+  async recordPayment(row, session, confirmedAt) {
+    this.verifyPaidSession(row, session);
+    if (row.plan === "lifetime") {
+      await this.saveLifetimePayment(row, await this.lifetimePayment(row, session));
+      return;
+    }
     const paidAt = confirmedAt * 1000;
     if (!Number.isSafeInteger(paidAt) || paidAt <= 0) throw new Error("Missing payment timestamp.");
-    const writes = [];
-    if (!lifetime) {
-      const sub = session.subscription;
-      if (!sub?.id || sub.metadata?.office_resume_checkout !== row.id) throw new Error("Subscription does not match Checkout.");
-      const fields = this.subscriptionSnapshot(sub, row.stripe_price_id, row.plan);
-      // Schedule a fresh read even if a subscription webhook arrived before this receipt.
-      writes.push(this.db.prepare(`INSERT INTO subscriptions
+    const sub = session.subscription;
+    if (!sub?.id || sub.metadata?.office_resume_checkout !== row.id) throw new Error("Subscription does not match Checkout.");
+    const fields = this.subscriptionSnapshot(sub, row.stripe_price_id, row.plan);
+    // Schedule a fresh read even if a subscription webhook arrived before this receipt.
+    await this.db.batch([
+      this.db.prepare(`INSERT INTO subscriptions
         (stripe_subscription_id, account_id, checkout_id, stripe_customer_id, stripe_price_id, plan, status,
          period_ends_at, stripe_trial_ends_at, updated_at, reconcile_after)
         SELECT ?2, account_id, id, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9 FROM checkouts
         WHERE id = ?1 AND state IN (${OPEN_CHECKOUTS})`)
         .bind(row.id, sub.id, fields.customerID, fields.price, fields.plan, fields.status,
-          fields.periodEnd, fields.trialEnd, this.options.nowMillis()));
-    }
-    writes.push(this.db.prepare(`UPDATE checkouts SET state = 'paid', paid_at = ?, updates_until = ?,
-      stripe_payment_intent_id = ?, reconcile_after = NULL WHERE id = ? AND state IN (${OPEN_CHECKOUTS})`)
-      .bind(paidAt, lifetime ? updateAnniversary(paidAt) : null, objectID(session.payment_intent), row.id));
-    await this.db.batch(writes);
+          fields.periodEnd, fields.trialEnd, this.options.nowMillis()),
+      this.db.prepare(`UPDATE checkouts SET state = 'paid', paid_at = ?, reconcile_after = NULL
+        WHERE id = ? AND state IN (${OPEN_CHECKOUTS})`).bind(paidAt, row.id),
+    ]);
   }
 
   subscriptionSnapshot(sub, previousPrice, previousPlan) {

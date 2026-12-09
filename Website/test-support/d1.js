@@ -1,5 +1,7 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import { randomToken } from "../src/accounts.js";
+import { DeviceLoginStore, digest } from "../src/device-login.js";
 
 export function applyMigrations(sql, from = "") {
   const directory = new URL("../migrations/", import.meta.url);
@@ -42,6 +44,13 @@ export function database(t, { baselineOnly = false } = {}) {
 }
 
 export async function verifiedSession(store, email) {
-  const code = await store.createMagicLink(email);
-  return (await store.exchangeMagicLink(code)).sessionToken;
+  const devices = new DeviceLoginStore(store.d1, store.now);
+  const code = randomToken();
+  const verifier = randomToken();
+  const session = randomToken();
+  await devices.put(code, email.trim().toLowerCase(), await digest(verifier));
+  await devices.approve(code);
+  const account = await devices.exchange(code, verifier, session);
+  if (!account) throw new Error("Could not create test session");
+  return session;
 }

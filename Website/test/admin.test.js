@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { database, verifiedSession } from "../test-support/d1.js";
+import { applyMigrations, database, verifiedSession } from "../test-support/d1.js";
 import test from "node:test";
 import { createApp, D1EntitlementStore } from "../src/billing.js";
 import { downloadSource, serveDownload } from "../src/downloads.js";
-import { expireIncidentLogs, LOG_RETENTION_AFTER_RESOLUTION } from "../src/incidents.js";
+import { expireIncidentLogs, LOG_MAX_AGE, LOG_RETENTION_AFTER_RESOLUTION } from "../src/incidents.js";
 
 test("a complimentary grant remains active until reset", async t => {
   const { db, sql } = database(t);
@@ -97,9 +97,34 @@ test("diagnostic submission links only the verified account, retries safely, and
   assert.equal((await download()).status, 200);
   time += LOG_RETENTION_AFTER_RESOLUTION;
   assert.equal((await download()).status, 404);
+  const expiredDetail = await app(new Request(detail, { headers: { cookie } }));
+  assert.equal(expiredDetail.status, 200);
+  assert.match(await expiredDetail.text(), /The diagnostic log has expired/);
   await expireIncidentLogs(db, time);
   assert.equal(sql.prepare("SELECT log_json FROM incidents WHERE id = ?").get(id).log_json, null);
   assert.ok(sql.prepare("SELECT log_json FROM incidents WHERE id = ?").get(signedOutID).log_json);
+  time += LOG_MAX_AGE - LOG_RETENTION_AFTER_RESOLUTION;
+  await expireIncidentLogs(db, time);
+  const expiredOpen = sql.prepare("SELECT resolved_at, log_json FROM incidents WHERE id = ?").get(signedOutID);
+  assert.equal(expiredOpen.resolved_at, null);
+  assert.equal(expiredOpen.log_json, null);
+});
+
+test("the incident migration caps existing payloads without extending an earlier deadline", async t => {
+  const { db, sql } = database(t, { baselineOnly: true });
+  const uploaded = Date.UTC(2026, 10, 1);
+  const insert = sql.prepare(`INSERT INTO incidents (id, received_at, app_version, log_json, log_expires_at)
+    VALUES (?, ?, '0.5.0', '{}', ?)`);
+  insert.run("open", uploaded, null);
+  insert.run("early", uploaded, uploaded + LOG_RETENTION_AFTER_RESOLUTION);
+  insert.run("late", uploaded, uploaded + LOG_MAX_AGE + LOG_RETENTION_AFTER_RESOLUTION);
+  applyMigrations(sql, "0002");
+  const deadline = id => sql.prepare("SELECT log_expires_at FROM incidents WHERE id = ?").get(id).log_expires_at;
+  assert.equal(deadline("open"), uploaded + LOG_MAX_AGE);
+  assert.equal(deadline("early"), uploaded + LOG_RETENTION_AFTER_RESOLUTION);
+  assert.equal(deadline("late"), uploaded + LOG_MAX_AGE);
+  await expireIncidentLogs(db, uploaded + LOG_MAX_AGE);
+  assert.equal(sql.prepare("SELECT COUNT(*) AS count FROM incidents WHERE log_json IS NULL").get().count, 3);
 });
 
 test("Google callback uses Worker-compatible fetch and rejects redirects before creating a session", async t => {

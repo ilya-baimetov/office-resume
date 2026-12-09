@@ -57,6 +57,8 @@ Run `python3 scripts/publish-release.py --build --deploy` from a release checkou
 
 Public packaging runs the headless Mac and website regression tests before signing. Publishing existing artifacts runs the same gate before uploading. Run `python3 scripts/publish-release.py --check-tests` to run it without signing, production access or live Office fixtures.
 
+The website suite includes a smoke test of the real Worker with a fresh local D1 database and simulated Resend and Stripe responses. Install the pinned test dependencies with `npm ci --prefix Website` before running the suite directly.
+
 Increase `CFBundleVersion` for each public Mac release. Keep the earlier signed appcast entries and ZIPs available so lifetime buyers can install their newest eligible build.
 
 ## Download attribution
@@ -85,6 +87,8 @@ Open [officeresume.com/admin](https://officeresume.com/admin) and sign in with G
 Use **Complimentary access** to grant or remove free product access. The recipient verifies their email through the app's regular sign-in. A complimentary grant leaves existing Stripe subscriptions in place. When a grant is removed, the app falls back to the account's trial or paid access when it next checks the server.
 
 `accounts.is_admin` grants dashboard eligibility. Google sign-in issues an admin session. The Google OAuth client uses `https://officeresume.com/admin/google/callback` and requests the `openid email` scopes. Add authorized dashboard administrators to Google Auth Platform's test audience while the project is in testing mode.
+
+Use **Account lookup** to inspect access and active app sessions by email or revoke all app sessions for an account. **Recheck in Stripe** re-reads a lifetime checkout, its successful charge and disputes. Use it when a refund or dispute event was missed or a D1 restore rolled back a bound checkout or receipt. Stripe API keys used for billing need read access to PaymentIntents, charges and disputes.
 
 The installed app reports each observed build with a random installation ID and its existing account session. Each installation and build pair counts once and belongs to the verified email on its first report. A returning customer can link a fresh DMG download or in-app update to the same verified account after installation. A release before 0.4.4 can download an update that counts in **Downloads**, though the older app does not carry its download ID across the relaunch.
 

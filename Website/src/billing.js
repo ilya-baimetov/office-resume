@@ -13,7 +13,6 @@ export { D1EntitlementStore };
 const JSON_HEADERS = { "content-type": "application/json", "cache-control": "no-store" };
 const HTML_HEADERS = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "referrer-policy": "no-referrer", "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" };
 const SESSION_TTL_SECONDS = 90 * 24 * 60 * 60;
-const MAGIC_LINK_TTL_SECONDS = 15 * 60;
 const BILLING_ENTRY_TTL_SECONDS = 15 * 60;
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -240,13 +239,6 @@ function subscriptionToEntitlement(subscription, nowMillis) {
   };
 }
 
-function callbackBaseURL(options) {
-  const scheme = String(options.callbackScheme ?? "officeresume-direct").trim() || "officeresume-direct";
-  const host = String(options.callbackHost ?? "auth").trim() || "auth";
-  const path = String(options.callbackPath ?? "/complete").trim() || "/complete";
-  return new URL(`${scheme}://${host}${path.startsWith("/") ? path : `/${path}`}`);
-}
-
 function normalizeAPIBasePath(value) {
   const trimmed = String(value ?? "").trim();
   if (!trimmed || trimmed === "/") {
@@ -266,20 +258,13 @@ function apiURL(path, origin, options) {
   return new URL(apiPath(path, options), origin);
 }
 
-function callbackURLForSession(email, sessionToken, options) {
-  const url = callbackBaseURL(options);
-  url.searchParams.set("sessionToken", sessionToken);
-  url.searchParams.set("email", email);
-  return url.toString();
-}
-
 function callbackURLForBillingRefresh() {
   const url = new URL("office-resume://account/complete");
   url.searchParams.set("action", "billingRefresh");
   return url.toString();
 }
 
-async function sendMagicLinkEmail({ email, verifyURL, options, deviceSignIn = false }) {
+async function sendMagicLinkEmail({ email, verifyURL, options }) {
   if (typeof options.emailSender === "function") {
     await options.emailSender({ email, verifyURL });
     return;
@@ -291,9 +276,6 @@ async function sendMagicLinkEmail({ email, verifyURL, options, deviceSignIn = fa
     throw new Error("Resend is not configured");
   }
 
-  const instructions = deviceSignIn
-    ? "If you confirm on another device, reopen this link on the Mac where you started sign-in. The link expires in 15 minutes and can complete one sign-in."
-    : "Open this link on your Mac to sign in. It expires in 15 minutes and can only be opened once.";
   const response = await options.fetchImpl("https://api.resend.com/emails", {
     method: "POST", redirect: "manual", signal: AbortSignal.timeout(10000),
     headers: {
@@ -308,7 +290,7 @@ async function sendMagicLinkEmail({ email, verifyURL, options, deviceSignIn = fa
   <div style="max-width:480px;margin:0 auto;background:#ffffff;border:1px solid #0a0a0a;border-top:4px solid #e84057;border-radius:12px;padding:28px 24px;">
     <p style="margin:0 0 12px;font-family:'SF Mono',Menlo,Consolas,monospace;font-size:11px;font-weight:700;letter-spacing:0.12em;text-transform:uppercase;color:#b92e47;">Office Resume for Mac</p>
     <h1 style="margin:0 0 12px;font-size:22px;font-weight:800;letter-spacing:-0.03em;color:#0a0a0a;">Sign in to Office Resume</h1>
-    <p style="margin:0 0 22px;font-size:15px;line-height:1.6;color:#383838;">${instructions}</p>
+    <p style="margin:0 0 22px;font-size:15px;line-height:1.6;color:#383838;">If you confirm on another device, reopen this link on the Mac where you started sign-in. The link expires in 15 minutes and can complete one sign-in.</p>
     <p style="margin:0 0 22px;"><a href="${escapeHTML(verifyURL)}" style="display:inline-block;background:#0a0a0a;color:#ffffff;text-decoration:none;font-size:15px;font-weight:600;padding:12px 22px;border-radius:8px;">Sign in to Office Resume</a></p>
     <p style="margin:0;padding-top:16px;border-top:1px solid #e4e2dd;font-size:13px;line-height:1.5;color:#666666;">If you didn’t request this email, you can ignore it.</p>
   </div>
@@ -441,31 +423,10 @@ function renderCheckoutReturnPage({ callbackURL, siteOrigin = "" }) {
 export class InMemoryEntitlementStore {
   constructor(now = Date.now) {
     this.now = now;
-    this.magicLinks = new Map();
     this.sessions = new Map();
     this.subscriptions = new Map();
     this.trials = new Map();
     this.billingEntries = new Map();
-  }
-
-  async createMagicLink(email) {
-    const normalized = normalize(email);
-    const token = randomToken();
-    const expiresAt = this.now() + MAGIC_LINK_TTL_SECONDS * 1000;
-    this.magicLinks.set(token, { email: normalized, expiresAt });
-    return token;
-  }
-
-  async consumeMagicLink(token) {
-    const record = this.magicLinks.get(token);
-    if (!record) {
-      return null;
-    }
-    this.magicLinks.delete(token);
-    if (record.expiresAt < this.now()) {
-      return null;
-    }
-    return normalize(record.email);
   }
 
   async createSession(email) {
@@ -580,9 +541,6 @@ export function createApp(store = null, options = {}) {
     webhookToleranceSeconds,
     resendApiKey: options.resendApiKey ?? options.env?.RESEND_API_KEY ?? "",
     resendFromEmail: options.resendFromEmail ?? options.env?.RESEND_FROM_EMAIL ?? "",
-    callbackScheme: options.callbackScheme ?? options.env?.DIRECT_APP_CALLBACK_SCHEME ?? "officeresume-direct",
-    callbackHost: options.callbackHost ?? options.env?.DIRECT_VERIFY_REDIRECT_HOST ?? "auth",
-    callbackPath: options.callbackPath ?? options.env?.DIRECT_VERIFY_REDIRECT_PATH ?? "/complete",
     stripeSecretKey: stripeKeyFromEnvironment(options.env, options.stripeSecretKey),
     stripePortalConfiguration: options.env?.STRIPE_PORTAL_CONFIGURATION ?? "",
     stripeBillingReturnURL: options.stripeBillingReturnURL ?? options.env?.STRIPE_BILLING_RETURN_URL ?? "",
@@ -632,6 +590,7 @@ export function createApp(store = null, options = {}) {
       adminRoutes ??= createAdminRoutes({
         db: resolvedStore.d1, origin: options.adminOrigin ?? settings.SITE_ORIGIN ?? "https://officeresume.com",
         clientID: settings.ADMIN_GOOGLE_CLIENT_ID, clientSecret: settings.ADMIN_GOOGLE_CLIENT_SECRET,
+        recheckLifetime: (accountID, checkoutID) => launch.recheckLifetime(accountID, checkoutID),
         helpers: { nowMillis, fetchImpl, escapeHTML, normalize, parseRequestBody, randomToken, timingSafeEqual, digest },
       });
       return adminRoutes(request);
@@ -691,64 +650,10 @@ export function createApp(store = null, options = {}) {
         canSignIn,
         options: resolvedOptions,
         helpers: { json: jsonResponse, html: htmlResponse, body: parseRequestBody,
-          send: message => sendMagicLinkEmail({ ...message, deviceSignIn: true }), random: randomToken, url: apiURL },
+          send: sendMagicLinkEmail, random: randomToken, url: apiURL },
       });
       const outcome = await deviceRoutes(request, path);
       if (outcome) return outcome;
-    }
-
-    if (request.method === "POST" && path === "/auth/request-link") {
-      const body = await parseRequestBody(request);
-      const email = normalize(body.email);
-      if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-        return jsonResponse({ error: "A valid email is required." }, 400);
-      }
-      deviceStore ??= new DeviceLoginStore(resolvedStore.d1, nowMillis);
-      const allowedEmail = await deviceStore.limit(await digest("email:" + email), 3);
-      const allowedIP = await deviceStore.limit(await digest("IP:" + (request.headers.get("CF-Connecting-IP") ?? "local")), 18);
-      if (!allowedEmail || !allowedIP) return jsonResponse({ error: "Try again in 15 minutes." }, 429);
-
-      if (!await canSignIn(email)) return jsonResponse({ ok: true }, 202);
-      const token = await resolvedStore.createMagicLink(email);
-      const verifyURL = apiURL("/auth/verify", url.origin, resolvedOptions);
-      verifyURL.searchParams.set("token", token);
-
-      try {
-        await sendMagicLinkEmail({
-          email,
-          verifyURL: verifyURL.toString(),
-          options: { ...resolvedOptions, fetchImpl },
-        });
-      } catch {
-        return jsonResponse({ error: "Sign-in email is temporarily unavailable." }, 503);
-      }
-
-      return jsonResponse({ ok: true }, 202);
-    }
-
-    if (path === "/auth/verify" && ["GET", "POST"].includes(request.method)) {
-      const token = request.method === "GET" ? url.searchParams.get("token") : (await parseRequestBody(request)).token;
-      if (typeof token !== "string" || !/^[a-f0-9]{64}$/.test(token)) {
-        return jsonResponse({ error: "invalid token" }, 401);
-      }
-      if (request.method === "GET") {
-        return htmlResponse(renderBrandPage({
-          title: "Confirm your sign-in", heading: "Confirm your sign-in", siteOrigin: resolvedOptions.siteOrigin,
-          bodyHTML: `<form method="post" action="${escapeHTML(apiPath(path, resolvedOptions))}"><input type="hidden" name="token" value="${token}"><button class="btn btn-primary" type="submit">Confirm email</button></form>`,
-        }));
-      }
-      let result;
-      if (resolvedStore.d1) {
-        result = await resolvedStore.exchangeMagicLink(token);
-      } else {
-        const email = await resolvedStore.consumeMagicLink(token);
-        if (email) {
-          await resolvedStore.ensureTrialStart(email);
-          result = { email, sessionToken: await resolvedStore.createSession(email) };
-        }
-      }
-      if (!result) return jsonResponse({ error: "invalid token" }, 401);
-      return privateRedirect(callbackURLForSession(result.email, result.sessionToken, resolvedOptions), 302);
     }
 
     if (request.method === "POST" && path === "/auth/sign-out") {

@@ -40,6 +40,7 @@ def check_release_tests():
     # Live Office fixtures are opt-in. Release checks must leave the user's apps alone.
     headless_env = {key: value for key, value in os.environ.items() if not key.startswith("OFFICE_RESUME_")}
     run("swift", "test", "--disable-keychain", "--disable-netrc", env=headless_env)
+    run("npm", "ci", "--prefix", "Website", "--no-audit", "--no-fund")
     run("npm", "test", "--prefix", "Website")
 
 

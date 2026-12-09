@@ -2,5 +2,11 @@
   "name": "office-resume-website",
   "private": true,
   "type": "module",
-  "scripts": { "test": "node --test" }
+  "scripts": {
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "miniflare": "5.20261203.0-beta",
+    "wrangler": "4.171.1"
+  }
 }

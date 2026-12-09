@@ -22,7 +22,8 @@ async function fixture(t) {
     return store.createBillingEntry(email);
   };
   const sessions = new Map();
-  const opts = { wrongTotal: false, disabled: false, checkoutFailure: false };
+  const charges = new Map();
+  const opts = { wrongTotal: false, disabled: false, checkoutFailure: false, disputes: [] };
   const idempotency = new Map();
   async function fetchImpl(url, init) {
     const path = new URL(url).pathname.replace("/v1/", "");
@@ -74,6 +75,12 @@ async function fixture(t) {
       if (opts.readSubscription) return opts.readSubscription(sub);
       return Response.json(sub);
     }
+    if (path.startsWith("payment_intents/")) {
+      const id = path.split("/")[1];
+      const session = [...sessions.values()].find(session => session.payment_intent === id);
+      return Response.json({ id, status: "succeeded", metadata: session.metadata, latest_charge: charges.get(id) });
+    }
+    if (path === "disputes") return Response.json({ has_more: false, data: opts.disputes });
     throw new Error("Unexpected Stripe route " + path);
   }
   const app = createApp(store, { now: () => now, env, fetchImpl });
@@ -89,12 +96,20 @@ async function fixture(t) {
   const access = async (email, agent = "") => (await call("/entitlements/current", { headers: {
     Authorization: "Bearer " + await verifiedSession(store, email), "User-Agent": agent,
   } })).json();
-  const complete = async s => {
+  const markPaid = (s, paidAt = now / 1000) => {
     s.status = "complete"; s.payment_status = "paid";
+    if (s.payment_intent && !charges.has(s.payment_intent)) {
+      charges.set(s.payment_intent, { id: "ch_" + s.id, payment_intent: s.payment_intent,
+        amount_captured: s.amount_total, amount_refunded: 0, status: "succeeded",
+        paid: true, captured: true, currency: s.currency, created: paidAt });
+    }
+  };
+  const complete = async s => {
+    markPaid(s);
     return event("checkout.session.completed", s);
   };
   const recovery = new LaunchCheckouts(db, { catalog: launchCatalog(env), fetchImpl, stripeSecretKey: env.STRIPE_SECRET_KEY, nowMillis: () => now });
-  return { sql, db, sessions, store, createEntry, open, call, event, complete, access, opts, recovery, advance: days => { now += days * 86400_000; } };
+  return { sql, db, sessions, charges, store, createEntry, open, call, event, markPaid, complete, access, opts, recovery, advance: days => { now += days * 86400_000; } };
 }
 
 test("submitting each displayed launch offer creates a Stripe session at its advertised price", async t => {
@@ -187,6 +202,7 @@ test("valid signatures alone cannot grant a license for an unrelated price, amou
   assert.equal((await f.complete(s)).status, 503);
   assert.equal((await f.access(email)).plan, "trial");
   s.amount_total = 1999;
+  f.charges.get(s.payment_intent).amount_captured = 1999;
   assert.equal((await f.complete(s)).status, 200);
   assert.equal((await f.access(email)).plan, "lifetime");
 });
@@ -237,14 +253,12 @@ test("delayed expiry and payment webhooks recover against Stripe without freeing
   await f.open("paid@example.test", "lifetime");
   await f.open("expired@example.test", "lifetime");
   const [paid, expired] = f.sessions.values();
-  paid.status = "complete";
-  paid.payment_status = "paid";
+  f.markPaid(paid, paid.created + 600);
   expired.status = "expired";
   f.advance(1);
   await f.recovery.reconcileExpired();
-  assert.equal((await f.access("paid@example.test")).updatesUntil, "2029-02-28T13:00:00.000Z");
-  const paymentTime = paid.created + 600;
-  await f.event("checkout.session.completed", paid, paymentTime);
+  assert.equal((await f.access("paid@example.test")).updatesUntil, "2029-02-28T13:10:00.000Z");
+  await f.event("checkout.session.completed", paid, paid.created + 1200);
   assert.equal((await f.access("paid@example.test")).updatesUntil, "2029-02-28T13:10:00.000Z");
   assert.equal((await f.access("expired@example.test")).plan, "trial");
   assert.equal((await (await f.call("/billing/offers")).json()).offers.lifetime.remaining, 99);
@@ -362,8 +376,7 @@ test("Stripe recovery accepts the original price after rotation and continues pa
   await f.open("success@example.test", "lifetime");
   const [failed, success] = f.sessions.values();
   f.opts.unavailableSession = failed.id;
-  success.status = "complete";
-  success.payment_status = "paid";
+  f.markPaid(success);
   f.recovery.options.catalog.lifetime.price = "new_price";
   f.advance(1);
   await f.recovery.reconcileExpired();
@@ -413,6 +426,46 @@ test("a full lifetime refund revokes online access and preserves the paid receip
   assert.equal(receipt.refunded_cents, session.amount_total);
   assert.ok(receipt.license_revoked_at);
   assert.equal((await f.access(email)).plan, "trial");
+});
+
+test("on-demand recheck repairs a restored lifetime receipt and a missed refund without regranting access", async t => {
+  const f = await fixture(t);
+  const email = "recheck@example.test";
+  await f.open(email, "lifetime");
+  const session = [...f.sessions.values()][0];
+  f.markPaid(session, session.created + 600);
+  const row = f.sql.prepare("SELECT id, account_id FROM checkouts").get();
+  assert.equal(await f.recovery.recheckLifetime("another-account", row.id), false);
+  assert.equal(await f.recovery.recheckLifetime(row.account_id, row.id), true);
+  assert.equal((await f.access(email)).updatesUntil, "2029-02-28T13:10:00.000Z");
+  const charge = f.charges.get(session.payment_intent);
+  charge.amount_refunded = charge.amount_captured;
+  assert.equal(await f.recovery.recheckLifetime(row.account_id, row.id), true);
+  const read = () => f.sql.prepare("SELECT state, refunded_cents, license_revoked_at FROM checkouts").get();
+  const revoked = read();
+  assert.equal(revoked.state, "paid");
+  assert.equal(revoked.refunded_cents, charge.amount_captured);
+  assert.ok(revoked.license_revoked_at);
+  assert.equal((await f.access(email)).plan, "trial");
+  charge.amount_refunded = 0;
+  f.advance(1);
+  assert.equal(await f.recovery.recheckLifetime(row.account_id, row.id), true);
+  assert.deepEqual(read(), revoked);
+});
+
+test("on-demand recheck recovers a lost dispute whose webhook was missed", async t => {
+  const f = await fixture(t);
+  await f.open("disputed@example.test", "lifetime");
+  const session = [...f.sessions.values()][0];
+  await f.complete(session);
+  const row = f.sql.prepare("SELECT id, account_id FROM checkouts").get();
+  const charge = f.charges.get(session.payment_intent);
+  charge.disputed = true;
+  f.opts.disputes = [{ payment_intent: session.payment_intent, charge: charge.id, status: "lost" }];
+  assert.equal(await f.recovery.recheckLifetime(row.account_id, row.id), true);
+  const result = f.sql.prepare("SELECT dispute_status, license_revoked_at FROM checkouts").get();
+  assert.equal(result.dispute_status, "lost");
+  assert.ok(result.license_revoked_at);
 });
 
 test("the cron recovers a renewal whose webhook never arrives", async t => {
