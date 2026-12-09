@@ -54,6 +54,48 @@ final class PlannedSessionTests: XCTestCase {
         }
     }
 
+    func testNewPlannedQuitRetiresOnlyTheSupersededNamedInventory() async throws {
+        let prior = Date(timeIntervalSinceReferenceDate: 180)
+        let next = prior.addingTimeInterval(1)
+        let file = URL(fileURLWithPath: "/fixtures/report.docx")
+        let windows = [Window(file: file)]
+        var previous = PlannedHost(generation: UUID(), launch: prior, pid: 11, windows: windows,
+                                   resumedLaunch: prior, capturedAt: prior)
+        let replacement = PlannedHost(generation: UUID(), launch: next, pid: 12, windows: windows, capturedAt: next)
+        func write(_ entry: PlannedHost, path: String) throws -> URL {
+            let folder = entry.directory(.word, in: root)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let metadata = folder.appendingPathComponent("editor.json")
+            let json: [String: Any] = ["version": 1, "app": Office.word.rawValue,
+                "instance": ["pid": entry.pid, "launch": entry.launch.timeIntervalSinceReferenceDate],
+                "items": [["id": UUID().uuidString, "name": "report.docx", "path": path, "protected": true, "closed": true]]]
+            try JSONSerialization.data(withJSONObject: json).write(to: metadata)
+            return metadata
+        }
+        let older = try write(previous, path: "")
+        let newer = try write(replacement, path: file.path)
+        let candidate = PlannedSession(version: 1, hosts: [Office.word.rawValue: replacement])
+        try candidate.write(root)
+        XCTAssertFalse(retireSupersededEditorInventory(.word, previous: previous, replacement: replacement, root: root))
+        _ = try write(previous, path: file.path)
+        previous.skippedItems = 1
+        XCTAssertFalse(retireSupersededEditorInventory(.word, previous: previous, replacement: replacement, root: root))
+        previous.skippedItems = nil
+        let unrelated = older.deletingLastPathComponent().appendingPathComponent("keep")
+        try Data("Retain".utf8).write(to: unrelated)
+        XCTAssertFalse(retireSupersededEditorInventory(.word, previous: previous, replacement: replacement, root: root))
+        try FileManager.default.removeItem(at: unrelated)
+        let old = PlannedSession(version: 1, hosts: [Office.word.rawValue: previous])
+        try old.write(root)
+        let failures = try await publishAndQuit(candidate, ready: [.word], root: root, previous: old) { _, _, root in
+            XCTAssertEqual(try PlannedSession.read(root)?.hosts[Office.word.rawValue]?.generation, replacement.generation)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: older.path))
+        }
+        XCTAssertTrue(failures.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: older.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: newer.path))
+    }
+
     func testEmptyQuitPreservesLastCheckpointAndConcurrentCommandIsRejected() async throws {
         let entry = PlannedHost(generation: UUID(), launch: Date(), pid: 11, windows: [])
         try PlannedSession(version: 1, hosts: [Office.outlook.rawValue: entry]).write(root)

@@ -30,13 +30,18 @@ function validateEvent(event) {
       !["install", "relaunch"].includes(stage) || !between(updateBuilds.previous, 1, 9_999_999_999) ||
       !between(updateBuilds.target, updateBuilds.previous + 1, 9_999_999_999))) return null;
   if (stage === "relaunch" && (!updateBuilds || !["succeeded", "failed"].includes(outcome))) return null;
-  if (recovery !== undefined && (!hasOnlyFields(recovery, ["dispatch", "confirmation", "layout", "retries"]) ||
+  if (recovery !== undefined && (!hasOnlyFields(recovery, ["dispatch", "confirmation", "layout", "retries", "windows"]) ||
       stage !== "restore" || !app || !["monitoring", "resumeOffice"].includes(operation) ||
       !["succeeded", "failed"].includes(outcome) ||
       ![recovery.dispatch, recovery.confirmation, recovery.layout].every(value => between(value, 0, 86400000)) ||
       !between(recovery.retries, 0, 100000))) return null;
+  const windows = recovery?.windows;
+  const windowFields = ["opened", "unopened", "recreated", "missing", "placed", "unplaced"];
+  if (windows !== undefined && (!hasOnlyFields(windows, windowFields) ||
+      !windowFields.every(key => between(windows[key], 0, 100000)))) return null;
   const builds = updateBuilds && { previous: updateBuilds.previous, target: updateBuilds.target };
-  const timing = recovery && { dispatch: recovery.dispatch, confirmation: recovery.confirmation, layout: recovery.layout, retries: recovery.retries };
+  const timing = recovery && { dispatch: recovery.dispatch, confirmation: recovery.confirmation, layout: recovery.layout,
+    retries: recovery.retries, windows: windows && Object.fromEntries(windowFields.map(key => [key, windows[key]])) };
   return { timestamp, operation, stage, outcome, app, errorKind, errorCode, elapsedMilliseconds, updateBuilds: builds, recovery: timing };
 }
 
@@ -113,6 +118,10 @@ export function incidentText(incident) {
     if (elapsedMilliseconds !== undefined) fields.push(`${elapsedMilliseconds}ms`);
     if (updateBuilds) fields.push(`build ${updateBuilds.previous} → ${updateBuilds.target}`);
     if (recovery) fields.push(`dispatch ${recovery.dispatch}ms, confirmation ${recovery.confirmation}ms, layout ${recovery.layout}ms, retries ${recovery.retries}`);
+    if (recovery?.windows) {
+      const { opened, unopened, recreated, missing, placed, unplaced } = recovery.windows;
+      fields.push(`files opened ${opened}, unopened ${unopened}`, `windows recreated ${recreated}, missing ${missing}, placed ${placed}, unplaced ${unplaced}`);
+    }
     lines.push(fields.filter(field => field !== undefined).join(" · "));
   }
   return lines.join("\n") + "\n";

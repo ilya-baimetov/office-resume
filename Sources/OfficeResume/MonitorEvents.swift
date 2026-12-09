@@ -157,6 +157,8 @@ final class MonitorEvents {
     private let continuation: AsyncStream<Void>.Continuation
     private let center: NotificationCenter
     private var listeners: [NSObjectProtocol] = []
+    private var displayListener: NSObjectProtocol?
+    private(set) var displayTopology = EditorDisplayTopology.current()
     private var hosts: [Office: HostWindowObserver] = [:]
     private var pending = Set<Office>()
     private var flush: DispatchWorkItem?
@@ -166,11 +168,17 @@ final class MonitorEvents {
          runningApplication: (Office) -> NSRunningApplication? = { $0.running }) {
         self.center = center
         (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        displayListener = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.displayTopology = EditorDisplayTopology.current() }
+        }
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification,
                      NSWorkspace.didActivateApplicationNotification, NSWorkspace.didWakeNotification] {
             listeners.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
                 MainActor.assumeIsolated {
                     if name == NSWorkspace.didWakeNotification {
+                        self?.displayTopology = EditorDisplayTopology.current()
                         self?.signal(Self.observedApps)
                     } else if let process = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                               let id = process.bundleIdentifier, let app = Office(rawValue: id) {
@@ -247,6 +255,7 @@ final class MonitorEvents {
 
     func stop() {
         for listener in listeners { center.removeObserver(listener) }
+        if let displayListener { NotificationCenter.default.removeObserver(displayListener) }
         flush?.cancel()
         hosts.removeAll()
         continuation.finish()

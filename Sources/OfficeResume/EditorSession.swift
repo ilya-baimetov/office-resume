@@ -70,6 +70,41 @@ private struct EditorInventory: Codable {
     }
 }
 
+@discardableResult
+func retireSupersededEditorInventory(_ app: Office, previous: PlannedHost, replacement: PlannedHost, root: URL) -> Bool {
+    guard app != .outlook, previous.generation != replacement.generation,
+          previous.resumedLaunch != nil, previous.skippedItems ?? 0 == 0, previous.quitIncomplete != true,
+          let before = previous.capturedAt, let after = replacement.capturedAt, after > before else { return false }
+    // An interrupted command can still own the old generation even after the
+    // current-session pointer was replaced.
+    do {
+        guard let published = try PlannedSession.read(root),
+              published.hosts[app.rawValue]?.generation == replacement.generation else { return false }
+        if try interruptedHost(app, in: root)?.generation == previous.generation { return false }
+    } catch { return false }
+    let older = previous.directory(app, in: root)
+    let newer = replacement.directory(app, in: root)
+    let metadata = older.appendingPathComponent("editor.json")
+    guard (try? profileDestination(metadata.path)) != nil,
+          (try? profileDestination(newer.appendingPathComponent("editor.json").path)) != nil,
+          (try? FileManager.default.contentsOfDirectory(atPath: older.path)) == ["editor.json"],
+          (try? metadata.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
+          let oldInventory = try? EditorInventory.load(older, app),
+          let newInventory = try? EditorInventory.load(newer, app),
+          !oldInventory.items.isEmpty, oldInventory.items.allSatisfy({ !$0.path.isEmpty && editorDocumentURL($0.path) != nil }),
+          Set(oldInventory.items.compactMap { editorDocumentURL($0.path) }).isSubset(of:
+            Set(newInventory.items.compactMap { editorDocumentURL($0.path) })),
+          previous.windows.allSatisfy({ $0.file != nil }) else { return false }
+    let coverage = namedWindowCoverage(replacement.windows)
+    guard namedWindowCoverage(previous.windows).allSatisfy({ coverage[$0.key, default: 0] >= $0.value }),
+          unlink(metadata.path) == 0 else { return false }
+    // Never recursively remove an inventory or a generation that can contain
+    // another host's checkpoint or recovery artifacts.
+    _ = rmdir(older.path)
+    _ = rmdir(older.deletingLastPathComponent().path)
+    return true
+}
+
 func editorTool(_ path: String, _ args: [String], input: String? = nil, work: URL? = nil,
                 timeout: DispatchTimeInterval = .seconds(20)) throws -> Data {
     try runSubprocess(path, args, input: input, work: work, timeout: timeout)
@@ -884,7 +919,9 @@ func beginNamedEditorCheckpoint(_ app: Office, views: [Window], metrics: Recover
     )
     let restored = views.filter { $0.file.map(opened.contains) == true }
     let skipped = paths.subtracting(opened).count + views.filter { $0.file == nil }.count
-    return try await beginNamedWindowLayout(app: app, savedWindows: pendingNamedLayout(restored, placed: placed),
+    let pending = pendingNamedLayout(restored, placed: placed)
+    if pending.count < restored.count { metrics?.addWindows(WindowRestoreCounts(placed: restored.count - pending.count)) }
+    return try await beginNamedWindowLayout(app: app, savedWindows: pending,
                                        process: process, inventory: inventory, identity: identity, metrics: metrics) {
         if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
     }
@@ -967,6 +1004,9 @@ private func restoreNamedEditorFiles(_ host: EditorAdapter, process: NSRunningAp
         else { try host.openCloud(file) }
     }, metrics: metrics)
     try Task.checkCancellation()
+    let requested = Set(files)
+    metrics?.addWindows(WindowRestoreCounts(opened: opened.intersection(requested).count,
+                                            unopened: requested.subtracting(opened).count))
     let layoutStarted = ContinuousClock.now
     defer { metrics?.add(\.layout, since: layoutStarted) }
     let frames = layoutViews ?? views
@@ -1531,6 +1571,7 @@ func beginEditorSessionRestore(_ app: Office, from directory: URL, process captu
     // Untitled recovery can rebuild Office windows after the named-file confirmation.
     let inventory = namedViews.isEmpty || state.items.contains { $0.path.isEmpty } ? nil : namedInventory
     let pendingLayout = inventory == nil ? layout : pendingNamedLayout(layout, placed: placed)
+    if pendingLayout.count < layout.count { metrics?.addWindows(WindowRestoreCounts(placed: layout.count - pendingLayout.count)) }
     return try await beginNamedWindowLayout(app: app, savedWindows: pendingLayout, process: process, inventory: inventory,
                                             identity: inventory == nil ? nil : identity, metrics: metrics) { skipped }
 }

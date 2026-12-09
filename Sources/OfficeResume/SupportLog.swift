@@ -20,18 +20,50 @@ struct UpdateBuilds: Codable, Equatable, Sendable {
     var text: String { "build \(previous) → \(target)" }
 }
 
+struct WindowRestoreCounts: Codable, Equatable, Sendable {
+    var opened = 0
+    var unopened = 0
+    var recreated = 0
+    var missing = 0
+    var placed = 0
+    var unplaced = 0
+
+    var isValid: Bool { [opened, unopened, recreated, missing, placed, unplaced].allSatisfy { (0...100_000).contains($0) } }
+    var layoutIncomplete: Bool { missing > 0 || unplaced > 0 }
+    var layoutIssue: String {
+        var details: [String] = []
+        if missing > 0 { details.append("Windows not recreated: \(missing)") }
+        if unplaced > 0 { details.append("Window placements not completed: \(unplaced)") }
+        return details.joined(separator: "\n")
+    }
+
+    mutating func add(_ counts: Self) {
+        opened = min(100_000, opened + counts.opened)
+        unopened = min(100_000, unopened + counts.unopened)
+        recreated = min(100_000, recreated + counts.recreated)
+        missing = min(100_000, missing + counts.missing)
+        placed = min(100_000, placed + counts.placed)
+        unplaced = min(100_000, unplaced + counts.unplaced)
+    }
+}
+
 struct RecoveryTiming: Codable, Equatable, Sendable {
     var dispatch = 0
     var confirmation = 0
     var layout = 0
     var retries = 0
+    var windows: WindowRestoreCounts? = nil
 
     var isValid: Bool {
         [dispatch, confirmation, layout].allSatisfy { (0...86_400_000).contains($0) } &&
-            (0...100_000).contains(retries)
+            (0...100_000).contains(retries) && windows?.isValid != false
     }
 
-    var text: String { "dispatch \(dispatch)ms, confirmation \(confirmation)ms, layout \(layout)ms, retries \(retries)" }
+    var text: String {
+        let phases = "dispatch \(dispatch)ms, confirmation \(confirmation)ms, layout \(layout)ms, retries \(retries)"
+        guard let windows else { return phases }
+        return phases + " · files opened \(windows.opened), unopened \(windows.unopened) · windows recreated \(windows.recreated), missing \(windows.missing), placed \(windows.placed), unplaced \(windows.unplaced)"
+    }
 }
 
 // One instance belongs to one host's explicit or automatic replay. Nothing is
@@ -53,6 +85,15 @@ final class RecoveryMetrics: @unchecked Sendable {
     func retried() {
         lock.withLock {
             timing.retries = min(100_000, timing.retries + 1)
+            measured = true
+        }
+    }
+
+    func addWindows(_ counts: WindowRestoreCounts) {
+        lock.withLock {
+            var windows = timing.windows ?? WindowRestoreCounts()
+            windows.add(counts)
+            timing.windows = windows
             measured = true
         }
     }
@@ -332,9 +373,20 @@ actor SupportLog {
         if entries.isEmpty {
             if files.fileExists(atPath: path.path) { try files.removeItem(at: path) }
         } else {
-            let data = try JSONEncoder().encode(entries)
-            guard data.count <= Self.maximumBytes else { throw CocoaError(.fileWriteOutOfSpace) }
+            // Leave room for UTC timestamps and the report envelope on upload.
+            let budget = Self.maximumBytes - 8 * 1024
+            let encoder = JSONEncoder()
+            var retained = entries[...]
+            var data = try encoder.encode(entries)
+            while data.count > budget, retained.count > 1 {
+                let discard = max(1, retained.count * (data.count - budget) / data.count)
+                retained = retained.dropFirst(discard)
+                data = try encoder.encode(Array(retained))
+            }
+            guard data.count <= budget else { throw CocoaError(.fileWriteOutOfSpace) }
             try Self.writePrivate(data, to: path)
+            scheduleExpiry(for: Array(retained))
+            return
         }
         scheduleExpiry(for: entries)
     }

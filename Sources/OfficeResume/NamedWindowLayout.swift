@@ -34,6 +34,76 @@ func namedViewAssignments(saved: [Window], live: [Window],
     return result
 }
 
+struct EditorDisplayTopology: Codable, Equatable {
+    private let frames: [CGRect]
+
+    init?(displays: [CGRect]) {
+        guard let primary = displays.first, !primary.isEmpty else { return nil }
+        // The primary display determines AX coordinates. Secondary enumeration order can vary.
+        frames = [primary] + displays.dropFirst().sorted {
+            [$0.minX, $0.minY, $0.width, $0.height].lexicographicallyPrecedes([$1.minX, $1.minY, $1.width, $1.height])
+        }
+    }
+
+    @MainActor static func current() -> Self? { Self(displays: screenBounds().map(\.display)) }
+}
+
+struct EditorDisplayLayouts: Codable, Equatable {
+    private struct Profile: Codable, Equatable {
+        let topology: EditorDisplayTopology
+        let windows: [Window]
+    }
+
+    private var profiles: [Profile] = []
+    private var active: EditorDisplayTopology?
+    private var preserving = false
+
+    mutating func capture(_ windows: [Window], on topology: EditorDisplayTopology) {
+        let profile = profiles.first { $0.topology == topology }
+        if active != topology {
+            active = topology
+            preserving = profile != nil
+        }
+        // macOS may reposition live windows on reconnection. Keep the remembered
+        // arrangement until a capture shows that arrangement again.
+        if preserving, let profile {
+            let current = Dictionary(grouping: windows, by: \.file)
+            let shared = Dictionary(grouping: profile.windows, by: \.file).filter { current[$0.key] != nil }
+            guard !shared.isEmpty, shared.allSatisfy({ file, saved in
+                var candidates = current[file] ?? []
+                guard saved.count == candidates.count else { return false }
+                for var frame in saved {
+                    frame.minimized = nil
+                    guard let index = candidates.firstIndex(where: { exactFrameMatches(frame, $0) }) else { return false }
+                    candidates.remove(at: index)
+                }
+                return true
+            }) else { return }
+            preserving = false
+        }
+        profiles.removeAll { $0.topology == topology }
+        profiles.insert(Profile(topology: topology, windows: windows), at: 0)
+        if profiles.count > 4 { profiles.removeLast(profiles.count - 4) }
+    }
+
+    func preferredWindows(_ latest: [Window], on topology: EditorDisplayTopology?) -> [Window] {
+        guard let topology, let profile = profiles.first(where: { $0.topology == topology }) else { return latest }
+        let preferred = Dictionary(grouping: profile.windows, by: \.file)
+        let counts = Dictionary(grouping: latest, by: \.file).mapValues(\.count)
+        var next: [URL: Int] = [:]
+        return latest.map { window in
+            guard let file = window.file, let options = preferred[file], options.count == counts[file] else { return window }
+            let index = next[file, default: 0]
+            next[file] = index + 1
+            var remembered = options[index]
+            remembered.position = remembered.position ?? window.position
+            remembered.size = remembered.size ?? window.size
+            remembered.minimized = window.minimized
+            return remembered
+        }
+    }
+}
+
 private func screenBounds(from screens: [(display: CGRect, visible: CGRect)]? = nil) -> [(display: CGRect, visible: CGRect)] {
     if let screens { return screens }
     let read: () -> [(display: CGRect, visible: CGRect)] = {
@@ -191,7 +261,10 @@ func beginNamedWindowLayout<T>(app: Office, savedWindows: [Window], process: NSR
     try Task.checkCancellation()
     guard let initial = inventory ?? (try? windows(process).map {
         ObservedNamedView(handle: $0, frame: recordEditorWindow($0))
-    }) else { return .finished(try completed()) }
+    }) else {
+        metrics?.addWindows(WindowRestoreCounts(unplaced: groups.values.reduce(0) { $0 + $1.count }))
+        return .finished(try completed())
+    }
     let screens = await MainActor.run { screenBounds() }
     let command: AdditionalViewCommand = app == .excel ? .workbookCommand : .windowMenu(requiresActivation: app == .word)
     let focusFiles = app == .word ? wordLayoutFilesNeedingFocus(groups, observed: initial.map(\.frame)) : []
@@ -227,7 +300,7 @@ private func restoreNamedViews(app: Office, groups: [URL: [Window]], process: NS
         if currentIdentity?.files.contains(expected) == true { return readFrame(view).file.map(namedLayoutURL) }
         return editorWindowURL(view).map(namedLayoutURL)
     }
-    try await restoreNamedWindowGroups(groups, initial: initial, screens: screens, refresh: { file in
+    let counts = try await restoreNamedWindowGroups(groups, initial: initial, screens: screens, refresh: { file in
         guard !process.isTerminated else { throw Failure("The editor restarted while restoring windows.") }
         return try windows(process).filter { fileOf($0, for: file) == file }
     }, measure: readFrame, observe: { read, ready in
@@ -250,13 +323,14 @@ private func restoreNamedViews(app: Office, groups: [URL: [Window]], process: NS
             })
         }
     }, move: { target, file, frame in
-        guard !process.isTerminated else { return }
+        guard !process.isTerminated else { throw Failure("The editor closed during window placement.") }
         let current = readFrame(target)
-        guard current.file.map(namedLayoutURL) == file, !exactFrameMatches(frame, current) else { return }
-        try place(target, frame)
+        guard current.file.map(namedLayoutURL) == file else { throw Failure("The window changed before placement.") }
+        if !exactFrameMatches(frame, current) { try place(target, frame) }
     }, onSkip: { file, error in
         print("\(app): skipped layout for \(file.lastPathComponent) (\(error.localizedDescription))")
     })
+    metrics?.addWindows(counts)
 }
 
 private func localizedMenuTitles(for key: String, fallback: String, in process: NSRunningApplication) -> Set<String> {
@@ -318,22 +392,26 @@ private func addViewFromWindowMenu(file: URL, target: AXUIElement, process: NSRu
     }
 }
 
-func restoreNamedWindowGroups<Handle>(_ groups: [URL: [Window]], initial: [ObservedNamedView<Handle>],
+@discardableResult
+func restoreNamedWindowGroups<Handle: Equatable>(_ groups: [URL: [Window]], initial: [ObservedNamedView<Handle>],
                                     screens: [(display: CGRect, visible: CGRect)],
                                     refresh: @escaping (URL) throws -> [Handle], measure: (Handle) -> Window,
                                     observe: (() throws -> [Handle], ([Handle]) -> Bool) async throws -> [Handle],
                                     add: (URL, Handle, Int) async throws -> Void,
-                                    move: (Handle, URL, Window) throws -> Void, onSkip: (URL, Error) -> Void) async throws {
+                                    move: (Handle, URL, Window) throws -> Void,
+                                    onSkip: (URL, Error) -> Void) async throws -> WindowRestoreCounts {
     var liveByFile: [URL: [ObservedNamedView<Handle>]] = [:]
     for view in initial {
         if let file = view.frame.file { liveByFile[namedLayoutURL(file), default: []].append(view) }
     }
+    var counts = WindowRestoreCounts()
     for (file, saved) in groups {
         try Task.checkCancellation()
+        let previousViews = liveByFile[file] ?? []
+        var handles = previousViews.map(\.handle)
+        var known = previousViews
         do {
             func read() throws -> [Handle] { try refresh(file) }
-            let previousViews = liveByFile[file] ?? []
-            var handles = previousViews.map(\.handle)
             if handles.isEmpty {
                 handles = try read()
                 if handles.isEmpty { handles = try await observe(read, { !$0.isEmpty }) }
@@ -348,9 +426,11 @@ func restoreNamedWindowGroups<Handle>(_ groups: [URL: [Window]], initial: [Obser
                     handles = try await observe(read, { $0.count != previous })
                 }
                 guard handles.count == previous + 1 else { break }
+                counts.recreated += 1
             }
             let frames = inventoryChanged ? handles.map(measure) : previousViews.map(\.frame)
-            guard let assignments = try? namedViewAssignments(saved: saved, live: frames, screens: screens) else { continue }
+            known = zip(handles, frames).map { ObservedNamedView(handle: $0, frame: $1) }
+            let assignments = try namedViewAssignments(saved: saved, live: frames, screens: screens)
             for pair in assignments {
                 var frame = saved[pair.saved]
                 if let origin = frame.position, let size = frame.size,
@@ -358,12 +438,31 @@ func restoreNamedWindowGroups<Handle>(_ groups: [URL: [Window]], initial: [Obser
                     frame.position = projected.origin
                     frame.size = projected.size
                 }
-                if !exactFrameMatches(frame, frames[pair.live]) { try? move(handles[pair.live], file, frame) }
+                do {
+                    if !exactFrameMatches(frame, frames[pair.live]) { try move(handles[pair.live], file, frame) }
+                    counts.placed += 1
+                } catch is CancellationError { throw CancellationError() }
+                catch {
+                    counts.unplaced += 1
+                    onSkip(file, error)
+                }
             }
         } catch is CancellationError { throw CancellationError() }
         catch {
             // Window layout placement is best-effort: keep restoring remaining views without failing.
+            var confirmed = known.filter { handles.contains($0.handle) }.map(\.frame)
+            var matching = 0
+            for frame in saved {
+                if let index = confirmed.firstIndex(where: { namedFrameMatches(frame, $0, screens: screens) }) {
+                    matching += 1
+                    confirmed.remove(at: index)
+                }
+            }
+            counts.placed += matching
+            counts.missing += max(0, saved.count - handles.count)
+            counts.unplaced += min(saved.count, handles.count) - matching
             onSkip(file, error)
         }
     }
+    return counts
 }

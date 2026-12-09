@@ -66,6 +66,62 @@ final class NamedWindowLayoutTests: XCTestCase {
         XCTAssertFalse(namedFrameMatches(offscreen, offscreen, screens: [left]))
     }
 
+    func testDisplayProfilesKeepTheDockedArrangementAcrossUndockingAndRelaunch() throws {
+        let laptop = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let external = CGRect(x: 1440, y: 0, width: 1600, height: 1000)
+        let docked = try XCTUnwrap(EditorDisplayTopology(displays: [laptop, external]))
+        let single = try XCTUnwrap(EditorDisplayTopology(displays: [laptop]))
+        let dockedWindows = [view(20), view(1500)]
+        let singleWindows = [view(40), view(660)]
+        var layouts = EditorDisplayLayouts()
+        layouts.capture(dockedWindows, on: docked)
+        layouts.capture(singleWindows, on: single)
+        // macOS already moved the windows onto the laptop before we reconnected.
+        layouts.capture(singleWindows, on: docked)
+        let encoded = try JSONEncoder().encode(layouts)
+        layouts = try JSONDecoder().decode(EditorDisplayLayouts.self, from: encoded)
+        XCTAssertEqual(layouts.preferredWindows(singleWindows, on: docked), dockedWindows)
+        XCTAssertEqual(layouts.preferredWindows(singleWindows, on: single), singleWindows)
+        // A newly arranged workspace must keep the current file roster and view multiplicity.
+        let current = [view(300), view(100, "/Another.xlsx")]
+        XCTAssertEqual(layouts.preferredWindows(current, on: docked), current)
+        layouts.capture(Array(dockedWindows.reversed()), on: docked)
+        let repositioned = [view(40), view(1700)]
+        layouts.capture(repositioned, on: docked)
+        XCTAssertEqual(layouts.preferredWindows(singleWindows, on: docked), repositioned)
+    }
+
+    func testMissingViewAndRejectedPlacementDoNotMaskAnotherFilesSuccess() async throws {
+        let first = view(10, "/first.xlsx")
+        let second = view(20, "/second.xlsx")
+        let third = view(30, "/third.xlsx")
+        let firstFile = try XCTUnwrap(first.file)
+        let secondFile = try XCTUnwrap(second.file)
+        let thirdFile = try XCTUnwrap(third.file)
+        var reads = 0
+        var moves: Set<Int> = []
+        var skipped: Set<URL> = []
+        let counts = try await restoreNamedWindowGroups(
+            [firstFile: [first, view(900, "/first.xlsx")], secondFile: [second], thirdFile: [third]],
+            initial: [.init(handle: 1, frame: first), .init(handle: 2, frame: view(400, "/second.xlsx")),
+                      .init(handle: 3, frame: view(500, "/third.xlsx"))], screens: [], refresh: { _ in
+                reads += 1
+                return []
+            }, measure: { _ in XCTFail("The existing inventory has frames"); return Window() },
+            observe: { _, _ in XCTFail("Observing a rejected command would be redundant"); return [] },
+            add: { file, _, _ in
+                XCTAssertEqual(file, firstFile)
+                throw Failure("The editor declined to create a second view.")
+            }, move: { handle, file, _ in
+                moves.insert(handle)
+                if file == secondFile { throw Failure("The editor rejected the move.") }
+            }, onSkip: { file, _ in skipped.insert(file) })
+        XCTAssertEqual(counts, WindowRestoreCounts(missing: 1, placed: 2, unplaced: 1))
+        XCTAssertEqual(moves, [2, 3])
+        XCTAssertEqual(skipped, [firstFile, secondFile])
+        XCTAssertEqual(reads, 0)
+    }
+
     func testOnlyWordFilesMissingAnAdditionalViewNeedTheFocusGate() throws {
         let single = view(0, "/one.docx")
         let missing = [view(0, "/two.docx"), view(500, "/two.docx")]

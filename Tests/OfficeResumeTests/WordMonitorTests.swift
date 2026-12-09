@@ -246,6 +246,34 @@ final class WordMonitorTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: file), newer)
     }
 
+    func testArchiveRetirementRequiresNewerCaptureAndCoverageOfAllNamedViews() throws {
+        let now = Date(timeIntervalSinceReferenceDate: 900)
+        let app = Office.word
+        let covered = Window(file: URL(fileURLWithPath: "/fixtures/current.docx"))
+        let missing = Window(file: URL(fileURLWithPath: "/fixtures/missing.docx"))
+        func archive(_ windows: [Window], date: Date, name: String? = nil) throws -> URL {
+            let url = sandbox.appendingPathComponent(name ?? "\(app.rawValue)-partial-\(UUID()).json")
+            let snapshot = Snapshot(version: 1, captured: date, apps: [app.rawValue: windows], failures: [:])
+            try JSONEncoder().encode(snapshot).write(to: url)
+            return url
+        }
+        let old = now.addingTimeInterval(-1)
+        let retired = try archive([covered], date: old)
+        let before = try archive([covered], date: old, name: app.rawValue + "-before-restore.json")
+        let retained = try [
+            archive([covered, covered], date: old), archive([covered, missing], date: old),
+            archive([covered, Window()], date: old), archive([covered], date: now),
+            archive([covered], date: old, name: app.rawValue + ".damaged-unknown.json")
+        ]
+        let link = sandbox.appendingPathComponent("\(app.rawValue)-partial-\(UUID()).json")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: retired)
+        let coverage = namedWindowCoverage([covered])
+        XCTAssertEqual(Set(supersededMonitorArchives(for: app, in: sandbox, capturedAt: now, coverage: coverage)),
+                       [retired, before])
+        XCTAssertTrue(supersededMonitorArchives(for: .outlook, in: sandbox, capturedAt: now, coverage: coverage).isEmpty)
+        XCTAssertTrue(retained.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+    }
+
     @MainActor
     func testFirstAutomaticRestoreExcludesTheFirstPlannedQuit() async throws {
         try XCTSkipUnless(AXIsProcessTrusted(), "Running the native monitor requires Accessibility.")

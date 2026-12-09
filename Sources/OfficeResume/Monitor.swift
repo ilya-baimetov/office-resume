@@ -10,6 +10,7 @@ struct History: Codable {
     var setupOnly: Bool?
     var outlook: Data? = nil
     var capturedAt: Date? = nil
+    var displayLayouts: EditorDisplayLayouts? = nil
 
     var hasRecovery: Bool { !windows.isEmpty || outlook != nil }
 
@@ -19,7 +20,7 @@ struct History: Codable {
 
     func holdingSetupLaunch(boot: String, launch: Date) -> History {
         History(boot: boot, launch: launch, windows: windows, running: false, setupOnly: true, outlook: outlook,
-                capturedAt: capturedAt)
+                capturedAt: capturedAt, displayLayouts: displayLayouts)
     }
 
     func recordingReplay(boot: String, originalLaunch: Date?, originalExited: Bool,
@@ -28,7 +29,8 @@ struct History: Codable {
         // keeps its own receipt even if it exits or disappears from Launch Services.
         let date = originalLaunch ?? (originalExited ? nil : discoverLaunch())
         return History(boot: boot, launch: date ?? launch, windows: windows,
-                       running: date != nil && !originalExited, outlook: outlook, capturedAt: capturedAt)
+                       running: date != nil && !originalExited, outlook: outlook, capturedAt: capturedAt,
+                       displayLayouts: displayLayouts)
     }
 }
 
@@ -90,7 +92,7 @@ struct MonitoredCheckpoint {
         } else { history = nil }
     }
 
-    func publish(_ replacement: Data, confirmed: Bool) throws {
+    func publish(_ replacement: Data, confirmed: Bool, durable: Bool = false) throws {
         if damaged, let data {
             guard confirmed else { return }
             guard try Data(contentsOf: file) == data else { throw Failure("The damaged checkpoint changed during capture.") }
@@ -102,7 +104,36 @@ struct MonitoredCheckpoint {
                 try persist(data, to: preserved)
             }
         }
-        try replacement.write(to: file, options: .atomic)
+        if durable { try persist(replacement, to: file) }
+        else { try replacement.write(to: file, options: .atomic) }
+    }
+}
+
+func namedWindowCoverage(_ windows: [Window]) -> [URL: Int] {
+    Dictionary(grouping: windows.compactMap(\.file), by: namedLayoutURL).mapValues(\.count)
+}
+
+func supersededMonitorArchives(for app: Office, in directory: URL, capturedAt: Date,
+                               coverage: [URL: Int]) -> [URL] {
+    guard app != .outlook, !coverage.isEmpty,
+          let entries = try? FileManager.default.contentsOfDirectory(at: directory,
+              includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]) else { return [] }
+    let prefix = app.rawValue + "-partial-"
+    let before = app.rawValue + "-before-restore.json"
+    return entries.filter { path in
+        let name = path.lastPathComponent
+        if name != before {
+            guard name.hasPrefix(prefix), path.pathExtension == "json",
+                  UUID(uuidString: String(path.deletingPathExtension().lastPathComponent.dropFirst(prefix.count))) != nil else { return false }
+        }
+        guard let values = try? path.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+              values.isRegularFile == true, values.isSymbolicLink == false,
+              let size = values.fileSize, size <= 1_048_576,
+              let data = try? Data(contentsOf: path), let saved = try? JSONDecoder().decode(Snapshot.self, from: data),
+              saved.version == 1, saved.captured < capturedAt, saved.failures.isEmpty,
+              saved.apps.count == 1, let windows = saved.apps[app.rawValue], !windows.isEmpty,
+              windows.allSatisfy({ $0.file != nil && !isPrivateRecoveryFile($0.file) }) else { return false }
+        return namedWindowCoverage(windows).allSatisfy { coverage[$0.key, default: 0] >= $0.value }
     }
 }
 
@@ -121,7 +152,9 @@ func beginMonitoredRecovery(_ app: Office, history: History, outlookFile: URL,
     if app == .outlook {
         return try await beginOutlookRestore(from: outlookFile, authorizeOnLaunch: true, metrics: metrics)
     }
-    return try await beginNamedEditorCheckpoint(app, views: history.windows, metrics: metrics)
+    let topology = await MainActor.run { EditorDisplayTopology.current() }
+    let views = history.displayLayouts?.preferredWindows(history.windows, on: topology) ?? history.windows
+    return try await beginNamedEditorCheckpoint(app, views: views, metrics: metrics)
 }
 
 enum MonitorRecoveryDecision: Equatable {
@@ -247,6 +280,7 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
         var emptySince: Date?
         var outlookCache: OutlookAutomaticCache?
         var timedCapture: Date?
+        var cleanedCoverage: [URL: Int]?
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         for await _ in lane {
@@ -260,7 +294,7 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                 let commandLock = app == .word ? try WordCommandLock(wordRoot) : nil
                 defer { withExtendedLifetime(commandLock) {} }
                 if app == .word && commandLock == nil { continue }
-                let process = await events.process(for: app)
+                let (process, topology) = await MainActor.run { (events.process(for: app), events.displayTopology) }
                 let launch = process?.launchDate
                 let staged = try interruptedHost(app, in: sessionsRoot)
                 if let staged, !staged.canMonitorOpenHost(process) { continue }
@@ -299,22 +333,26 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     // opened host cannot also run the older monitor checkpoint.
                     let recipient = History(boot: boot, launch: launch, windows: app == .outlook ? [] : host.windows,
                                             running: true, outlook: old?.outlook,
-                                            capturedAt: app == .outlook ? old?.capturedAt : host.capturedAt)
+                                            capturedAt: app == .outlook ? old?.capturedAt : host.capturedAt,
+                                            displayLayouts: old?.displayLayouts)
                     try checkpoint.publish(encoder.encode(recipient), confirmed: false)
                     let started = ContinuousClock.now
                     let metrics = supportLog.map { _ in RecoveryMetrics() }
                     do {
                         let (restoredLaunch, skipped) = try await coordinator.recover {
-                            try await beginPreparedHostRecovery(app, entry: host, process: process, root: sessionsRoot, metrics: metrics)
+                            try await beginPreparedHostRecovery(app, entry: host.positioned(using: old, on: topology),
+                                                                process: process, root: sessionsRoot, metrics: metrics)
                         }
                         try await coordinator.updatePendingHost(app, generation: host.generation, root: sessionsRoot) {
                             $0.resumedLaunch = restoredLaunch
                             $0.skippedItems = skipped > 0 ? skipped : nil
                             $0.quitIncomplete = nil
                         }
-                        let error = skipped > 0 ? RecoveryItemsSkipped(count: skipped) : nil
+                        let timing = metrics?.snapshot
+                        let layout = timing?.windows.flatMap { $0.layoutIncomplete ? Failure($0.layoutIssue) : nil }
+                        let error: (any Error)? = skipped > 0 ? RecoveryItemsSkipped(count: skipped) : layout
                         await supportLog?.record(.monitoring, .restore, error == nil ? .succeeded : .failed,
-                                                 app: app, error: error, started: started, recovery: metrics?.snapshot)
+                                                 app: app, error: error, started: started, recovery: timing)
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
@@ -326,6 +364,7 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     continue
                 }
                 if decision == .restoreMonitored, let prior = old {
+                    cleanedCoverage = nil
                     let recoveryFile = directory.appendingPathComponent(app.rawValue + "-before-restore.json")
                     let state = Snapshot(version: 1, captured: Date(), apps: [app.rawValue: prior.windows], failures: [:])
                     let checkpoint = try prior.outlook ?? encoder.encode(state)
@@ -344,7 +383,10 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                             return try await beginMonitoredRecovery(app, history: prior, outlookFile: recoveryFile, metrics: metrics)
                         }
                         try Task.checkCancellation()
-                        await supportLog?.record(.monitoring, .restore, .succeeded, app: app, started: started, recovery: metrics?.snapshot)
+                        let timing = metrics?.snapshot
+                        let layout = timing?.windows.flatMap { $0.layoutIncomplete ? Failure($0.layoutIssue) : nil }
+                        await supportLog?.record(.monitoring, .restore, layout == nil ? .succeeded : .failed,
+                                                 app: app, error: layout, started: started, recovery: timing)
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
@@ -379,6 +421,7 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                 let entries: [Window]
                 var captureIncomplete = false
                 var outlook: Data?
+                var topologyUnchanged = true
                 switch app {
                 case .outlook:
                     entries = []
@@ -396,12 +439,20 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     let previous = old?.launch == launch ? old?.windows ?? [] : []
                     entries = capture.reconciling(with: previous).filter { !isPrivateRecoveryFile($0.file) }
                     // Read editor document identities before registering layout notifications.
-                    await events.update(app, windows: currentWindows)
+                    topologyUnchanged = await MainActor.run {
+                        events.update(app, windows: currentWindows)
+                        return events.displayTopology == topology
+                    }
                 }
                 try Task.checkCancellation()
                 var latest = History(boot: boot, launch: launch, windows: entries, running: true, outlook: outlook,
-                                     capturedAt: old?.capturedAt)
+                                     capturedAt: old?.capturedAt, displayLayouts: old?.displayLayouts)
                 let confirmed = !captureIncomplete && !openedForSetup && !process.isTerminated && latest.hasRecovery
+                if confirmed, app != .outlook, topologyUnchanged, let topology {
+                    var layouts = latest.displayLayouts ?? EditorDisplayLayouts()
+                    layouts.capture(entries, on: topology)
+                    latest.displayLayouts = layouts
+                }
                 // Opening an editor only to review permission must not replay or clear its prior files.
                 if openedForSetup, !latest.hasRecovery, let prior = old, prior.hasRecovery {
                     let held = prior.holdingSetupLaunch(boot: boot, launch: launch)
@@ -419,7 +470,16 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                 } else { emptySince = nil }
                 if try encoder.encode(latest) != oldData || (latest.capturedAt == nil && latest.hasRecovery && !captureIncomplete && !openedForSetup) {
                     if !captureIncomplete && !openedForSetup { latest.capturedAt = Date() }
-                    try checkpoint.publish(encoder.encode(latest), confirmed: confirmed)
+                    let coverage = confirmed && app != .outlook ? namedWindowCoverage(entries) : [:]
+                    let shouldClean = !coverage.isEmpty && coverage != cleanedCoverage
+                    let retired: [URL]
+                    if shouldClean, let capturedAt = latest.capturedAt {
+                        retired = supersededMonitorArchives(for: app, in: directory, capturedAt: capturedAt, coverage: coverage)
+                    } else { retired = [] }
+                    try checkpoint.publish(encoder.encode(latest), confirmed: confirmed, durable: !retired.isEmpty)
+                    var cleanupSucceeded = true
+                    for archive in retired where unlink(archive.path) != 0 && errno != ENOENT { cleanupSucceeded = false }
+                    if shouldClean, cleanupSucceeded { cleanedCoverage = coverage }
                 }
                 if !openedForSetup, !currentWindows.isEmpty, timedCapture != launch {
                     timedCapture = launch

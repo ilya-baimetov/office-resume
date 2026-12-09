@@ -457,6 +457,9 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
                 await supportLog.record(command, .finish, .succeeded, started: started)
             } catch {
                 if quit { issue = ("Quit Office was incomplete", error.localizedDescription) }
+                else if let layout = error as? ResumeLayoutIssue {
+                    issue = ("Some window layouts could not be restored", layout.details)
+                }
                 await supportLog.record(command, .finish, .failed, error: error, started: started)
             }
             operation = nil

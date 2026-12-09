@@ -92,7 +92,8 @@ final class SupportLogTests: XCTestCase {
     func testRecoveryTimingSurvivesRelaunchAndAppearsInPreviewAndSubmission() async throws {
         let directory = try workspace()
         let timestamp = now
-        let timing = RecoveryTiming(dispatch: 42, confirmation: 350, layout: 12, retries: 1)
+        let timing = RecoveryTiming(dispatch: 42, confirmation: 350, layout: 12, retries: 1,
+                                    windows: WindowRestoreCounts(opened: 2, recreated: 1, missing: 1, placed: 2, unplaced: 1))
         let log = SupportLog(directory: directory, clock: { timestamp })
         await log.record(.monitoring, .restore, .failed, app: .powerpoint, recovery: timing)
         await log.record(.quitOffice, .close, .succeeded, app: .powerpoint, recovery: timing)
@@ -101,9 +102,13 @@ final class SupportLogTests: XCTestCase {
         XCTAssertEqual(submission.events.first?.recovery, timing)
         XCTAssertNil(submission.events.last?.recovery)
         XCTAssertTrue(submission.text.contains("dispatch 42ms, confirmation 350ms, layout 12ms, retries 1"))
+        XCTAssertTrue(submission.text.contains("windows recreated 1, missing 1, placed 2, unplaced 1"))
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(submission)) as? [String: Any])
         let events = try XCTUnwrap(json["events"] as? [[String: Any]])
-        XCTAssertEqual(events.first?["recovery"] as? [String: Int], ["dispatch": 42, "confirmation": 350, "layout": 12, "retries": 1])
+        let recovery = try XCTUnwrap(events.first?["recovery"] as? [String: Any])
+        XCTAssertEqual(recovery["dispatch"] as? Int, 42)
+        XCTAssertEqual(recovery["windows"] as? [String: Int],
+                       ["opened": 2, "unopened": 0, "recreated": 1, "missing": 1, "placed": 2, "unplaced": 1])
     }
 
     func testRelaunchLogsTheBuildTransitionExactlyOnce() async throws {

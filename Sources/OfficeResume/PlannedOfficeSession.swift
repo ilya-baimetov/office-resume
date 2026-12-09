@@ -13,6 +13,15 @@ struct PlannedHost: Codable {
     var recoverWhenOpened: Bool?
     var capturedAt: Date?
     var automaticAttemptedLaunch: Date?
+    var displayTopology: EditorDisplayTopology?
+
+    func positioned(using history: History?, on topology: EditorDisplayTopology?) -> Self {
+        guard let displayTopology, let topology, displayTopology != topology,
+              let layouts = history?.displayLayouts else { return self }
+        var updated = self
+        updated.windows = layouts.preferredWindows(windows, on: topology)
+        return updated
+    }
 
     func canMonitorOpenHost(_ process: NSRunningApplication?) -> Bool {
         quitIncomplete == true && process != nil
@@ -422,6 +431,7 @@ func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.a
     var errors: [String] = []
     let processes = Dictionary(uniqueKeysWithValues: candidates)
     let previousHosts = saved.hosts
+    let captureTopology = await MainActor.run { EditorDisplayTopology.current() }
     let preparationStarted = ContinuousClock.now
     try await runHostOperations(candidates.map { $0.0 }, perform: { app in
         guard let process = processes[app] else { throw Failure("The application closed before preparation.") }
@@ -431,6 +441,7 @@ func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.a
         switch outcome {
         case .success(var entry):
             entry.capturedAt = Date()
+            if app != .outlook { entry.displayTopology = captureTopology }
             await supportLog?.record(.quitOffice, .prepare, .succeeded, app: app, started: preparationStarted)
             if app == .outlook, let prior = previousHosts[app.rawValue], prior.generation != entry.generation {
                 saved.outstandingOutlook = (saved.outstandingOutlook ?? []) + [prior]
@@ -454,7 +465,7 @@ func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.a
         }
     }
     // Publish before closing even a single host. A failed write leaves every host running.
-    errors += try await publishAndQuit(saved, ready: ready, root: root, supportLog: supportLog) { app, entry, root in
+    errors += try await publishAndQuit(saved, ready: ready, root: root, supportLog: supportLog, previous: previous) { app, entry, root in
         guard let process = processes[app] else { throw Failure("Missing captured process.") }
         try await quitCapturedHost(app, entry: entry, root: root, process: process)
     }
@@ -463,6 +474,7 @@ func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.a
 }
 
 func publishAndQuit(_ session: PlannedSession, ready: [Office], root: URL, supportLog: SupportLog? = nil,
+                    previous: PlannedSession? = nil,
                     stop: @escaping (Office, PlannedHost, URL) async throws -> Void) async throws -> [String] {
     guard !ready.isEmpty else { return [] }
     do {
@@ -488,6 +500,9 @@ func publishAndQuit(_ session: PlannedSession, ready: [Office], root: URL, suppo
     }) { app, outcome in
         switch outcome {
         case .success:
+            if let older = previous?.hosts[app.rawValue], let replacement = session.hosts[app.rawValue] {
+                retireSupersededEditorInventory(app, previous: older, replacement: replacement, root: root)
+            }
             await supportLog?.record(.quitOffice, .close, .succeeded, app: app, started: closeStarted)
         case .failure(let error):
             if var entry = published.hosts[app.rawValue] {
@@ -501,6 +516,12 @@ func publishAndQuit(_ session: PlannedSession, ready: [Office], root: URL, suppo
         }
     }
     return failures
+}
+
+struct ResumeLayoutIssue: LocalizedError {
+    let details: String
+    let otherErrors: [String]
+    var errorDescription: String? { ([details] + otherErrors).joined(separator: "\n") }
 }
 
 func resumePlannedOffice(root: URL = plannedSessionRoot,
@@ -517,6 +538,7 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
         savedMonitoredHistory(app, in: monitorDirectory).map { (app, $0) }
     })
     var errors: [String] = []
+    var layoutIssues: [String] = []
     let legacyAvailable = root == plannedSessionRoot && FileManager.default.fileExists(atPath: wordSessionRoot.appendingPathComponent("state.json").path)
     let shouldResumeLegacyWord: Bool
     if legacyAvailable {
@@ -557,7 +579,8 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
               (try? profileDestination(entry.directory(app, in: root).path)) != nil else { return false }
         return FileManager.default.fileExists(atPath: preparedInventory(entry, app: app, in: root).path)
     }
-    let metrics = supportLog.map { _ in Dictionary(uniqueKeysWithValues: apps.map { ($0, RecoveryMetrics()) }) } ?? [:]
+    let metrics = Dictionary(uniqueKeysWithValues: apps.map { ($0, RecoveryMetrics()) })
+    let topology = await MainActor.run { EditorDisplayTopology.current() }
     try await runHostOperations(apps, perform: { app -> HostOperation<(Date, Int)?> in
         if app == .word && shouldResumeLegacyWord {
             return .foreground {
@@ -595,7 +618,8 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
         try await authorize(app)
         let (process, launch) = try runningHost(app)
         switch try await OfficeHostAdapter.forApp(app).resume(
-            process, launch, folder, entry, launchingWithoutWindows, outstandingOutlook, metrics[app]
+            process, launch, folder, entry.positioned(using: monitored[app], on: topology),
+            launchingWithoutWindows, outstandingOutlook, metrics[app]
         ) {
         case .finished(let result): return .finished(result)
         case .foreground(let finish): return .foreground { try await finish() }
@@ -614,6 +638,9 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
             } catch { errors.append("Outlook: " + error.localizedDescription) }
         }
     }) { app, result in
+        let timing = metrics[app]?.snapshot
+        let layoutFailure = timing?.windows.flatMap { $0.layoutIncomplete ? Failure($0.layoutIssue) : nil }
+        if let layoutFailure { layoutIssues.append("\(app):\n\(layoutFailure.localizedDescription)") }
         do {
             if let (launch, skipped) = try result.get(), var entry = hosts[app.rawValue] {
                 entry.resumedLaunch = launch
@@ -627,9 +654,10 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
                 }
                 if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
             }
-            await supportLog?.record(.resumeOffice, .restore, .succeeded, app: app, started: restoreStarted, recovery: metrics[app]?.snapshot)
+            await supportLog?.record(.resumeOffice, .restore, layoutFailure == nil ? .succeeded : .failed,
+                                     app: app, error: layoutFailure, started: restoreStarted, recovery: timing)
         } catch {
-            await supportLog?.record(.resumeOffice, .restore, .failed, app: app, error: error, started: restoreStarted, recovery: metrics[app]?.snapshot)
+            await supportLog?.record(.resumeOffice, .restore, .failed, app: app, error: error, started: restoreStarted, recovery: timing)
             errors.append("\(app): \(error.localizedDescription)")
         }
         if sources[app] == .monitored, let history = monitored[app], let launch = app.running?.launchDate {
@@ -640,6 +668,7 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
             } catch { errors.append("\(app): \(error.localizedDescription)") }
         }
     }
+    if !layoutIssues.isEmpty { throw ResumeLayoutIssue(details: layoutIssues.joined(separator: "\n\n"), otherErrors: errors) }
     if !errors.isEmpty { throw Failure(errors.joined(separator: "\n")) }
     return "Saved Office session restored"
 }
