@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon
 
-enum AutomationAccess: Equatable {
+enum AutomationAccess: Equatable, Sendable {
     case allowed, unasked, denied, closed, held, missing
     case unavailable(String)
 
@@ -37,6 +37,55 @@ extension Office {
         case .powerpoint: return "PowerPoint"
         case .outlook: return "Outlook"
         }
+    }
+}
+
+// A non-interactive Apple Events permission check can block inside macOS.
+@MainActor
+final class SilentAutomationChecks {
+    static let shared = SilentAutomationChecks()
+    static let timeoutResult = AutomationAccess.unavailable("Automation permission check timed out.")
+
+    private struct Request {
+        var waiters: [AsyncStream<AutomationAccess>.Continuation]
+        let timeout: Task<Void, Never>
+        var expired = false
+    }
+
+    private var pending: [pid_t: Request] = [:]
+    private let limit: Duration
+
+    init(limit: Duration = .seconds(5)) { self.limit = limit }
+
+    func check(_ pid: pid_t, perform: @escaping @Sendable () -> AutomationAccess) async -> AutomationAccess {
+        let (events, reply) = AsyncStream<AutomationAccess>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        if let request = pending[pid] {
+            guard !request.expired else { return Self.timeoutResult }
+            pending[pid]?.waiters.append(reply)
+        } else {
+            let timeout = Task { [weak self, limit] in
+                do { try await Task.sleep(for: limit) }
+                catch { return }
+                guard let self, let request = self.pending[pid] else { return }
+                // Keep the request registered until macOS returns. Another window
+                // event or Retry should never start a second blocking call.
+                self.pending[pid]?.expired = true
+                self.pending[pid]?.waiters.removeAll()
+                for waiter in request.waiters { waiter.yield(Self.timeoutResult); waiter.finish() }
+            }
+            pending[pid] = Request(waiters: [reply], timeout: timeout)
+            // The native call blocks a thread. Keep it off Swift's cooperative executor.
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let access = perform()
+                Task { @MainActor in
+                    guard let request = self?.pending.removeValue(forKey: pid) else { return }
+                    request.timeout.cancel()
+                    for waiter in request.waiters { waiter.yield(access); waiter.finish() }
+                }
+            }
+        }
+        var iterator = events.makeAsyncIterator()
+        return await iterator.next() ?? .unavailable("Automation permission check was cancelled.")
     }
 }
 
@@ -85,12 +134,16 @@ struct AutomationSetup {
         return process.processIdentifier
     }
     var probe: (pid_t, Bool) async -> AutomationAccess = { pid, ask in
-        // The requesting process must be Office Resume. This call can block on a system dialog.
-        await Task.detached {
+        let perform: @Sendable () -> AutomationAccess = {
             let target = NSAppleEventDescriptor(processIdentifier: pid)
             return AutomationAccess(status: AEDeterminePermissionToAutomateTarget(
                 target.aeDesc, typeWildCard, typeWildCard, ask))
-        }.value
+        }
+        if !ask { return await SilentAutomationChecks.shared.check(pid, perform: perform) }
+        // Explicit permission requests wait for the user to answer the system dialog.
+        return await withCheckedContinuation { reply in
+            DispatchQueue.global(qos: .userInitiated).async { reply.resume(returning: perform()) }
+        }
     }
 
     func inspect(_ app: Office) async -> AutomationAccess {
@@ -114,6 +167,7 @@ struct AutomationSetup {
             let access = await probe(process, false)
             if access != .closed, pid(app) == process {
                 guard access != .allowed else { return }
+                if case .unavailable(let reason) = access { throw Failure("\(app.displayName): \(reason)") }
                 throw Failure("\(app.displayName) Automation: \(access.label). Open Office Resume Setup, select “Review permissions after installation”, choose Update Office Resume, and review \(app.displayName).")
             }
         }

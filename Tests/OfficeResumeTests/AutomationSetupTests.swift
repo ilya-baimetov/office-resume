@@ -14,6 +14,35 @@ final class AutomationSetupTests: XCTestCase {
         XCTAssertEqual(AutomationAccess(status: OSStatus(procNotFound)), .closed)
     }
 
+    func testSilentPermissionCheckTimesOutWhileNativeCallIsStillBlocked() async {
+        let checks = SilentAutomationChecks(limit: .milliseconds(100))
+        let started = expectation(description: "Native check started")
+        let unblock = DispatchSemaphore(value: 0)
+        defer { unblock.signal() }
+        let first = Task {
+            await checks.check(41) {
+                started.fulfill()
+                _ = unblock.wait(timeout: .now() + 3)
+                return .allowed
+            }
+        }
+        await fulfillment(of: [started], timeout: 2)
+        let samePID = await checks.check(41) {
+            XCTFail("A pending permission check must not start another native call")
+            return .denied
+        }
+        let firstResult = await first.value
+        XCTAssertEqual(firstResult, SilentAutomationChecks.timeoutResult)
+        XCTAssertEqual(samePID, firstResult)
+        let otherHost = await checks.check(42) { .allowed }
+        XCTAssertEqual(otherHost, .allowed)
+        let retry = await checks.check(41) {
+            XCTFail("The deadline must not release the still-blocked native check")
+            return .denied
+        }
+        XCTAssertEqual(retry, firstResult)
+    }
+
     func testCommandsPreflightWithoutAskingAndExplainRepairForUnapprovedHosts() async throws {
         for state in [AutomationAccess.allowed, .unasked, .denied] {
             var setup = AutomationSetup()

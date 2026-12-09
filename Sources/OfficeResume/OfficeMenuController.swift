@@ -19,6 +19,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
     private enum Operation { case quit, resume, automation }
     private var setupLaunches: [Office: Date] = [:]
     private var operation: Operation?
+    private var commandTask: Task<Void, Never>?
     private var working: Bool { operation != nil }
     private var accessibilityTrusted = false
     private var entitlementDeadline: Task<Void, Never>?
@@ -352,7 +353,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         }
         menu.addItem(.separator())
         add("Report a Problem…", #selector(showSupportReport))
-        let quit = add("Quit", #selector(closeApp), enabled: !working && !updates.installing)
+        let quit = add("Quit", #selector(closeApp), enabled: !updates.installing)
         quit.setAccessibilityLabel("Quit")
         quit.attributedTitle = NSAttributedString(string: quit.title, attributes: [
             .font: NSFont.boldSystemFont(ofSize: NSFont.menuFont(ofSize: 0).pointSize)
@@ -447,7 +448,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
         observing?.cancel()
         issue = nil
         refresh()
-        Task {
+        commandTask = Task {
             let command: SupportOperation = quit ? .quitOffice : .resumeOffice
             let started = ContinuousClock.now
             await supportLog.record(command, .start, .started)
@@ -462,9 +463,12 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
                 if quit { issue = ("Quit Office was incomplete", error.localizedDescription) }
                 else if let layout = error as? ResumeLayoutIssue {
                     issue = ("Some window layouts could not be restored", layout.details)
+                } else {
+                    issue = ("Some Office windows could not be restored", error.localizedDescription)
                 }
                 await supportLog.record(command, .finish, .failed, error: error, started: started)
             }
+            commandTask = nil
             operation = nil
             monitorError = nil
             startMonitorIfReady()
@@ -671,6 +675,7 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
     }
 
     @objc private func closeApp() {
+        commandTask?.cancel()
         monitor?.cancel()
         NSApp.terminate(nil)
     }
