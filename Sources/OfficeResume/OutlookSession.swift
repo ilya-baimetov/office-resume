@@ -1000,7 +1000,7 @@ private struct OutlookDraftRow {
     }
 }
 
-private func draftRow(account: String, subject: String, navigation: DraftNavigation, entry: OutlookEntry) throws -> OutlookDraftRow {
+private func draftRows(account: String, subject: String, navigation: DraftNavigation, entry: OutlookEntry) throws -> [OutlookDraftRow] {
     let folderTitle = "Drafts • " + account
     let (window, folder) = try navigation.folder(for: account)
     // On cold launch Outlook may already display this very draft inline.
@@ -1030,9 +1030,8 @@ private func draftRow(account: String, subject: String, navigation: DraftNavigat
                                         subject: subject, recipients: recipients)
             }
         }
-        guard matches.count < 2 else { throw Failure("More than one draft matches in the original account.") }
-        guard let row = matches.first else { return nil }
-        return OutlookDraftRow(window: window, table: table, row: row)
+        guard !matches.isEmpty else { return nil }
+        return matches.map { OutlookDraftRow(window: window, table: table, row: $0) }
     }
 }
 
@@ -1050,37 +1049,78 @@ private func normalizedBody(_ text: String) -> String {
     text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
 }
 
+func uniqueOutlookDraft<Row>(_ candidates: [Row], expected: String, inspect: (Row) throws -> String) throws -> Row {
+    guard !candidates.isEmpty, candidates.count <= 4 else {
+        throw Failure("Outlook could not narrow the matching drafts in the original account.")
+    }
+    var verified: Row?
+    for candidate in candidates {
+        try Task.checkCancellation()
+        if try inspect(candidate) == expected {
+            guard verified == nil else { throw Failure("More than one draft has the same captured contents.") }
+            verified = candidate
+        }
+    }
+    guard let verified else { throw Failure("No draft matches the captured contents in the original account.") }
+    return verified
+}
+
+private func outlookDraftPreview(in window: AXUIElement, subject: String) throws -> String? {
+    let controls = try outlookControls(window)
+    guard controls.contains(where: { attribute($0, kAXRoleAttribute) as? String == kAXStaticTextRole &&
+        attribute($0, kAXValueAttribute) as? String == subject }) else { return nil }
+    let panes = controls.filter { attribute($0, kAXRoleAttribute) as? String == "AXWebArea" &&
+        axLabel($0, equals: "Reading Pane") }
+    guard let pane = panes.only else { return nil }
+    // Keep document order when comparing the independent, read-only mailbox copy.
+    var pending = [pane], seen = Set<AXUIElement>(), text = ""
+    while let element = pending.popLast() {
+        guard seen.insert(element).inserted else { continue }
+        guard seen.count <= 4096 else { throw Failure("Outlook's draft preview is incomplete.") }
+        if attribute(element, kAXRoleAttribute) as? String == kAXStaticTextRole {
+            text += " " + (attribute(element, kAXValueAttribute) as? String ?? "")
+        } else { pending += axList(element).reversed() }
+    }
+    return normalizedBody(text)
+}
+
 @discardableResult
 private func verifyMailboxBody(_ entry: OutlookEntry, navigation: DraftNavigation) throws -> OutlookDraftRow {
     let account = try accountForDraft(entry)
     guard let subject = entry["subject"] as? String, let body = entry["bodyText"] as? String else {
         throw Failure("The open draft's body is unavailable.")
     }
-    let match = try draftRow(account: account, subject: subject, navigation: navigation, entry: entry)
+    let candidates = try draftRows(account: account, subject: subject, navigation: navigation, entry: entry)
+    let expected = normalizedBody(body)
+    let match: OutlookDraftRow
+    if let only = candidates.only { match = only }
+    else {
+        guard let first = candidates.first else { throw Failure("The matching Drafts list is empty.") }
+        var previous = try outlookDraftPreview(in: first.window, subject: subject)
+        match = try uniqueOutlookDraft(candidates, expected: expected) { candidate in
+            // A stale preview from the previous selection can share the subject.
+            // Wait until its body changes before using it to disambiguate.
+            try checkMailSurface(candidate.window)
+            let changed = axList(candidate.table, kAXSelectedRowsAttribute) != [candidate.row]
+            try selectDraft(candidate)
+            let text: String = try waitForOutlook(2, "Outlook did not expose a distinct draft preview.", window: candidate.window) {
+                try candidate.requireSelected()
+                guard let preview = try outlookDraftPreview(in: candidate.window, subject: subject), !preview.isEmpty,
+                      !changed || preview != previous else { return nil }
+                return preview
+            }
+            previous = text
+            return text
+        }
+    }
     if composeText(in: match.window) != nil, axList(match.table, kAXSelectedRowsAttribute) != [match.row] {
         throw Failure("Another Outlook draft is open inline.")
     }
     try selectDraft(match)
-    let expected = normalizedBody(body)
     let _: Bool = try waitForOutlook(9, "The displayed mailbox draft does not match the captured compose text.", window: match.window) {
         try match.requireSelected()
         if let inline = composeText(in: match.window), sameCompose(entry, inline) { return try draftSaved(match.window) ? true : nil }
-        let controls = try outlookControls(match.window)
-        guard controls.contains(where: { attribute($0, kAXRoleAttribute) as? String == kAXStaticTextRole &&
-            attribute($0, kAXValueAttribute) as? String == subject }) else { return nil }
-        let panes = controls.filter { attribute($0, kAXRoleAttribute) as? String == "AXWebArea" &&
-            axLabel($0, equals: "Reading Pane") }
-        guard panes.count == 1 else { return nil }
-        // Keep document order when comparing the independent, read-only mailbox copy.
-        var pending = [panes[0]], seen = Set<AXUIElement>(), text = ""
-        while let element = pending.popLast() {
-            guard seen.insert(element).inserted else { continue }
-            guard seen.count <= 4096 else { throw Failure("Outlook's draft preview is incomplete.") }
-            if attribute(element, kAXRoleAttribute) as? String == kAXStaticTextRole {
-                text += " " + (attribute(element, kAXValueAttribute) as? String ?? "")
-            } else { pending += axList(element).reversed() }
-        }
-        return normalizedBody(text) == expected ? true : nil
+        return try outlookDraftPreview(in: match.window, subject: subject) == expected ? true : nil
     }
     try match.requireSelected()
     return match
@@ -1354,6 +1394,7 @@ struct OutlookRestoreProgress: Codable {
 
 private func restoreNativeDraft(_ entry: OutlookEntry, _ process: NSRunningApplication,
                                 index: Int, hash: String, progress: OutlookRestoreProgress, navigation: DraftNavigation,
+                                siblings: [OutlookEntry], metrics: RecoveryMetrics?,
                                 didRequestOpen: inout Bool) throws -> LiveWindow {
     let from = try accountForDraft(entry)
     guard entry["attachmentOwnership"] as? String != "unknown" else { throw Failure("Outlook attachment ownership is ambiguous.") }
@@ -1368,31 +1409,41 @@ private func restoreNativeDraft(_ entry: OutlookEntry, _ process: NSRunningAppli
             return attribute(view, kAXTitleAttribute) as? String == title
         }
     }
-    let existing = try candidates()
-    guard let launch = process.launchDate, existing.count <= 1 else {
-        throw Failure("Outlook could not identify one compose window in this launch.")
-    }
-    if let view = existing.only {
-        guard try hasComposeSubject(view, subject: entry["subject"] as? String) else {
-            throw Failure("The open Outlook window could not be identified as the original compose.")
+    guard let launch = process.launchDate else { throw Failure("Outlook has no current launch identity.") }
+    let live = try candidates()
+    var existing: [AXUIElement] = []
+    for view in live {
+        guard let fields = composeText(in: view) else {
+            throw Failure("An Outlook compose with the same title could not be identified.")
         }
-        try focusOutlookWindow(view, process: process)
+        if fields["subject"] == entry["subject"] as? String, fields["from"] == entry["from"] as? String,
+           progress.checkpointHash == hash, progress.windows[index] != nil,
+           let identity = windowNumber(view, process: process, launch: launch),
+           progress.recognizes(index: index, hash: hash, window: identity) { return identity }
+        if sameCompose(entry, fields) { existing.append(view) }
+        else if !siblings.contains(where: { sameCompose($0, fields) }) {
+            throw Failure("An Outlook compose with the same title has different contents.")
+        }
     }
-    if let view = existing.only, let fields = composeText(in: view),
-       fields["subject"] == entry["subject"] as? String, fields["from"] == entry["from"] as? String {
-        let identity = windowNumber(view, process: process, launch: launch)
-        if let identity, progress.recognizes(index: index, hash: hash, window: identity) { return identity }
-    }
+    guard existing.count <= 1 else { throw Failure("Outlook could not identify one compose window in this launch.") }
     // A user can open an unrelated compose window before Resume. Its title and
     // contents alone do not establish a unique match in the account's Drafts.
-    return try reopenMailboxDraft(entry, navigation: navigation, existing: existing.only, launch: launch, didRequestOpen: &didRequestOpen)
+    return try reopenMailboxDraft(entry, navigation: navigation, existing: existing.only, launch: launch,
+                                  metrics: metrics, didRequestOpen: &didRequestOpen)
 }
 
 private func reopenMailboxDraft(_ entry: OutlookEntry, navigation: DraftNavigation, existing: AXUIElement?, launch: Date,
-                                didRequestOpen: inout Bool) throws -> LiveWindow {
+                                metrics: RecoveryMetrics?, didRequestOpen: inout Bool) throws -> LiveWindow {
     let process = navigation.process
-    let match = try verifyMailboxBody(entry, navigation: navigation)
+    let match: OutlookDraftRow
+    do {
+        let started = ContinuousClock.now
+        defer { metrics?.add(\.confirmation, since: started) }
+        match = try verifyMailboxBody(entry, navigation: navigation)
+    }
     if existing == nil && !didRequestOpen {
+        let started = ContinuousClock.now
+        defer { metrics?.add(\.dispatch, since: started) }
         if let fields = composeText(in: match.window), sameCompose(entry, fields) {
             _ = try popOutDraft(in: match.window, process: process) {
                 try match.requireSelected()
@@ -1404,25 +1455,34 @@ private func reopenMailboxDraft(_ entry: OutlookEntry, navigation: DraftNavigati
                                    beforeDispatch: { didRequestOpen = true })
         }
     }
-    let compose: AXUIElement = try waitForOutlook(6, "Outlook could not identify the reopened compose window.") {
-        let candidates = try windows(process).filter { view in
-            if entry["inline"] as? Bool == true { return composeText(in: view).map { sameCompose(entry, $0) } == true }
-            return attribute(view, kAXTitleAttribute) as? String == entry["title"] as? String
+    let confirmationStarted = ContinuousClock.now
+    let compose: AXUIElement
+    let identity: LiveWindow
+    do {
+        defer { metrics?.add(\.confirmation, since: confirmationStarted) }
+        compose = try waitForOutlook(6, "Outlook could not identify the reopened compose window.") {
+            let candidates = try windows(process).filter { view in
+                if entry["inline"] as? Bool != true,
+                   attribute(view, kAXTitleAttribute) as? String != entry["title"] as? String { return false }
+                return composeText(in: view).map { sameCompose(entry, $0) } == true
+            }
+            guard let view = candidates.only, try hasComposeSubject(view, subject: entry["subject"] as? String) else { return nil }
+            return view
         }
-        guard let view = candidates.only, try hasComposeSubject(view, subject: entry["subject"] as? String) else { return nil }
-        return view
-    }
-    try focusOutlookWindow(compose, process: process)
-    let _: Bool = try waitForOutlook(6, "Outlook could not verify the reopened editable draft.", window: compose) {
-        guard let fields = composeText(in: compose), sameCompose(entry, fields) else { return nil }
-        return true
-    }
-    // Capture native window identity before place() potentially minimizes the window.
-    let identity = try waitForOutlook(3, "Outlook reopened the draft but could not identify its native window for retry.", window: compose) {
-        windowNumber(compose, process: process, launch: launch)
+        try focusOutlookWindow(compose, process: process)
+        let _: Bool = try waitForOutlook(6, "Outlook could not verify the reopened editable draft.", window: compose) {
+            guard let fields = composeText(in: compose), sameCompose(entry, fields) else { return nil }
+            return true
+        }
+        // Capture native window identity before place() potentially minimizes the window.
+        identity = try waitForOutlook(3, "Outlook reopened the draft but could not identify its native window for retry.", window: compose) {
+            windowNumber(compose, process: process, launch: launch)
+        }
     }
     if let bounds = entry["bounds"] as? [String: Double], let x = bounds["x"], let y = bounds["y"],
        let w = bounds["width"], let h = bounds["height"] {
+        let started = ContinuousClock.now
+        defer { metrics?.add(\.layout, since: started) }
         try? place(compose, Window(position: .init(x: x, y: y), size: .init(width: w, height: h),
                                    minimized: entry["minimized"] as? Bool))
     }
@@ -1430,12 +1490,15 @@ private func reopenMailboxDraft(_ entry: OutlookEntry, navigation: DraftNavigati
 }
 
 func restoreOutlookSession(from file: URL, authorizeOnLaunch: Bool = false,
+                           metrics: RecoveryMetrics? = nil,
                            onDraftSkip: @escaping (Int, Error) -> Void = { _, _ in }) async throws {
-    let restore = try await beginOutlookRestore(from: file, authorizeOnLaunch: authorizeOnLaunch, onDraftSkip: onDraftSkip)
+    let restore = try await beginOutlookRestore(from: file, authorizeOnLaunch: authorizeOnLaunch, metrics: metrics,
+                                                onDraftSkip: onDraftSkip)
     if case .foreground(let finish) = restore { try await finish() }
 }
 
 func beginOutlookRestore(from file: URL, authorizeOnLaunch: Bool = false,
+                         metrics: RecoveryMetrics? = nil,
                          onDraftSkip: @escaping (Int, Error) -> Void = { _, _ in }) async throws -> HostOperation<Void> {
     let checkpoint = try Data(contentsOf: file)
     let entries = try checkpointEntries(checkpoint)
@@ -1452,12 +1515,17 @@ func beginOutlookRestore(from file: URL, authorizeOnLaunch: Bool = false,
             return true
         }
     }
-    let result = try outlookScript("planned-restore", file: file)
+    let result: [String: Any]
+    do {
+        let started = ContinuousClock.now
+        defer { metrics?.add(\.dispatch, since: started) }
+        result = try outlookScript("planned-restore", file: file)
+    }
     let liveMainWindows = result["mainWindows"] as? [OutlookEntry]
     func finish() throws {
         try finishOutlookRestore(from: file, process: process, checkpoint: checkpoint, entries: entries,
                                  skippedViews: result["skipped"] as? Int ?? 1, liveMainWindows: liveMainWindows,
-                                 onDraftSkip: onDraftSkip)
+                                 metrics: metrics, onDraftSkip: onDraftSkip)
     }
     if entries.contains(where: { $0["kind"] as? String == "draftText" }) {
         return .foreground { try finish() }
@@ -1470,7 +1538,8 @@ func beginOutlookRestore(from file: URL, authorizeOnLaunch: Bool = false,
 // durably commit the batch before reporting completion (including partial runs).
 func restoreOutlookDrafts(_ entries: [OutlookEntry], progressURL: URL, hash: String,
                           restore: (Int, OutlookEntry, OutlookRestoreProgress, inout Bool) throws -> LiveWindow,
-                          onDraftSkip: (Int, Error) -> Void, flush: (Data, URL) throws -> Void = persist) throws -> Int {
+                          onDraftSkip: (Int, Error) -> Void, flush: (Data, URL) throws -> Void = persist,
+                          metrics: RecoveryMetrics? = nil) throws -> Int {
     let previousBytes = try? Data(contentsOf: progressURL)
     let previous = previousBytes.flatMap { try? JSONDecoder().decode(OutlookRestoreProgress.self, from: $0) }
     var progress = OutlookRestoreProgress(checkpointHash: hash)
@@ -1485,7 +1554,12 @@ func restoreOutlookDrafts(_ entries: [OutlookEntry], progressURL: URL, hash: Str
             try Task.checkCancellation()
             do {
                 var didRequestOpen = false
-                let identity = try retryTransient { try restore(index, entry, progress, &didRequestOpen) }
+                var attempted = false
+                let identity = try retryTransient {
+                    if attempted { metrics?.retried() }
+                    attempted = true
+                    return try restore(index, entry, progress, &didRequestOpen)
+                }
                 if progress.windows[index] != identity {
                     var next = progress
                     next.windows[index] = identity
@@ -1510,16 +1584,20 @@ func restoreOutlookDrafts(_ entries: [OutlookEntry], progressURL: URL, hash: Str
 
 private func finishOutlookRestore(from file: URL, process: NSRunningApplication, checkpoint: Data,
                                   entries: [OutlookEntry], skippedViews: Int, liveMainWindows: [OutlookEntry]?,
-                                  onDraftSkip: (Int, Error) -> Void) throws {
+                                  metrics: RecoveryMetrics?, onDraftSkip: (Int, Error) -> Void) throws {
     guard !process.isTerminated else { throw Failure("Outlook closed during recovery.") }
     let progressURL = file.appendingPathExtension("progress.json")
     let hash = Data(SHA256.hash(data: checkpoint)).base64EncodedString()
     let navigation = DraftNavigation(process)
     let skipped = try navigation.preservingSelection(bestEffortReturn: true) {
-        try restoreOutlookDrafts(entries, progressURL: progressURL, hash: hash) { index, entry, progress, didRequestOpen in
-            try restoreNativeDraft(entry, process, index: index, hash: hash, progress: progress,
-                                   navigation: navigation, didRequestOpen: &didRequestOpen)
-        } onDraftSkip: { onDraftSkip($0, $1) }
+        try restoreOutlookDrafts(entries, progressURL: progressURL, hash: hash, restore: { index, entry, progress, didRequestOpen in
+            let siblings = entries.enumerated().compactMap { otherIndex, other in
+                otherIndex != index && other["kind"] as? String == "draftText" &&
+                    other["title"] as? String == entry["title"] as? String ? other : nil
+            }
+            return try restoreNativeDraft(entry, process, index: index, hash: hash, progress: progress,
+                                          navigation: navigation, siblings: siblings, metrics: metrics, didRequestOpen: &didRequestOpen)
+        }, onDraftSkip: onDraftSkip, metrics: metrics)
     } + skippedViews
     // Folder restoration is best-effort: do not fail the Outlook session if a sidebar row changed.
     if !navigation.preservedNewerSelection {

@@ -120,6 +120,15 @@ on performCommand(argv)
                 set token to item 2 of argv
                 set ownerName to item 3 of argv
                 __MARKED__
+            else if actionName is "queue-workbooks" then
+                -- Keep the same open options. The caller confirms the whole batch in the live inventory.
+                ignoring application responses
+                    repeat with workbookIndex from 2 to count argv
+                        set workbookTarget to item workbookIndex of argv
+                        __OPEN_WORKBOOK__
+                    end repeat
+                end ignoring
+                return "ok"
             else if actionName is "open-workbook" then
                 set workbookTarget to item 2 of argv
                 __OPEN_WORKBOOK__

@@ -6,6 +6,7 @@ import base64
 from email.utils import parsedate_to_datetime
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import re
@@ -28,8 +29,15 @@ WRANGLER = ["npx", "--yes", "wrangler@4.171.1"]
 FEED_SIGNATURE = re.compile(rb"<!-- sparkle-signatures:\s+edSignature: (\S+)\s+length: (\d+)\s+-->\s*$")
 
 
-def run(*args, capture=False):
-    return subprocess.run(args, cwd=ROOT, check=True, stdout=subprocess.PIPE if capture else None).stdout
+def run(*args, capture=False, env=None):
+    return subprocess.run(args, cwd=ROOT, check=True, env=env, stdout=subprocess.PIPE if capture else None).stdout
+
+
+def check_release_tests():
+    # Live Office fixtures are opt-in. Release checks must leave the user's apps alone.
+    headless_env = {key: value for key, value in os.environ.items() if not key.startswith("OFFICE_RESUME_")}
+    run("swift", "test", "--disable-keychain", "--disable-netrc", env=headless_env)
+    run("npm", "test", "--prefix", "Website")
 
 
 def require(condition, message):
@@ -180,9 +188,14 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--deploy", action="store_true")
     modes.add_argument("--verify-live", action="store_true")
+    modes.add_argument("--check-tests", action="store_true", help="run the headless release regression tests only")
     args = parser.parse_args()
-    if args.build and (args.verify_live or args.artifacts.resolve() != ROOT / ".build/distribution/release"):
-        parser.error("--build uses the default output directory and cannot verify an already published release")
+    if args.build and (args.verify_live or args.check_tests or args.artifacts.resolve() != ROOT / ".build/distribution/release"):
+        parser.error("--build uses the default output directory and cannot run a check-only mode")
+    if args.check_tests or (args.deploy and not args.build):
+        check_release_tests()
+    if args.check_tests:
+        return
     expected = verify_binding()
     if args.build:
         run(ROOT / "scripts/build-package.sh")

@@ -45,6 +45,8 @@ Run `npm test --prefix Website` to test the Worker. Deploy the named Preview wit
 
 Run `python3 scripts/publish-release.py --build --deploy` from a release checkout with the signing credentials configured. Omit `--build` to use an existing signed package, or pass its directory with `--artifacts`. The command checks the D1 binding, verifies the notarized DMG and Sparkle signatures, preserves earlier public archives even in a fresh checkout, deploys the Worker and assets together, and compares the live files byte for byte. Run without flags for preflight or with `--verify-live` to check an already published release. The command uses macOS signing tools and OpenSSL with Ed25519 support. [Cloudflare deployments](https://developers.cloudflare.com/workers/versions-and-deployments/)
 
+Public packaging runs the headless Mac and website regression tests before signing. Publishing existing artifacts runs the same gate before uploading. Run `python3 scripts/publish-release.py --check-tests` to run it without signing, production access or live Office fixtures.
+
 Increase `CFBundleVersion` for each public Mac release. Keep the earlier signed appcast entries and ZIPs available so lifetime buyers can install their newest eligible build.
 
 ## Download attribution

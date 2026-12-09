@@ -20,6 +20,46 @@ struct UpdateBuilds: Codable, Equatable, Sendable {
     var text: String { "build \(previous) → \(target)" }
 }
 
+struct RecoveryTiming: Codable, Equatable, Sendable {
+    var dispatch = 0
+    var confirmation = 0
+    var layout = 0
+    var retries = 0
+
+    var isValid: Bool {
+        [dispatch, confirmation, layout].allSatisfy { (0...86_400_000).contains($0) } &&
+            (0...100_000).contains(retries)
+    }
+
+    var text: String { "dispatch \(dispatch)ms, confirmation \(confirmation)ms, layout \(layout)ms, retries \(retries)" }
+}
+
+// One instance belongs to one host's explicit or automatic replay. Nothing is
+// written until the existing restore event is recorded.
+final class RecoveryMetrics: @unchecked Sendable {
+    private let lock = NSLock()
+    private var timing = RecoveryTiming()
+    private var measured = false
+
+    func add(_ phase: WritableKeyPath<RecoveryTiming, Int>, since start: ContinuousClock.Instant) {
+        let duration = start.duration(to: .now).components
+        let milliseconds = Int(duration.seconds) * 1000 + Int(duration.attoseconds / 1_000_000_000_000_000)
+        lock.withLock {
+            timing[keyPath: phase] = min(86_400_000, timing[keyPath: phase] + milliseconds)
+            measured = true
+        }
+    }
+
+    func retried() {
+        lock.withLock {
+            timing.retries = min(100_000, timing.retries + 1)
+            measured = true
+        }
+    }
+
+    var snapshot: RecoveryTiming? { lock.withLock { measured ? timing : nil } }
+}
+
 struct SupportReport: Encodable, Sendable {
     struct Event: Encodable, Sendable {
         let timestamp: String
@@ -31,6 +71,7 @@ struct SupportReport: Encodable, Sendable {
         let errorCode: Int?
         let elapsedMilliseconds: Int?
         let updateBuilds: UpdateBuilds?
+        let recovery: RecoveryTiming?
 
         var text: String {
             var fields = [timestamp, operation.rawValue, stage.rawValue, outcome.rawValue]
@@ -39,6 +80,7 @@ struct SupportReport: Encodable, Sendable {
             if let errorCode { fields.append("code=\(errorCode)") }
             if let elapsedMilliseconds { fields.append("\(elapsedMilliseconds)ms") }
             if let updateBuilds { fields.append(updateBuilds.text) }
+            if let recovery { fields.append(recovery.text) }
             return fields.joined(separator: " · ")
         }
     }
@@ -77,6 +119,7 @@ actor SupportLog {
         let elapsedMilliseconds: Int?
         var updateBuilds: UpdateBuilds? = nil
         var updateID: UUID? = nil
+        var recovery: RecoveryTiming? = nil
     }
 
     private struct PendingUpdate: Codable {
@@ -121,15 +164,18 @@ actor SupportLog {
 
     func record(_ operation: SupportOperation, _ stage: SupportStage, _ outcome: SupportOutcome,
                 app: Office? = nil, error: (any Error)? = nil, started: ContinuousClock.Instant? = nil,
-                updateBuilds: UpdateBuilds? = nil) {
+                updateBuilds: UpdateBuilds? = nil, recovery: RecoveryTiming? = nil) {
         let now = clock()
         let elapsed = started.map { start in
             let duration = start.duration(to: .now).components
             return min(Int(Self.retention * 1000), Int(duration.seconds) * 1000 + Int(duration.attoseconds / 1_000_000_000_000_000))
         }
+        let timing = stage == .restore && app != nil && (operation == .monitoring || operation == .resumeOffice) &&
+            (outcome == .succeeded || outcome == .failed)
+            ? recovery.flatMap { $0.isValid ? $0 : nil } : nil
         _ = try? append(Entry(date: now, operation: operation, stage: stage, outcome: outcome,
                               app: app, error: error.map(ErrorCode.init), elapsedMilliseconds: elapsed,
-                              updateBuilds: updateBuilds))
+                              updateBuilds: updateBuilds, recovery: timing))
     }
 
     // Sparkle can terminate the app as soon as this delegate callback returns.
@@ -229,7 +275,8 @@ actor SupportLog {
                 outcome: entry.outcome, app: entry.app.map(Self.name), errorKind: entry.error?.kind.rawValue,
                 errorCode: entry.error?.code.flatMap { (-32_768...32_767).contains($0) ? $0 : nil },
                 elapsedMilliseconds: entry.elapsedMilliseconds.flatMap { (0...Int(Self.retention * 1000)).contains($0) ? $0 : nil },
-                updateBuilds: entry.updateBuilds.flatMap { $0.isValid ? $0 : nil })
+                updateBuilds: entry.updateBuilds.flatMap { $0.isValid ? $0 : nil },
+                recovery: entry.recovery.flatMap { $0.isValid ? $0 : nil })
         }
         return SupportReport(appVersion: Self.version(appVersion), appBuild: Self.version(appBuild),
             macOS: "\(macOS.majorVersion).\(macOS.minorVersion).\(macOS.patchVersion)", officeVersions: versions, events: events)

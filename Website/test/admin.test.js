@@ -45,7 +45,8 @@ test("diagnostic submission links only the verified account, retries safely, and
   const id = crypto.randomUUID();
   const report = { format: 2, appVersion: "0.5.0", appBuild: "42", macOS: "15.3.0", officeVersions: { Word: "16.101" },
     events: [{ timestamp: new Date(time).toISOString(), operation: "resumeOffice", stage: "restore", outcome: "failed",
-      app: "Word", errorKind: "cocoa", errorCode: 1, elapsedMilliseconds: 125 },
+      app: "Word", errorKind: "cocoa", errorCode: 1, elapsedMilliseconds: 125,
+      recovery: { dispatch: 35, confirmation: 70, layout: 12, retries: 1 } },
     { timestamp: new Date(time).toISOString(), operation: "update", stage: "relaunch", outcome: "succeeded",
       updateBuilds: { previous: 39, target: 42 } }] };
   const submit = (payload, authorization, ip = "192.0.2.1") => app(new Request(origin + "/support/incidents", {
@@ -61,6 +62,11 @@ test("diagnostic submission links only the verified account, retries safely, and
   assert.equal((await submit({ incidentID: id, report })).status, 409);
   assert.equal((await submit({ incidentID: crypto.randomUUID(), report }, "invalid-token")).status, 401);
   assert.equal((await submit({ incidentID: crypto.randomUUID(), report: { ...report, file: "/Users/example/private.docx" } })).status, 400);
+  for (const recovery of [{ dispatch: 35, confirmation: 70, layout: 12, retries: -1 },
+    { dispatch: 35, confirmation: 70, layout: 12, retries: 1, file: "Private document" }]) {
+    const altered = { ...report, events: [{ ...report.events[0], recovery }] };
+    assert.equal((await submit({ incidentID: crypto.randomUUID(), report: altered }, token, "192.0.2.2")).status, 400);
+  }
   assert.equal((await submit({ incidentID: crypto.randomUUID(), report: { ...report, appVersion: "x".repeat(65536) } })).status, 400);
   const signedOutID = crypto.randomUUID();
   assert.equal((await submit({ incidentID: signedOutID, report })).status, 201);
@@ -78,6 +84,7 @@ test("diagnostic submission links only the verified account, retries safely, and
   const text = await file.text();
   assert.ok(text.includes(`Incident ${id}`));
   assert.match(text, /restore · failed · Word · cocoa · code=1 · 125ms/);
+  assert.match(text, /dispatch 35ms, confirmation 70ms, layout 12ms, retries 1/);
   assert.match(text, /update · relaunch · succeeded · build 39 → 42/);
   assert.ok(!text.includes(email));
 

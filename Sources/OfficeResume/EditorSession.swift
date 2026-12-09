@@ -375,6 +375,20 @@ private final class EditorAdapter {
               NSWorkspace.shared.open(action) else { throw Failure("Editor could not open the cloud document") }
     }
 
+    func openCloudBatch(_ originals: [URL], process: NSRunningApplication) async throws {
+        try Task.checkCancellation()
+        if app == .excel {
+            _ = try runScript(["queue-workbooks"] + originals.map(\.absoluteString))
+            return
+        }
+        let actions = originals.compactMap { editorOpenURL($0, app: app) }
+        guard !actions.isEmpty, let bundle = process.bundleURL else { throw Failure("Editor is unavailable for these documents.") }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        config.promptsUserIfNeeded = false
+        _ = try await NSWorkspace.shared.open(actions, withApplicationAt: bundle, configuration: config)
+    }
+
     struct WindowSnapshot {
         let app: Office
         let window: AXUIElement
@@ -638,7 +652,12 @@ private func editorCaptionMatches(_ caption: String?, name: String, app: Office)
     let filename = name as NSString
     let base = allowedExtensions.contains(filename.pathExtension.lowercased()) ? filename.deletingPathExtension : name
     func matches(_ text: String) -> Bool {
-        caption == text || caption.hasPrefix(text + " — ") || caption.hasPrefix(text + "  -  ")
+        if caption == text || caption.hasPrefix(text + " — ") || caption.hasPrefix(text + "  -  ") { return true }
+        guard caption.hasPrefix(text + ":") else { return false }
+        let suffix = caption.dropFirst(text.count + 1)
+        let number = suffix.prefix(while: { $0.isASCII && $0.isNumber })
+        let tail = suffix.dropFirst(number.count)
+        return !number.isEmpty && (tail.isEmpty || tail.hasPrefix(" — ") || tail.hasPrefix("  -  "))
     }
     return matches(name) || (base != name && matches(base))
 }
@@ -779,11 +798,28 @@ struct EditorWindowCapture {
 
 // Keep the title and document from the same AX read. A window may be gone
 // by the time the editor replies with its OneDrive URL.
-private func readEditorView(_ view: AXUIElement) -> (window: Window, caption: String?) {
+func readEditorView(_ view: AXUIElement) -> (window: Window, caption: String?) {
     let attrs = readWindowAttributes(view)
     let window = Window(file: attrs.document.flatMap(editorDocumentURL),
                         position: attrs.position, size: attrs.size, minimized: attrs.minimized)
     return (window, attrs.title)
+}
+
+struct NamedEditorLayoutIdentity {
+    let app: Office
+    var documents: [EditorDocument]
+    let files: Set<URL>
+    var readDocuments: (() throws -> [EditorDocument])? = nil
+
+    func boundFrame(_ frame: Window, caption: String?) -> Window {
+        guard frame.file == nil, let caption else { return frame }
+        let matches = documents.filter { editorCaptionMatches(caption, name: $0.name, app: app) }
+        guard matches.count == 1, let item = matches.first, let file = editorDocumentURL(item.path),
+              files.contains(file) else { return frame }
+        var identified = frame
+        identified.file = file
+        return identified
+    }
 }
 
 func captureEditorWindows(_ app: Office, views: [AXUIElement], process: NSRunningApplication) async -> EditorWindowCapture {
@@ -835,7 +871,7 @@ func resolveEditorWindows(_ app: Office, observations: [(window: Window, caption
     return EditorWindowCapture(windows: entries, incomplete: incomplete)
 }
 
-func beginNamedEditorCheckpoint(_ app: Office, views: [Window]) async throws -> HostOperation<Void> {
+func beginNamedEditorCheckpoint(_ app: Office, views: [Window], metrics: RecoveryMetrics? = nil) async throws -> HostOperation<Void> {
     let paths = Set(views.compactMap(\.file))
     guard !paths.isEmpty else {
         if !views.isEmpty { throw RecoveryItemsSkipped(count: views.count) }
@@ -843,10 +879,13 @@ func beginNamedEditorCheckpoint(_ app: Office, views: [Window]) async throws -> 
     }
     let host = try EditorAdapter(app, retryInventory: false)
     let process = try await runningEditor(app)
-    let (opened, inventory) = try await restoreNamedEditorFiles(host, process: process, views: views, preauthorized: false)
+    let (opened, inventory, placed, identity) = try await restoreNamedEditorFiles(
+        host, process: process, views: views, preauthorized: false, metrics: metrics
+    )
     let restored = views.filter { $0.file.map(opened.contains) == true }
     let skipped = paths.subtracting(opened).count + views.filter { $0.file == nil }.count
-    return try await beginNamedWindowLayout(app: app, savedWindows: restored, process: process, inventory: inventory) {
+    return try await beginNamedWindowLayout(app: app, savedWindows: pendingNamedLayout(restored, placed: placed),
+                                       process: process, inventory: inventory, identity: identity, metrics: metrics) {
         if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
     }
 }
@@ -862,10 +901,11 @@ private func runningEditor(_ app: Office) async throws -> NSRunningApplication {
 }
 
 private func restoreNamedEditorFiles(_ host: EditorAdapter, process: NSRunningApplication,
-                                     views: [Window], preauthorized: Bool = true) async throws
--> (opened: Set<URL>, inventory: [ObservedNamedView<AXUIElement>]) {
+                                     views: [Window], layoutViews: [Window]? = nil, preauthorized: Bool = true,
+                                     metrics: RecoveryMetrics? = nil) async throws
+-> (opened: Set<URL>, inventory: [ObservedNamedView<AXUIElement>], placed: [URL: Window], identity: NamedEditorLayoutIdentity?) {
     let files = views.compactMap(\.file)
-    guard !files.isEmpty else { return ([], []) }
+    guard !files.isEmpty else { return ([], [], [:], nil) }
     var captured: [(view: AXUIElement, window: Window, caption: String?)] = []
     var native: [EditorDocument] = []
     var arrival: EditorWindowArrival?
@@ -878,34 +918,45 @@ private func restoreNamedEditorFiles(_ host: EditorAdapter, process: NSRunningAp
             throw Failure("Editor Automation is unavailable for this document.")
         }
     }
-    func inventory() throws -> Set<URL> {
-        guard !process.isTerminated else { throw Failure("The editor closed during recovery.") }
-        captured = try windows(process).map {
+    func readViews() throws -> [(view: AXUIElement, window: Window, caption: String?)] {
+        try windows(process).map {
             let (window, caption) = readEditorView($0)
             return ($0, window, caption)
+        }
+    }
+    func inventory(allowIncomplete: Bool = false) throws -> Set<URL> {
+        guard !process.isTerminated else { throw Failure("The editor closed during recovery.") }
+        do { captured = try readViews() }
+        catch where allowIncomplete && !process.isTerminated {
+            return []
         }
         let identified = Set(captured.compactMap { $0.window.file })
         native = []
         if nativeAccess == .allowed, captured.contains(where: { $0.window.file == nil }), !Set(files).isSubset(of: identified) {
-            native = try host.list()
+            do { native = try host.list() }
+            catch where allowIncomplete && !process.isTerminated {
+                // A window can arrive while the document collection is changing.
+                // Keep confirmed AX identities and let the window events complete the batch.
+            }
         }
         return identified.union(native.compactMap { editorDocumentURL($0.path) })
     }
     func observe(_ requested: Set<URL>) async throws -> Set<URL> {
-        let current = try inventory()
+        func read() throws -> Set<URL> { try inventory(allowIncomplete: true) }
+        let current = try read()
         guard !requested.isSubset(of: current) else { return current }
         if arrival == nil { arrival = await EditorWindowArrival(process: process) }
         guard let arrival else { return current }
-        return try await arrival.observe(inventory, until: { requested.isSubset(of: $0) })
+        return try await arrival.observe(read, until: { requested.isSubset(of: $0) })
     }
     func openLocal(_ urls: [URL]) async throws {
         guard !process.isTerminated else { throw Failure("The editor closed during recovery.") }
         let available = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
         if !available.isEmpty { try await host.open(available) }
     }
-    let opened = try await replayNamedEditorFiles(files, inventory: inventory, openLocal: openLocal, openCloud: {
+    let opened = try await replayNamedEditorFiles(files, inventory: { try inventory() }, openLocal: openLocal, openCloud: {
         try await authorizeNative()
-        try host.openCloud($0)
+        try await host.openCloudBatch($0, process: process)
     }, confirm: observe, retry: { file in
         // An editor can expose the document before AX exposes its window.
         // Recheck the exact native identity before any repeat open.
@@ -914,21 +965,55 @@ private func restoreNamedEditorFiles(_ host: EditorAdapter, process: NSRunningAp
         guard !documentIsOpen else { return }
         if file.isFileURL { try await openLocal([file]) }
         else { try host.openCloud(file) }
-    })
-    for (file, frames) in Dictionary(grouping: views.filter { $0.file != nil }, by: \.file) {
-        guard let file, opened.contains(file), frames.count == 1, let frame = frames.first else { continue }
-        let doc = native.filter { editorDocumentURL($0.path) == file }
-        let matches = captured.filter { candidate in
-            candidate.window.file == file ||
-                (candidate.window.file == nil && doc.count == 1 &&
-                 editorCaptionMatches(candidate.caption, name: doc[0].name, app: host.app))
+    }, metrics: metrics)
+    try Task.checkCancellation()
+    let layoutStarted = ContinuousClock.now
+    defer { metrics?.add(\.layout, since: layoutStarted) }
+    let frames = layoutViews ?? views
+    let viewCounts = Dictionary(grouping: frames.compactMap(\.file), by: { $0 }).mapValues(\.count)
+    let nativeByFile = Dictionary(grouping: native, by: { editorDocumentURL($0.path) })
+    if !process.isTerminated, viewCounts.keys.contains(where: { file in
+        guard !file.isFileURL, opened.contains(file), let docs = nativeByFile[file],
+              docs.count == 1, let doc = docs.first else { return false }
+        return !captured.contains {
+            $0.window.file == file || ($0.window.file == nil && editorCaptionMatches($0.caption, name: doc.name, app: host.app))
         }
-        // Keep the native caption fallback for cloud windows whose AXDocument is empty.
-        // Directly identified views are positioned by the common layout pass.
-        if matches.count == 1, matches[0].window.file == nil,
-           !exactFrameMatches(frame, matches[0].window) { try? place(matches[0].view, frame) }
+    }), let refreshed = try? readViews() {
+        // The native confirmation can finish after AX took its snapshot. Reuse
+        // one newer inventory for all of the confirmed files awaiting layout.
+        captured = refreshed
     }
-    return (opened, captured.map { ObservedNamedView(handle: $0.view, frame: $0.window) })
+    var placed: [URL: Window] = [:]
+    for frame in frames {
+        guard let file = frame.file, opened.contains(file), viewCounts[file] == 1,
+              let docs = nativeByFile[file], docs.count == 1, let doc = docs.first else { continue }
+        // Keep the native caption fallback for cloud windows whose AXDocument is empty.
+        guard !captured.contains(where: { $0.window.file == file }) else { continue }
+        let matches = captured.filter { $0.window.file == nil && editorCaptionMatches($0.caption, name: doc.name, app: host.app) }
+        guard matches.count == 1, let match = matches.first,
+              native.filter({ editorCaptionMatches(match.caption, name: $0.name, app: host.app) }).count == 1 else { continue }
+        if !exactFrameMatches(frame, match.window), (try? place(match.view, frame)) == nil { continue }
+        placed[file] = frame
+    }
+    let multipleCloudViews = Set(viewCounts.keys.filter {
+        viewCounts[$0, default: 0] > 1 && !$0.isFileURL && opened.contains($0) && nativeByFile[$0]?.count == 1
+    })
+    let identity = multipleCloudViews.isEmpty ? nil : NamedEditorLayoutIdentity(app: host.app, documents: native,
+                                                                                files: multipleCloudViews,
+                                                                                readDocuments: host.list)
+    let observed = captured.map {
+        ObservedNamedView(handle: $0.view, frame: identity?.boundFrame($0.window, caption: $0.caption) ?? $0.window)
+    }
+    return (opened, observed, placed, identity)
+}
+
+func pendingNamedLayout(_ views: [Window], placed: [URL: Window]) -> [Window] {
+    guard !placed.isEmpty else { return views }
+    let byFile = Dictionary(grouping: views.compactMap(\.file), by: namedLayoutURL)
+    return views.filter { frame in
+        guard let file = frame.file, byFile[namedLayoutURL(file)]?.count == 1 else { return true }
+        return placed[file] != frame
+    }
 }
 
 func reusableEditorCheckpoint(_ checkpoint: [Window]?, live: [Window], documents: [EditorDocument]) -> [Window]? {
@@ -1277,7 +1362,8 @@ func clearEditorMarker(owner: String, previouslyVerified: Bool, find: () throws 
 }
 
 func beginEditorSessionRestore(_ app: Office, from directory: URL, process captured: NSRunningApplication? = nil,
-                               savedWindows: [Window] = [], capturedWithoutWindows: Bool = false) async throws -> HostOperation<Int> {
+                               savedWindows: [Window] = [], capturedWithoutWindows: Bool = false,
+                               metrics: RecoveryMetrics? = nil) async throws -> HostOperation<Int> {
     var state = try EditorInventory.load(directory, app)
     let host = try EditorAdapter(app, retryInventory: false)
     let process: NSRunningApplication
@@ -1291,7 +1377,12 @@ func beginEditorSessionRestore(_ app: Office, from directory: URL, process captu
         frame.file = url
         return frame
     }
-    let (restoredNamed, namedInventory) = try await restoreNamedEditorFiles(host, process: process, views: namedViews)
+    let layoutViews = savedWindows.isEmpty ? namedViews : savedWindows + namedViews.filter { named in
+        !savedWindows.contains { $0.file == named.file }
+    }
+    let (restoredNamed, namedInventory, placed, identity) = try await restoreNamedEditorFiles(
+        host, process: process, views: namedViews, layoutViews: layoutViews, metrics: metrics
+    )
     let temp = try officeTemporaryDirectory()
     func restoreItem(_ i: Int) async throws {
         let item = state.items[i]
@@ -1439,7 +1530,9 @@ func beginEditorSessionRestore(_ app: Office, from directory: URL, process captu
     }
     // Untitled recovery can rebuild Office windows after the named-file confirmation.
     let inventory = namedViews.isEmpty || state.items.contains { $0.path.isEmpty } ? nil : namedInventory
-    return try await beginNamedWindowLayout(app: app, savedWindows: layout, process: process, inventory: inventory) { skipped }
+    let pendingLayout = inventory == nil ? layout : pendingNamedLayout(layout, placed: placed)
+    return try await beginNamedWindowLayout(app: app, savedWindows: pendingLayout, process: process, inventory: inventory,
+                                            identity: inventory == nil ? nil : identity, metrics: metrics) { skipped }
 }
 
 // Successful items can precede a skipped item or cancellation. Flush their receipts on either exit,

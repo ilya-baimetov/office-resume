@@ -77,6 +77,41 @@ final class NamedWindowLayoutTests: XCTestCase {
         XCTAssertEqual(wordLayoutFilesNeedingFocus(groups, observed: [single, missing[0]] + complete), [missingPath])
     }
 
+    func testCloudNumberedWindowsUseOneVerifiedDocumentAcrossTwoDisplays() async throws {
+        let file = try XCTUnwrap(URL(string: "https://example.test/folder/Fixture.xlsx"))
+        let named = EditorDocument(name: "Fixture.xlsx", path: file.absoluteString, saved: true)
+        let identity = NamedEditorLayoutIdentity(app: .excel, documents: [named], files: [file])
+        let left = (display: CGRect(x: 0, y: 0, width: 1000, height: 800),
+                    visible: CGRect(x: 0, y: 0, width: 1000, height: 800))
+        let right = (display: left.display.offsetBy(dx: 1000, dy: 0),
+                     visible: left.visible.offsetBy(dx: 1000, dy: 0))
+        let first = Window(file: file, position: CGPoint(x: 20, y: 20), size: CGSize(width: 600, height: 420))
+        let second = Window(file: file, position: CGPoint(x: 1040, y: 20), size: CGSize(width: 600, height: 420))
+        let raw = Window(position: first.position, size: first.size)
+        let view1 = identity.boundFrame(raw, caption: "Fixture:1")
+        let view2 = identity.boundFrame(raw, caption: "Fixture.xlsx:2")
+        XCTAssertEqual(view1.file, file)
+        XCTAssertEqual(view2.file, file)
+        XCTAssertNil(identity.boundFrame(raw, caption: "Fixture:Notes").file)
+        let unrelated = EditorDocument(name: "Fixture.xlsx", path: "/other/Fixture.xlsx", saved: true)
+        let ambiguous = NamedEditorLayoutIdentity(app: .excel, documents: [named, unrelated], files: [file])
+        XCTAssertNil(ambiguous.boundFrame(raw, caption: "Fixture:1").file)
+        var live = [1: view1], created = 0
+        var placements: [Int: Window] = [:]
+        try await restoreNamedWindowGroups([file: [first, second]], initial: [.init(handle: 1, frame: view1)],
+            screens: [left, right], refresh: { _ in live.keys.sorted() },
+            measure: { live[$0]! }, observe: { _, _ in XCTFail("The new view was already visible"); return [] },
+            add: { requested, _, count in
+                XCTAssertEqual(requested, file)
+                XCTAssertEqual(count, 1)
+                created += 1
+                live[2] = view2
+            }, move: { handle, _, frame in placements[handle] = frame },
+            onSkip: { _, error in XCTFail(error.localizedDescription) })
+        XCTAssertEqual(created, 1)
+        XCTAssertEqual(placements, [2: second])
+    }
+
     func testNativeSecondViewsReturnOnce() async throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["OFFICE_RESUME_TEST_SECOND_VIEWS"] == "1",
                           "Requires the interactive Office fixture run")
@@ -115,5 +150,38 @@ final class NamedWindowLayoutTests: XCTestCase {
             try FileManager.default.removeItem(at: file)
         }
         try FileManager.default.removeItem(at: root)
+    }
+
+    func testNativeCloudSecondViewsReturnOnce() async throws {
+        guard let fixturePath = ProcessInfo.processInfo.environment["OFFICE_RESUME_CLOUD_VIEW_FIXTURES"] else {
+            throw XCTSkip("Requires uniquely named, synced OneDrive test documents")
+        }
+        struct Fixture: Decodable { let name: String; let url: URL }
+        let fixtures = try JSONDecoder().decode([String: Fixture].self, from: Data(contentsOf: profileDestination(fixturePath)))
+        for (name, app) in [("word", Office.word), ("excel", .excel), ("powerpoint", .powerpoint)] {
+            guard let fixture = fixtures[name] else { continue }
+            guard fixture.name.hasPrefix("office-cloud-views-"), fixture.url.lastPathComponent == fixture.name,
+                  !fixture.url.isFileURL else {
+                throw Failure("The cloud test document does not belong to the test fixture.")
+            }
+            let prefix = (fixture.name as NSString).deletingPathExtension
+            let first = Window(file: fixture.url, position: CGPoint(x: 160, y: 150))
+            let second = Window(file: fixture.url, position: CGPoint(x: 320, y: 220))
+            let metrics = RecoveryMetrics()
+            for _ in 0..<2 {
+                let layout = try await beginNamedEditorCheckpoint(app, views: [first, second], metrics: metrics)
+                if case .foreground(let finish) = layout { try await finish() }
+                let process = try XCTUnwrap(app.running)
+                let landed = try windows(process).compactMap { view -> Window? in
+                    let (frame, caption) = readEditorView(view)
+                    guard caption?.hasPrefix(prefix) == true else { return nil }
+                    return frame
+                }
+                XCTAssertEqual(landed.count, 2, "\(name) view count")
+                XCTAssertTrue(landed.contains { exactFrameMatches(first, $0) }, "\(name) first position")
+                XCTAssertTrue(landed.contains { exactFrameMatches(second, $0) }, "\(name) second position")
+            }
+            XCTAssertNotNil(metrics.snapshot)
+        }
     }
 }

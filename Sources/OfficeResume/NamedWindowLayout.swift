@@ -177,6 +177,8 @@ func wordLayoutFilesNeedingFocus(_ groups: [URL: [Window]], observed: [Window]) 
 
 func beginNamedWindowLayout<T>(app: Office, savedWindows: [Window], process: NSRunningApplication,
                                inventory: [ObservedNamedView<AXUIElement>]? = nil,
+                               identity: NamedEditorLayoutIdentity? = nil,
+                               metrics: RecoveryMetrics? = nil,
                                completed: @escaping () throws -> T) async throws -> HostOperation<T> {
     guard app != .outlook else { return .finished(try completed()) } // Outlook verifies mailbox views.
     var groups: [URL: [Window]] = [:]
@@ -196,26 +198,39 @@ func beginNamedWindowLayout<T>(app: Office, savedWindows: [Window], process: NSR
     let background = groups.filter { !focusFiles.contains($0.key) }
     if !background.isEmpty {
         try await restoreNamedViews(app: app, groups: background, process: process, command: command,
-                                    initial: initial, screens: screens)
+                                    initial: initial, screens: screens, identity: identity, metrics: metrics)
     }
     if focusFiles.isEmpty { return .finished(try completed()) }
     let foreground = groups.filter { focusFiles.contains($0.key) }
     return .foreground {
         try await restoreNamedViews(app: app, groups: foreground, process: process, command: command,
-                                    initial: initial, screens: screens)
+                                    initial: initial, screens: screens, identity: identity, metrics: metrics)
         return try completed()
     }
 }
 
 private func restoreNamedViews(app: Office, groups: [URL: [Window]], process: NSRunningApplication,
                                command: AdditionalViewCommand, initial: [ObservedNamedView<AXUIElement>],
-                               screens: [(display: CGRect, visible: CGRect)]) async throws {
+                               screens: [(display: CGRect, visible: CGRect)], identity: NamedEditorLayoutIdentity?,
+                               metrics: RecoveryMetrics?) async throws {
+    let started = ContinuousClock.now
+    defer { metrics?.add(\.layout, since: started) }
     guard !process.isTerminated else { throw Failure("The editor closed before restoring its window layout.") }
     var arrival: EditorWindowArrival?
+    var currentIdentity = identity
+    func readFrame(_ view: AXUIElement) -> Window {
+        guard let currentIdentity else { return recordEditorWindow(view) }
+        let (frame, caption) = readEditorView(view)
+        return currentIdentity.boundFrame(frame, caption: caption)
+    }
+    func fileOf(_ view: AXUIElement, for expected: URL) -> URL? {
+        if currentIdentity?.files.contains(expected) == true { return readFrame(view).file.map(namedLayoutURL) }
+        return editorWindowURL(view).map(namedLayoutURL)
+    }
     try await restoreNamedWindowGroups(groups, initial: initial, screens: screens, refresh: { file in
         guard !process.isTerminated else { throw Failure("The editor restarted while restoring windows.") }
-        return try windows(process).filter { editorWindowURL($0).map(namedLayoutURL) == file }
-    }, measure: recordEditorWindow, observe: { read, ready in
+        return try windows(process).filter { fileOf($0, for: file) == file }
+    }, measure: readFrame, observe: { read, ready in
         if arrival == nil { arrival = await EditorWindowArrival(process: process) }
         guard let arrival else { return [] }
         return try await arrival.observe(read, until: ready)
@@ -226,11 +241,17 @@ private func restoreNamedViews(app: Office, groups: [URL: [Window]], process: NS
             try addExcelView(file: file, observed: previous)
         case .windowMenu(let requiresActivation):
             try await addViewFromWindowMenu(file: file, target: target, process: process, observed: previous,
-                                           requiresActivation: requiresActivation)
+                                           requiresActivation: requiresActivation, fileOf: { fileOf($0, for: file) },
+                                           verifyBeforeCommand: {
+                if currentIdentity?.files.contains(file) == true, editorWindowURL(target) == nil,
+                   let read = currentIdentity?.readDocuments {
+                    currentIdentity?.documents = try read()
+                }
+            })
         }
     }, move: { target, file, frame in
         guard !process.isTerminated else { return }
-        let current = recordEditorWindow(target)
+        let current = readFrame(target)
         guard current.file.map(namedLayoutURL) == file, !exactFrameMatches(frame, current) else { return }
         try place(target, frame)
     }, onSkip: { file, error in
@@ -248,17 +269,18 @@ private func localizedMenuTitles(for key: String, fallback: String, in process: 
 }
 
 private func addViewFromWindowMenu(file: URL, target: AXUIElement, process: NSRunningApplication,
-                                   observed: Int, requiresActivation: Bool) async throws {
+                                   observed: Int, requiresActivation: Bool, fileOf: (AXUIElement) -> URL?,
+                                   verifyBeforeCommand: () throws -> Void) async throws {
     let host = AXUIElementCreateApplication(process.processIdentifier)
     func focusedFile() -> URL? {
         guard let focused = attribute(host, kAXFocusedWindowAttribute),
               CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
-        return editorWindowURL(focused as! AXUIElement)
+        return fileOf(focused as! AXUIElement)
     }
     func children(_ parent: AXUIElement) -> [AXUIElement] {
         attribute(parent, kAXChildrenAttribute) as? [AXUIElement] ?? []
     }
-    guard !process.isTerminated, editorWindowURL(target) == file else { throw Failure("The source view changed.") }
+    guard !process.isTerminated, fileOf(target) == file else { throw Failure("The source view changed.") }
     if attribute(target, kAXMinimizedAttribute) as? Bool == true {
         guard AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, kCFBooleanFalse) == .success else {
             throw Failure("Could not unminimize the source window.")
@@ -288,7 +310,8 @@ private func addViewFromWindowMenu(file: URL, target: AXUIElement, process: NSRu
           attribute(newWindow, kAXEnabledAttribute) as? Bool == true else {
         throw Failure("The editor's New Window command is unavailable.")
     }
-    guard try windows(process).filter({ editorWindowURL($0) == file }).count == observed,
+    try verifyBeforeCommand()
+    guard try windows(process).filter({ fileOf($0) == file }).count == observed,
           !requiresActivation || process.isActive, focusedFile() == file else { throw Failure("The active document changed before adding a view.") }
     guard AXUIElementPerformAction(newWindow, kAXPressAction as CFString) == .success else {
         throw Failure("The editor declined to create a view.")

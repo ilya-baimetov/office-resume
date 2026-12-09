@@ -10,6 +10,7 @@ esac
 [ "$#" -le 1 ] || exit 2
 keychain=${OFFICE_RESUME_SIGNING_KEYCHAIN:-}
 if [ "$mode" = release ]; then
+    python3 scripts/publish-release.py --check-tests
     : "${OFFICE_RESUME_NOTARY_PROFILE:?Set OFFICE_RESUME_NOTARY_PROFILE to a notarytool Keychain profile.}"
     : "${OFFICE_RESUME_UPDATE_KEY_FILE:?Set OFFICE_RESUME_UPDATE_KEY_FILE to the private Sparkle signing key file.}"
     [ -r "$OFFICE_RESUME_UPDATE_KEY_FILE" ]

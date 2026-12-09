@@ -44,6 +44,83 @@ final class RecoveryHarnessTests: XCTestCase {
         XCTAssertFalse(shouldRecoverPreparedHost(host, launch: later, openedForSetup: false))
     }
 
+    func testFailedPreparedRestoreKeepsItsPlanAndCapturesOnTheNextEvent() async throws {
+        let root = try officeTemporaryDirectory().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let earlier = Date(timeIntervalSinceReferenceDate: 100)
+        let launch = earlier.addingTimeInterval(20)
+        let file = URL(fileURLWithPath: "/fixture/saved.docx")
+        let plan = PlannedHost(generation: UUID(), launch: earlier, pid: 1, windows: [Window(file: file)],
+                               recoverWhenOpened: true)
+        let otherPlan = PlannedHost(generation: UUID(), launch: earlier, pid: 2, windows: [])
+        let prior = History(boot: "before", launch: earlier, windows: plan.windows, running: true)
+        try PlannedSession(version: 1, hosts: [Office.word.rawValue: plan, Office.outlook.rawValue: otherPlan]).write(root)
+        func decision(_ host: PlannedHost, launch: Date) -> MonitorRecoveryDecision {
+            monitorRecoveryDecision(boot: "now", launch: launch, prior: prior, planned: host,
+                                    hasInterruptedQuit: false, hasOutstandingDrafts: false, openedForSetup: false,
+                                    explicitlyResumed: false)
+        }
+        XCTAssertEqual(decision(plan, launch: launch), .restorePrepared)
+        let coordinator = MonitorRecoveryCoordinator()
+        try await coordinator.updatePendingHost(.word, generation: plan.generation, root: root) {
+            $0.automaticAttemptedLaunch = launch
+        }
+
+        var calls: [String] = []
+        do {
+            let _: Void = try await coordinator.recover {
+                try await retryTransientAsync(delayMilliseconds: 0) { () async throws -> HostOperation<Void> in
+                    calls.append("restore item")
+                    throw Failure("The fixture editor could not recover its item")
+                }
+            }
+            XCTFail("Both attempts should fail")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("fixture editor"))
+        }
+        let reloaded = try XCTUnwrap(PlannedSession.read(root))
+        let retained = try XCTUnwrap(reloaded.hosts[Office.word.rawValue])
+        XCTAssertNil(retained.resumedLaunch)
+        XCTAssertEqual(retained.windows, plan.windows)
+        XCTAssertEqual(reloaded.hosts[Office.outlook.rawValue]?.generation, otherPlan.generation)
+        if decision(retained, launch: launch) == .capture { calls.append("capture next event") }
+        XCTAssertEqual(calls, ["restore item", "restore item", "capture next event"])
+        XCTAssertEqual(decision(retained, launch: launch.addingTimeInterval(1)), .restorePrepared)
+    }
+
+    func testRestartOrderingIsIndependentOfAnotherHostsPendingQuit() {
+        let earlier = Date(timeIntervalSinceReferenceDate: 100)
+        let receipt = earlier.addingTimeInterval(10)
+        let file = URL(fileURLWithPath: "/fixture/independent.docx")
+        let windows = [Window(file: file)]
+        let pending = PlannedHost(generation: UUID(), launch: earlier, pid: 1, windows: windows)
+        var completed = pending
+        completed.resumedLaunch = receipt
+        completed.capturedAt = earlier.addingTimeInterval(5)
+        let session = PlannedSession(version: 1, hosts: [Office.word.rawValue: completed, Office.outlook.rawValue: pending],
+                                     outstandingOutlook: [pending])
+        let stale = History(boot: "old", launch: earlier, windows: windows, running: true)
+        let restored = History(boot: "old", launch: receipt, windows: windows, running: true)
+        let olderCaptureInSameLaunch = History(boot: "old", launch: receipt, windows: windows, running: true,
+                                               capturedAt: earlier)
+        func decide(_ app: Office, _ history: History, launch: Date? = nil,
+                    interrupted: Bool = false, setupLaunch: Bool = false) -> MonitorRecoveryDecision {
+            monitorRecoveryDecision(boot: "new", launch: launch, prior: history, planned: session.hosts[app.rawValue],
+                                    hasInterruptedQuit: interrupted,
+                                    hasOutstandingDrafts: app == .outlook && session.outstandingOutlook?.isEmpty == false,
+                                    openedForSetup: setupLaunch, explicitlyResumed: false)
+        }
+        XCTAssertEqual(decide(.excel, stale), .restoreMonitored, "An unrelated pending quit never blocks Excel")
+        XCTAssertEqual(decide(.word, restored), .restoreMonitored, "A restore receipt for Word only invalidates older launches")
+        XCTAssertEqual(decide(.word, stale), .capture, "The older Word snapshot is superseded by its own receipt")
+        XCTAssertEqual(decide(.word, olderCaptureInSameLaunch), .capture, "A matching launch cannot revive a pre-quit capture")
+        XCTAssertEqual(decide(.outlook, stale), .hold, "Outlook's deliberately closed work remains protected")
+        XCTAssertEqual(decide(.excel, stale, launch: receipt, interrupted: true), .capture)
+        XCTAssertEqual(decide(.excel, stale, launch: receipt, setupLaunch: true), .capture)
+    }
+
     func testSharedReplayBatchesLocalFilesAndRetriesOnlyUnconfirmedFiles() async throws {
         let existing = URL(fileURLWithPath: "/fixture/existing.docx")
         let first = URL(fileURLWithPath: "/fixture/a.docx")
@@ -61,7 +138,7 @@ final class RecoveryHarnessTests: XCTestCase {
                 localBatches.append(batch)
                 pending.insert(first)
                 throw Failure("The host accepted just the first file")
-            }, openCloud: { cloudOpens.append($0); pending.insert($0) },
+            }, openCloud: { cloudOpens.append(contentsOf: $0); pending.formUnion($0) },
             confirm: { _ in
                 confirmations += 1
                 live.formUnion(pending) // simulate the window notification
@@ -112,17 +189,84 @@ final class RecoveryHarnessTests: XCTestCase {
     func testSmallAndLargeRestoreUseTheSameNumberOfCalls() async throws {
         for count in [3, 50] {
             let files = (0..<count).map { URL(fileURLWithPath: "/fixture/local-\($0)") }
-            let cloud = try XCTUnwrap(URL(string: "https://example.test/site/OneDrive"))
+            let cloud = try (1...4).map { try XCTUnwrap(URL(string: "https://example.test/site/OneDrive-\($0)")) }
             var open = Set<URL>()
             var calls: [String] = []
-            let restored = try await replayNamedEditorFiles(files + [cloud], inventory: { calls.append("inventory"); return open },
+            let restored = try await replayNamedEditorFiles(files + cloud + cloud, inventory: { calls.append("inventory"); return open },
                 openLocal: { calls.append("local"); open.formUnion($0) },
-                openCloud: { calls.append("cloud"); open.insert($0) },
-                confirm: { _ in calls.append("confirm"); return open },
+                openCloud: { XCTAssertEqual($0, cloud); calls.append("cloud"); open.formUnion($0) },
+                confirm: { requested in
+                    XCTAssertEqual(requested, Set(files + cloud))
+                    calls.append("confirm")
+                    return open
+                },
                 retry: { _ in XCTFail("Every workspace item was confirmed") })
-            XCTAssertEqual(restored.count, count + 1)
+            XCTAssertEqual(restored.count, count + cloud.count)
             XCTAssertEqual(calls, ["inventory", "local", "cloud", "confirm"])
         }
+    }
+
+    func testCloudBatchKeepsOneRetryAndDoesNotReopenConfirmedFiles() async throws {
+        let available = try XCTUnwrap(URL(string: "https://example.test/available.docx"))
+        let later = try XCTUnwrap(URL(string: "https://example.test/later.docx"))
+        let missing = try XCTUnwrap(URL(string: "https://example.test/missing.docx"))
+        var live: Set<URL> = []
+        var retries: [URL] = []
+        var stages: [String] = []
+        let metrics = RecoveryMetrics()
+        let restored = try await replayNamedEditorFiles([available, later, missing], inventory: {
+            stages.append("inventory")
+            return live
+        }, openLocal: { _ in XCTFail("Only cloud files were requested") }, openCloud: {
+            XCTAssertEqual($0, [available, later, missing])
+            stages.append("dispatch")
+            live.insert(available)
+            throw Failure("The editor accepted only part of the batch")
+        }, confirm: { _ in
+            stages.append("confirm")
+            return live
+        }, retry: {
+            retries.append($0)
+            if $0 == later { live.insert(later) }
+        }, metrics: metrics)
+        XCTAssertEqual(restored, [available, later])
+        XCTAssertEqual(retries, [later, missing])
+        XCTAssertEqual(stages, ["inventory", "dispatch", "confirm", "inventory", "inventory", "confirm"])
+        XCTAssertEqual(metrics.snapshot?.retries, 2)
+    }
+
+    func testCloudBatchWaitsForWindowArrivalAndReusesTheConfirmedInventory() async throws {
+        let files = try (1...4).map { try XCTUnwrap(URL(string: "https://example.test/OneDrive/\($0).pptx")) }
+        let arrivals = AsyncStream<Void>.makeStream()
+        var batches: [[URL]] = [], confirmedReads = 0, initialReads = 0
+        let restored = try await replayNamedEditorFiles(files, inventory: {
+            initialReads += 1
+            return []
+        }, openLocal: { _ in XCTFail("Unexpected local open") }, openCloud: {
+            batches.append($0)
+            arrivals.continuation.yield()
+            arrivals.continuation.finish()
+        }, confirm: { requested in
+            try await readOnOfficeEvents(arrivals.stream, read: {
+                confirmedReads += 1
+                // Build 57's first AX inventory could precede the native open.
+                return confirmedReads == 1 ? Set(files.prefix(1)) : Set(files)
+            }, until: { requested.isSubset(of: $0) })
+        }, retry: { _ in XCTFail("The window arrival confirmed the whole batch") })
+        XCTAssertEqual(restored, Set(files))
+        XCTAssertEqual(batches, [files])
+        XCTAssertEqual(initialReads, 1)
+        XCTAssertEqual(confirmedReads, 2)
+    }
+
+    func testPlacedCloudWindowDoesNotReenterLayoutUnlessTheSavedViewsDiffer() throws {
+        let file = try XCTUnwrap(URL(string: "https://example.test/report.docx"))
+        let placed = Window(file: file, position: CGPoint(x: 60, y: 80))
+        let changed = Window(file: file, position: CGPoint(x: 90, y: 80))
+        let other = Window(file: URL(fileURLWithPath: "/fixture/other.docx"))
+        XCTAssertEqual(pendingNamedLayout([placed, other], placed: [file: placed]), [other])
+        XCTAssertEqual(pendingNamedLayout([changed], placed: [file: placed]), [changed])
+        XCTAssertEqual(pendingNamedLayout([placed, changed], placed: [file: placed]), [placed, changed])
     }
 
     func testLayoutReusesOpenConfirmationInventoryForSmallAndLargeRestores() async throws {

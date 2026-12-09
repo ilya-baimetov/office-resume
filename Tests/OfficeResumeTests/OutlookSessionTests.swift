@@ -11,9 +11,9 @@ final class OutlookSessionTests: XCTestCase {
         js.evaluateScript("var ObjC = { import: function() {} }; function delay(_) {}")
         js.evaluateScript(try String(contentsOf: script, encoding: .utf8))
         js.evaluateScript("""
-            let folder = 99, windowClass = 'draftWindow';
+            let folder = 99, accountID = 5, windowClass = 'draftWindow';
             const item = { class: () => 'outgoingMessage', exists: () => true, id: () => 10,
-                account: () => ({id: () => 5, drafts: () => ({id: () => 11})}),
+                account: () => ({id: () => accountID, drafts: () => ({id: () => 11})}),
                 folder: () => ({id: () => folder}), wasSent: () => false };
             const window = { class: () => windowClass, object: () => item, bounds: () => ({}) };
             const app = { windows: () => [window], messages: {byId: () => item} };
@@ -23,6 +23,8 @@ final class OutlookSessionTests: XCTestCase {
         XCTAssertEqual(js.evaluateScript("resume(app, state, 'planned-restore').skipped")?.toInt32(), 1)
         XCTAssertEqual(js.evaluateScript("folder = 11; windowClass = 'window'; resume(app, state, 'planned-restore').skipped")?.toInt32(), 1)
         XCTAssertEqual(js.evaluateScript("windowClass = 'draftWindow'; resume(app, state, 'planned-restore').restored")?.toInt32(), 1)
+        XCTAssertEqual(js.evaluateScript("accountID = 6; resume(app, state, 'planned-restore').skipped")?.toInt32(), 1)
+        js.evaluateScript("accountID = 5")
         // Automatic restore skips draftText entries for the native Swift AX restorer.
         XCTAssertEqual(js.evaluateScript("resume(app, {version: 1, windows: [{kind: 'draftText', subject: 'Hi'}]}, 'automatic-restore').skipped")?.toInt32(), 0)
         // Legacy prepare saves before reading item.id() so a newly assigned ID is captured.
@@ -64,6 +66,25 @@ final class OutlookSessionTests: XCTestCase {
         XCTAssertEqual(js.evaluateScript("resumed.skipped")?.toInt32(), 1)
         XCTAssertEqual(js.evaluateScript("resumed.restored")?.toInt32(), 1)
         XCTAssertEqual(js.evaluateScript("requested")?.toInt32(), 1)
+    }
+
+    func testDuplicateDraftsRequireAnExactAndUniquePreview() throws {
+        let expected = "Current body"
+        let other = "Different body"
+        let candidates = [101, 102]
+        for ordered in [candidates, Array(candidates.reversed())] {
+            XCTAssertEqual(try uniqueOutlookDraft(ordered, expected: expected) { $0 == 102 ? expected : other }, 102)
+        }
+        XCTAssertThrowsError(try uniqueOutlookDraft(candidates, expected: expected) { _ in expected })
+        XCTAssertThrowsError(try uniqueOutlookDraft(candidates, expected: expected) { _ in other })
+        XCTAssertThrowsError(try uniqueOutlookDraft(candidates, expected: expected) {
+            if $0 == 102 { throw Failure("Outlook has no verified preview for this candidate") }
+            return expected
+        })
+        XCTAssertThrowsError(try uniqueOutlookDraft([1, 2, 3, 4, 5], expected: expected) { _ in
+            XCTFail("Excessive ambiguous rows must stay untouched")
+            return expected
+        })
     }
 
     func testComposeVerificationRequiresCapturedFontsAndAttachments() throws {
@@ -610,6 +631,64 @@ final class OutlookSessionTests: XCTestCase {
         XCTAssertEqual(live.filter { $0 == available }.count, 1)
         XCTAssertFalse(live.contains(missing))
         XCTAssertEqual(try Data(contentsOf: file), original)
+    }
+
+    func testNativeSameSubjectDrafts() async throws {
+        guard let subject = ProcessInfo.processInfo.environment["OFFICE_RESUME_DUPLICATE_DRAFT_SUBJECT"],
+              subject.hasPrefix("Office Resume disposable ") else {
+            throw XCTSkip("Requires two isolated, saved Outlook test drafts")
+        }
+        let process = try XCTUnwrap(Office.outlook.running)
+        func fixtures() throws -> [(view: AXUIElement, fields: [String: String])] {
+            try windows(process).compactMap { window in
+                guard let title = attribute(window, kAXTitleAttribute) as? String, title.hasPrefix(subject + " • "),
+                      let fields = composeText(in: window), fields["subject"] == subject else { return nil }
+                return (window, fields)
+            }
+        }
+        let initial = try fixtures()
+        let bodies = Set(["Disposable first body", "Disposable second body"])
+        func markers(in drafts: [(view: AXUIElement, fields: [String: String])]) -> Set<String> {
+            Set(bodies.filter { marker in drafts.contains { $0.fields["bodyText"]?.contains(marker) == true } })
+        }
+        let addressed = initial.filter { item in ["toTextField", "ccTextField", "bccTextField"].contains {
+            !item.fields[$0, default: ""].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        } }.count
+        guard initial.count == 2, markers(in: initial) == bodies, addressed == 0 else {
+            throw Failure("The test found \(initial.count) readable draft windows, \(markers(in: initial).count) test bodies and \(addressed) addressed drafts.")
+        }
+        let directory = try officeTemporaryDirectory().appendingPathComponent("duplicate-draft-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let checkpoint = directory.appendingPathComponent("outlook.json")
+        let entries = try initial.map { item -> OutlookEntry in
+            var entry: OutlookEntry = item.fields
+            entry["kind"] = "draftText"
+            entry["verifiedInDrafts"] = true
+            entry["title"] = attribute(item.view, kAXTitleAttribute) as? String
+            entry["accountLabel"] = try accountForDraft(entry)
+            return entry
+        }
+        try persist(JSONSerialization.data(withJSONObject: ["version": 1, "windows": entries]), to: checkpoint)
+        let closeObserver = await EditorWindowArrival(process: process)
+        for (window, _) in initial {
+            let button = try XCTUnwrap(attribute(window, kAXCloseButtonAttribute))
+            guard CFGetTypeID(button) == AXUIElementGetTypeID(),
+                  AXUIElementPerformAction(button as! AXUIElement, kAXPressAction as CFString) == .success else {
+                throw Failure("A disposable compose window could not close.")
+            }
+        }
+        let remaining = try await closeObserver.observe(fixtures, until: { $0.isEmpty })
+        guard remaining.isEmpty else { throw Failure("A disposable compose window remains open.") }
+        for _ in 0..<2 {
+            try await restoreOutlookSession(from: checkpoint, onDraftSkip: { index, error in
+                XCTFail("Disposable draft \(index + 1): \(error.localizedDescription)")
+            })
+            let restored = try fixtures()
+            XCTAssertEqual(restored.count, 2)
+            XCTAssertEqual(markers(in: restored), bodies)
+        }
     }
 
     // Run only against an already-open disposable, recipient-free or reserved-address test
