@@ -273,7 +273,7 @@ private func popOutDraft(in main: AXUIElement, process: NSRunningApplication,
 private func hasComposeSubject(_ window: AXUIElement, subject: String?) throws -> Bool {
     guard let subject else { return false }
     let fields = try outlookControls(window).filter { attribute($0, kAXIdentifierAttribute) as? String == "subjectTextField" }
-    return fields.only.flatMap { attribute($0, kAXValueAttribute) as? String } == subject
+    return outlookSubjectsMatch(subject, fields.only.flatMap { attribute($0, kAXValueAttribute) as? String })
 }
 
 // A scriptable message can expose only bounds. A full-key and a bounds-only
@@ -641,15 +641,29 @@ private func sendOutlookCommand(_ char: Character, fallbackKey: CGKeyCode, windo
     }
 }
 
+private func isBlankOutlookSubject(_ subject: String) -> Bool {
+    subject.trimmingCharacters(in: .whitespaces).isEmpty
+}
+
+private func outlookSubjectsMatch(_ expected: String, _ observed: String?) -> Bool {
+    guard let observed else { return false }
+    return expected == observed || (isBlankOutlookSubject(expected) && isBlankOutlookSubject(observed))
+}
+
 func accountForDraft(_ entry: [String: Any]) throws -> String {
-    guard let subject = entry["subject"] as? String, !subject.isEmpty, !subject.contains("\n") else {
+    guard let subject = entry["subject"] as? String, !subject.contains("\n") else {
         throw Failure("Outlook could not identify the account and subject of an open draft.")
     }
     if let title = entry["title"] as? String, title.hasPrefix(subject + " • ") {
         let account = String(title.dropFirst((subject + " • ").count))
         if !account.isEmpty { return account }
     }
-    if entry["inline"] as? Bool == true {
+    if isBlankOutlookSubject(subject),
+       let title = entry["title"] as? String, let separator = title.range(of: " • ", options: .backwards),
+       separator.upperBound != title.endIndex {
+        return String(title[separator.upperBound...])
+    }
+    if entry["inline"] as? Bool == true || isBlankOutlookSubject(subject) {
         if let account = entry["accountLabel"] as? String, !account.isEmpty { return account }
         if let from = entry["from"] as? String, !from.isEmpty { return from }
     }
@@ -659,21 +673,33 @@ func accountForDraft(_ entry: [String: Any]) throws -> String {
 // Outlook exposes the Drafts outline row's account via AXDisclosedByRow. Its message cell
 // describes the correspondent, subject and display time, separated by commas and spacing.
 func outlookDraftCellMatches(_ description: String, subject: String, recipients: [String] = []) -> Bool {
-    guard !subject.isEmpty, let senderEnd = description.range(of: ", "),
+    guard let senderEnd = description.range(of: ", "),
           let suffix = description.range(of: ",     ", options: .backwards,
                                         range: senderEnd.upperBound..<description.endIndex) else { return false }
     let content = description[..<suffix.lowerBound]
     let time = content.range(of: ",     ", options: .backwards,
                              range: senderEnd.upperBound..<content.endIndex)
-    let columns = String(description[..<(time?.lowerBound ?? suffix.lowerBound)]).trimmingCharacters(in: .whitespaces)
+    let end = time?.lowerBound ?? suffix.lowerBound
+    let columns = description[..<end]
     let labels = recipients.flatMap { $0.split(whereSeparator: \.isNewline) }
         .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     // A comma in a correspondent is indistinguishable from a subject comma in
     // the cell description alone. Match the complete captured recipient column.
-    if labels.count > 1 || labels.contains(where: { $0.contains(",") }) {
-        return columns == labels.joined(separator: ", ") + ", " + subject
+    let blankSubject = isBlankOutlookSubject(subject)
+    if blankSubject {
+        // Require the captured recipient column. Otherwise a comma in
+        // a recipient can masquerade as an empty subject.
+        let correspondent = labels.isEmpty ? "(no recipient)" : labels.joined(separator: ", ")
+        let prefix = correspondent + ", "
+        let unpadded = columns.drop(while: \.isWhitespace)
+        guard unpadded.hasPrefix(prefix) else { return false }
+        let value = unpadded.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces).lowercased()
+        return ["", "(no subject)", "no subject"].contains(value)
     }
-    return description[senderEnd.upperBound..<(time?.lowerBound ?? suffix.lowerBound)] == subject
+    if labels.count > 1 || labels.contains(where: { $0.contains(",") }) {
+        return columns.trimmingCharacters(in: .whitespaces) == labels.joined(separator: ", ") + ", " + subject
+    }
+    return description[senderEnd.upperBound..<end] == subject
 }
 
 private func folderPath(_ row: AXUIElement) throws -> [String] {
@@ -699,19 +725,6 @@ private func folderOutline(in controls: [AXUIElement]) -> AXUIElement? {
 
 private func folderOutline(in window: AXUIElement) throws -> AXUIElement? {
     folderOutline(in: try outlookControls(window))
-}
-
-func outlookFolderWindow(for entry: OutlookEntry, saved: [OutlookEntry], live: [OutlookEntry]) throws -> OutlookEntry {
-    guard entry["kind"] as? String == "mainWindow", entry["view"] as? String == "mail view" else {
-        throw Failure("The original Outlook folder has no identified mail view.")
-    }
-    let isMailWindow: (OutlookEntry) -> Bool = {
-        $0["kind"] as? String == "mainWindow" && $0["view"] as? String == "mail view"
-    }
-    guard saved.filter(isMailWindow).count == 1, let window = live.filter(isMailWindow).only else {
-        throw Failure("The original Outlook folder's window is ambiguous.")
-    }
-    return window
 }
 
 // This observer exists only during an explicit restore and runs on its calling thread.
@@ -787,50 +800,27 @@ func observeOutlookFolder<T>(timeout: TimeInterval = 2, waitForChange: (TimeInte
     return try readCurrent()
 }
 
-func resolveOutlookFolderTarget<View: Hashable>(for entry: OutlookEntry, saved: [OutlookEntry],
-                                                 cached: [OutlookEntry]?, liveWindows: () throws -> [View],
-                                                 freshInventory: () throws -> [OutlookEntry],
-                                                 key: (View) -> OutlookWindowKey?) throws -> (window: View, inventory: [View]) {
-    if let cached, let mail = try? outlookFolderWindow(for: entry, saved: saved, live: cached) {
-        do {
-            let expected = cached.compactMap(OutlookWindowKey.init)
-            let views = try liveWindows()
-            let actual = views.compactMap(key)
-            let known = Set(expected)
-            if known.count == cached.count, actual.count == views.count, views.count == known.count,
-               Set(actual) == known, let target = OutlookWindowKey(mail),
-               let index = actual.firstIndex(of: target) {
-                return (views[index], views)
-            }
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            // A transient cache check must not prevent a fresh inventory.
-        }
+func outlookFolderTargets<View>(saved: [OutlookEntry], bindings: [OutlookEntry], windows: [View],
+                                key: (View) -> OutlookWindowKey?) -> [(window: View, path: [String], key: OutlookWindowKey)] {
+    let keyedWindows = Dictionary(grouping: windows.compactMap { window in key(window).map { ($0, window) } }, by: { $0.0 })
+    let requests = bindings.compactMap { binding -> (Int, OutlookWindowKey, [String])? in
+        guard let index = binding["index"] as? Int, saved.indices.contains(index),
+              saved[index]["kind"] as? String == "mainWindow", saved[index]["view"] as? String == "mail view",
+              let path = saved[index]["folderPath"] as? [String], !path.isEmpty,
+              let identity = OutlookWindowKey(binding) else { return nil }
+        return (index, identity, path)
     }
-    let baseline = try liveWindows()
-    let mail = try outlookFolderWindow(for: entry, saved: saved, live: freshInventory())
-    guard let target = OutlookWindowKey(mail), let window = baseline.filter({ key($0) == target }).only else {
-        throw Failure("The original Outlook folder's window changed.")
+    let byIndex = Dictionary(grouping: requests, by: { $0.0 })
+    let byIdentity = Dictionary(grouping: requests, by: { $0.1 })
+    return requests.compactMap { index, identity, path in
+        guard byIndex[index]?.count == 1, byIdentity[identity]?.count == 1,
+              let window = keyedWindows[identity]?.only?.1 else { return nil }
+        return (window, path, identity)
     }
-    return (window, baseline)
 }
 
-private func restoreOutlookFolders(_ saved: [OutlookEntry], file: URL, process: NSRunningApplication,
-                                   liveMainWindows: [OutlookEntry]? = nil) throws {
-    let folders = saved.filter { $0["folderPath"] is [String] }
-    guard !folders.isEmpty else { return }
-    guard let entry = folders.only, let path = entry["folderPath"] as? [String], !path.isEmpty else {
-        throw Failure("The original Outlook folder's window is ambiguous.")
-    }
-
-    let (window, inventory) = try resolveOutlookFolderTarget(for: entry, saved: saved, cached: liveMainWindows,
-        liveWindows: { try windows(process) }, freshInventory: {
-            guard let live = try outlookScript("folder-windows", file: file)["mainWindows"] as? [OutlookEntry] else {
-                throw Failure("Outlook could not identify its mail windows.")
-            }
-            return live
-        }, key: OutlookWindowKey.init)
+private func restoreOutlookFolder(_ path: [String], window: AXUIElement, identity: OutlookWindowKey,
+                                  process: NSRunningApplication) throws {
     let controls = try checkMailSurface(window)
     guard let outline = folderOutline(in: controls), let selected = axList(outline, kAXSelectedRowsAttribute).only else {
         throw Failure("The Outlook folder list is unavailable.")
@@ -865,11 +855,25 @@ private func restoreOutlookFolders(_ saved: [OutlookEntry], file: URL, process: 
                       try folderPath(row) == path else {
                     throw Failure("The Outlook folder selection changed during recovery.")
                 }
-                try verifyUnchangedOutlookWindows(initial: inventory, current: windows(process))
+                guard !process.isTerminated, OutlookWindowKey(window) == identity else {
+                    throw Failure("The original Outlook folder's window changed.")
+                }
             }, select: {
                 AXUIElementSetAttributeValue(row, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success
             }, selectedPath: currentPath, waitForChange: changes.wait)
         }
+    }
+}
+
+private func restoreOutlookFolders(_ saved: [OutlookEntry], bindings: [OutlookEntry], process: NSRunningApplication) throws {
+    guard !bindings.isEmpty else { return }
+    let live = try retryTransient { try windows(process) }
+    let targets = outlookFolderTargets(saved: saved, bindings: bindings, windows: live, key: OutlookWindowKey.init)
+    for target in targets {
+        try Task.checkCancellation()
+        do { try restoreOutlookFolder(target.path, window: target.window, identity: target.key, process: process) }
+        catch is CancellationError { throw CancellationError() }
+        catch { print("Outlook: skipped folder restore (\(error.localizedDescription))") }
     }
 }
 
@@ -1169,8 +1173,10 @@ func uniqueOutlookDraft<Row>(_ candidates: [Row], expected: String, inspect: (Ro
 
 private func outlookDraftPreview(in window: AXUIElement, subject: String) throws -> String? {
     let controls = try outlookControls(window)
-    guard controls.contains(where: { attribute($0, kAXRoleAttribute) as? String == kAXStaticTextRole &&
-        attribute($0, kAXValueAttribute) as? String == subject }) else { return nil }
+    if !isBlankOutlookSubject(subject) {
+        guard controls.contains(where: { attribute($0, kAXRoleAttribute) as? String == kAXStaticTextRole &&
+            attribute($0, kAXValueAttribute) as? String == subject }) else { return nil }
+    }
     let panes = controls.filter { attribute($0, kAXRoleAttribute) as? String == "AXWebArea" &&
         axLabel($0, equals: "Reading Pane") }
     guard let pane = panes.only else { return nil }
@@ -1197,13 +1203,16 @@ private func verifyMailboxBody(_ entry: OutlookEntry, navigation: DraftNavigatio
     guard let subject = entry["subject"] as? String, let body = entry["bodyText"] as? String else {
         throw Failure("The open draft's body is unavailable.")
     }
-    let mayOpenVerifiedInline = allowUnloadedInline && entry["verifiedInDrafts"] as? Bool == true
+    let blankSubject = isBlankOutlookSubject(subject)
+    let expected = normalizedBody(body)
+    // A missing subject and empty body do not identify a mailbox item.
+    guard !blankSubject || !expected.isEmpty else { throw Failure("The blank draft has no identifying body text.") }
+    let mayOpenVerifiedInline = !blankSubject && allowUnloadedInline && entry["verifiedInDrafts"] as? Bool == true
     let candidates = try draftRows(account: account, subject: subject, navigation: navigation, entry: entry,
                                    allowUnloadedInline: mayOpenVerifiedInline)
     if candidates.first?.unloadedInline == true, candidates.count != 1 {
         throw Failure("Outlook could not identify a unique saved draft in the selected account.")
     }
-    let expected = normalizedBody(body)
     let match: OutlookDraftRow
     if let only = candidates.only { match = only }
     else {
@@ -1226,9 +1235,13 @@ private func verifyMailboxBody(_ entry: OutlookEntry, navigation: DraftNavigatio
         }
     }
     var initial = observeOutlookCompose(in: match.window, includeSaveStatus: true)
+    var previousBlankPreview: String?
     if match.unloadedInline || initial?.subject != nil {
         try match.requireSelected()
     } else {
+        if blankSubject, axList(match.table, kAXSelectedRowsAttribute) != [match.row] {
+            previousBlankPreview = try outlookDraftPreview(in: match.window, subject: subject)
+        }
         try selectDraft(match)
         initial = nil
     }
@@ -1247,7 +1260,9 @@ private func verifyMailboxBody(_ entry: OutlookEntry, navigation: DraftNavigatio
            live?.fields == nil, live?.saved == true {
             return OutlookDraftRow(window: match.window, table: match.table, row: match.row, unloadedInline: true)
         }
-        return try outlookDraftPreview(in: match.window, subject: subject) == expected ? match : nil
+        guard let preview = try outlookDraftPreview(in: match.window, subject: subject),
+              preview != previousBlankPreview, preview == expected else { return nil }
+        return match
     }
     try verified.requireSelected()
     return verified
@@ -1259,7 +1274,10 @@ func sameCompose(_ entry: [String: Any], _ fields: [String: String]) -> Bool {
     // Older checkpoints predate the native font and attachment observations.
     guard entry["attachmentOwnership"] as? String != "unknown" else { return false }
     let capturedObservations = ["fontFingerprint", "attachmentNames"].filter { entry[$0] != nil }
-    return (composeFields + capturedObservations).allSatisfy { entry[$0] as? String == fields[$0] }
+    return (composeFields + capturedObservations).allSatisfy { key in
+        if key == "subject", let subject = entry[key] as? String { return outlookSubjectsMatch(subject, fields[key]) }
+        return entry[key] as? String == fields[key]
+    }
 }
 
 func checkpointEntries(_ data: Data) throws -> [OutlookEntry] {
@@ -1320,19 +1338,24 @@ func prepareOutlookSession(at file: URL) throws {
 // for saving. Publish the complete inventory before reporting an incomplete quit.
 func saveOutlookDrafts(_ entries: inout [OutlookEntry], verify: (OutlookEntry, inout Bool) throws -> Void) throws -> Int {
     let indexes = entries.indices.filter { entries[$0]["kind"] as? String == "draftText" }
-    let keys = indexes.compactMap { index -> [String]? in
-        guard let account = try? accountForDraft(entries[index]), let subject = entries[index]["subject"] as? String else { return nil }
+    func key(_ entry: OutlookEntry) throws -> [String] {
+        let account = try accountForDraft(entry)
+        let subject = entry["subject"] as? String ?? ""
+        if isBlankOutlookSubject(subject) {
+            return [account, "", normalizedBody(entry["bodyText"] as? String ?? "")] +
+                ["toTextField", "ccTextField", "bccTextField"].map { entry[$0] as? String ?? "" }
+        }
         return [account, subject]
     }
-    let counts = Dictionary(grouping: keys, by: { $0 }).mapValues(\.count)
+    let counts = Dictionary(grouping: indexes.compactMap { try? key(entries[$0]) }, by: { $0 }).mapValues(\.count)
     var failed = entries.filter { !["draftText", "mainWindow", "draft", "message"].contains($0["kind"] as? String ?? "") }.count
     for index in indexes {
         try Task.checkCancellation()
         let entry = entries[index]
         do {
             let account = try accountForDraft(entry)
-            guard let subject = entry["subject"] as? String, counts[[account, subject]] == 1 else {
-                throw Failure("Multiple open drafts have the same subject and account.")
+            guard counts[try key(entry)] == 1 else {
+                throw Failure("Multiple open drafts have the same recovery identity.")
             }
             guard entry["attachmentOwnership"] as? String != "unknown" else { throw Failure("Outlook could not identify the draft's attachments.") }
             var dispatched = false
@@ -1528,6 +1551,7 @@ private func restoreNativeDraft(_ entry: OutlookEntry, _ process: NSRunningAppli
                                 siblings: [OutlookEntry], metrics: RecoveryMetrics?,
                                 didRequestOpen: inout Bool) throws -> LiveWindow {
     let from = try accountForDraft(entry)
+    let blankSubject = (entry["subject"] as? String).map(isBlankOutlookSubject) == true
     guard entry["attachmentOwnership"] as? String != "unknown" else { throw Failure("Outlook attachment ownership is ambiguous.") }
     guard entry["verifiedInDrafts"] as? Bool != true || entry["accountLabel"] as? String == from,
           let title = entry["title"] as? String else { throw Failure("The draft recovery identity is incomplete.") }
@@ -1549,7 +1573,8 @@ private func restoreNativeDraft(_ entry: OutlookEntry, _ process: NSRunningAppli
            let identity = windowNumber(view, process: process, launch: launch),
            progress.recognizes(index: index, hash: hash, window: identity) { return identity }
         if sameCompose(entry, fields) { existing.append(view) }
-        else if !siblings.contains(where: { sameCompose($0, fields) }) {
+        else if !blankSubject,
+                !siblings.contains(where: { sameCompose($0, fields) }) {
             throw Failure("An Outlook compose with the same title has different contents.")
         }
     }
@@ -1590,6 +1615,7 @@ private func reopenMailboxDraft(_ entry: OutlookEntry, navigation: DraftNavigati
         let needsOpen = !didRequestOpen
         var requestedOpen = didRequestOpen
         defer { didRequestOpen = requestedOpen }
+        let blankSubject = (entry["subject"] as? String).map(isBlankOutlookSubject) == true
         let open: (() throws -> Void)? = needsOpen ? {
             let dispatchStarted = ContinuousClock.now
             defer {
@@ -1601,7 +1627,7 @@ private func reopenMailboxDraft(_ entry: OutlookEntry, navigation: DraftNavigati
         compose = try waitForOutlook(9, "Outlook could not identify the reopened compose window.", dispatch: open) {
             let candidates = try windows(process).filter { view in
                 if needsOpen && baseline.contains(view) { return false }
-                if entry["inline"] as? Bool != true,
+                if !blankSubject, entry["inline"] as? Bool != true,
                    attribute(view, kAXTitleAttribute) as? String != entry["title"] as? String { return false }
                 return true
             }
@@ -1670,10 +1696,10 @@ func beginOutlookRestore(from file: URL, authorizeOnLaunch: Bool = false,
         defer { metrics?.add(\.dispatch, since: started) }
         result = try outlookScript("planned-restore", file: file)
     }
-    let liveMainWindows = result["mainWindows"] as? [OutlookEntry]
+    let folderBindings = result["folders"] as? [OutlookEntry] ?? []
     func finish() throws -> Int {
         try finishOutlookRestore(from: file, process: process, checkpoint: checkpoint, entries: entries,
-                                 skippedViews: result["skipped"] as? Int ?? 1, liveMainWindows: liveMainWindows,
+                                 skippedViews: result["skipped"] as? Int ?? 1, folderBindings: folderBindings,
                                  metrics: metrics, onDraftSkip: onDraftSkip)
     }
     if entries.contains(where: { $0["kind"] as? String == "draftText" }) {
@@ -1733,7 +1759,7 @@ func restoreOutlookDrafts(_ entries: [OutlookEntry], progressURL: URL, hash: Str
 }
 
 private func finishOutlookRestore(from file: URL, process: NSRunningApplication, checkpoint: Data,
-                                  entries: [OutlookEntry], skippedViews: Int, liveMainWindows: [OutlookEntry]?,
+                                  entries: [OutlookEntry], skippedViews: Int, folderBindings: [OutlookEntry],
                                   metrics: RecoveryMetrics?, onDraftSkip: (Int, Error) -> Void) throws -> Int {
     guard !process.isTerminated else { throw Failure("Outlook closed during recovery.") }
     let progressURL = file.appendingPathExtension("progress.json")
@@ -1747,11 +1773,21 @@ private func finishOutlookRestore(from file: URL, process: NSRunningApplication,
             }
             return try restoreNativeDraft(entry, process, index: index, hash: hash, progress: progress,
                                           navigation: navigation, siblings: siblings, metrics: metrics, didRequestOpen: &didRequestOpen)
-        }, onDraftSkip: onDraftSkip, metrics: metrics)
+        }, onDraftSkip: { index, error in
+            let entry = entries[index]
+            if let subject = entry["subject"] as? String, isBlankOutlookSubject(subject),
+               let body = entry["bodyText"] as? String, !normalizedBody(body).isEmpty {
+                do {
+                    let recovered = try recoverOutlookDraftText(entry, index: index, from: file, preserveVersions: true)
+                    print("Outlook: saved the captured draft text to \(recovered.path)")
+                } catch { print("Outlook: draft text remains in the checkpoint.") }
+            }
+            onDraftSkip(index, error)
+        }, metrics: metrics)
     } + skippedViews
     // Folder restoration is best-effort: do not fail the Outlook session if a sidebar row changed.
     if !navigation.preservedNewerSelection {
-        do { try restoreOutlookFolders(entries, file: file, process: process, liveMainWindows: liveMainWindows) }
+        do { try restoreOutlookFolders(entries, bindings: folderBindings, process: process) }
         catch is CancellationError { throw CancellationError() }
         catch { print("Outlook: skipped folder restore (\(error.localizedDescription))") }
     }

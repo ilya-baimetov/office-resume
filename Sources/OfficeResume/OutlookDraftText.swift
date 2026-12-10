@@ -247,40 +247,40 @@ func enrichOutlookDrafts<View>(_ entries: [OutlookEntry], views: [View], windowK
 
 // Export the saved text beside the checkpoint even if Outlook automation is unavailable.
 func recoverOutlookDraftText(from checkpoint: URL) throws -> [URL] {
-    guard let state = try JSONSerialization.jsonObject(with: Data(contentsOf: checkpoint)) as? [String: Any],
-          state["version"] as? Int == 1, let entries = state["windows"] as? [[String: Any]] else {
-        throw Failure("Unknown Outlook checkpoint")
+    try checkpointEntries(Data(contentsOf: checkpoint)).enumerated().compactMap { index, entry in
+        guard entry["kind"] as? String == "draftText" else { return nil }
+        return try recoverOutlookDraftText(entry, index: index, from: checkpoint)
+    }
+}
+
+func recoverOutlookDraftText(_ entry: OutlookEntry, index: Int, from checkpoint: URL,
+                             preserveVersions: Bool = false) throws -> URL {
+    guard let subject = entry["subject"] as? String, let body = entry["bodyText"] as? String else {
+        throw Failure("Incomplete draft text at window " + String(index + 1))
     }
     let directory = checkpoint.appendingPathExtension("recovered")
-    var files: [URL] = []
-    for (index, entry) in entries.enumerated() where entry["kind"] as? String == "draftText" {
-        guard let subject = entry["subject"] as? String, let body = entry["bodyText"] as? String else {
-            throw Failure("Incomplete draft text at window " + String(index + 1))
-        }
-        if files.isEmpty {
-            do {
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
-                                                        attributes: [.posixPermissions: 0o700])
-            } catch let error as CocoaError where error.code == .fileWriteFileExists {
-                // Retry on the same checkpoint reuses the existing recovery directory after verifying it.
-            }
-            let attrs = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            guard attrs.isDirectory == true, attrs.isSymbolicLink != true else {
-                throw Failure("Expected a local draft recovery directory")
-            }
-        }
-        let file = directory.appendingPathComponent("Draft-\(index + 1).txt")
-        let data = Data(("Subject: " + subject + "\n\n" + body).utf8)
-        do { try data.write(to: file, options: .withoutOverwriting) }
-        catch let error as CocoaError where error.code == .fileWriteFileExists {
-            let attrs = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            guard attrs.isRegularFile == true, attrs.isSymbolicLink != true,
-                  try Data(contentsOf: file) == data else {
-                throw Failure("Existing draft recovery file differs. Preserved it at " + file.path +
-                              ". Captured text remains in " + checkpoint.path)
-            }
-        }
-        files.append(file)
+    do {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+    } catch let error as CocoaError where error.code == .fileWriteFileExists {
+        // An earlier restore may have exported text beside the same checkpoint.
     }
-    return files
+    let attrs = try directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+    guard attrs.isDirectory == true, attrs.isSymbolicLink != true else {
+        throw Failure("Expected a local draft recovery directory")
+    }
+    let data = Data(("Subject: " + subject + "\n\n" + body).utf8)
+    // Monitored restore may reuse the same checkpoint path for later drafts.
+    let version = preserveVersions ? "-" + SHA256.hash(data: data).prefix(8).map { String(format: "%02x", $0) }.joined() : ""
+    let file = directory.appendingPathComponent("Draft-\(index + 1)\(version).txt")
+    do { try data.write(to: file, options: .withoutOverwriting) }
+    catch let error as CocoaError where error.code == .fileWriteFileExists {
+        let attrs = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+        guard attrs.isRegularFile == true, attrs.isSymbolicLink != true,
+              try Data(contentsOf: file) == data else {
+            throw Failure("Existing draft recovery file differs. Preserved it at " + file.path +
+                          ". Captured text remains in " + checkpoint.path)
+        }
+    }
+    return file
 }

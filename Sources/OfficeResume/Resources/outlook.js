@@ -82,135 +82,167 @@ function inspect(app, saveDraft, automatic) {
     return entries;
 }
 
-function resumeView(app, entry, mode, attempt) {
-    let matches;
-    if (entry.kind === "mainWindow") {
-        const matching = () => app.windows().filter(w => w.class() === "mainWindow" && w.view() === entry.view);
-        matches = matching();
-        if (!matches.length && mode !== "restore") {
-            if (!attempt.requested) {
-                attempt.requested = true;
-                app.mainWindows.push(app.MainWindow({view: entry.view}));
-            }
-            matches = matching();
-            if (!matches.length) {
-                delay(4);
-                matches = matching();
-            }
+function resumeMessage(app, entry, attempt) {
+    if (!["draft", "message"].includes(entry.kind)) return false;
+    const item = app.messages.byId(entry.id);
+    if (!item.exists() || item.account().id() !== entry.accountID) return false;
+    if (entry.kind === "draft" && (item.folder().id() !== item.account().drafts().id() || item.wasSent() !== false)) return false;
+    const matching = () => app.windows().filter(w => {
+        const type = w.class();
+        if (type === "mainWindow") return false;
+        // New Outlook also exposes generic, AX-only windows without an item.
+        const object = type === "window" ? readProperty(() => w.object()) : w.object();
+        return !!object && object.id() === entry.id && object.account().id() === entry.accountID;
+    });
+    let matches = matching();
+    if (!matches.length) {
+        if (!attempt.requested) {
+            attempt.requested = true;
+            app.open(item);
         }
-    } else {
-        if (!["draft", "message"].includes(entry.kind)) return false;
-        const item = app.messages.byId(entry.id);
-        if (!item.exists() || item.account().id() !== entry.accountID) return false;
-        if (entry.kind === "draft" && (item.folder().id() !== item.account().drafts().id() || item.wasSent() !== false)) return false;
-        const matching = () => app.windows().filter(w => {
-            const type = w.class();
-            if (type === "mainWindow") return false;
-            // New Outlook also exposes generic, AX-only windows without an item.
-            const object = type === "window" ? readProperty(() => w.object()) : w.object();
-            return !!object && object.id() === entry.id && object.account().id() === entry.accountID;
-        });
         matches = matching();
         if (!matches.length) {
-            if (!attempt.requested) {
-                attempt.requested = true;
-                app.open(item);
-            }
+            delay(4);
             matches = matching();
-            if (!matches.length) {
-                delay(4);
-                matches = matching();
-            }
         }
-        if (matches.length === 1 && entry.kind === "draft" && matches[0].class() !== "draftWindow") return false;
     }
-    if (matches.length !== 1) return false;
+    if (matches.length !== 1 || (entry.kind === "draft" && matches[0].class() !== "draftWindow")) return false;
     matches[0].bounds = entry.bounds;
     return true;
 }
 
-// Query the typed main-window collection. A missing view invalidates the whole
-// result: it could be a second mail window. Compose and message bodies are never read.
-function mailFolderWindows(app) {
-    const windows = app.mainWindows().map(window => ({window, view: window.view()}));
-    if (windows.some(({view}) => typeof view !== "string" || !view))
-        throw new Error("Unreadable Outlook main window");
-    if (windows.filter(({view}) => view === "mail view").length !== 1) return [];
-    return windows.map(({window, view}) => {
-        const describe = () => ({kind: "mainWindow", view, title: window.name(), bounds: window.bounds()});
-        // The non-mail keys are only used to reuse a complete snapshot.
-        return view === "mail view" ? describe() : (readProperty(describe) || {kind: "mainWindow", view});
-    });
+function frameKey(bounds) {
+    if (!bounds || bounds.width <= 0 || bounds.height <= 0) return undefined;
+    const frame = [bounds.x, bounds.y, bounds.width, bounds.height];
+    return frame.every(Number.isFinite) ? JSON.stringify(frame) : undefined;
 }
 
-function matchingMainViewSets(groups, app) {
-    const repeated = new Map([...groups].filter(([, entries]) => entries.length > 1));
-    if (!repeated.size) return new Set();
-    function key(title, bounds) {
-        if (typeof title !== "string" || !title || !bounds) return null;
-        const frame = [bounds.x, bounds.y, bounds.width, bounds.height];
-        return frame.every(Number.isFinite) ? JSON.stringify([title, ...frame]) : null;
+function readMainWindow(window, view = readProperty(() => window.view())) {
+    if (!view) return {window, view};
+    const title = readProperty(() => window.name());
+    const bounds = readProperty(() => window.bounds());
+    return {window, view, title, bounds, frame: frameKey(bounds)};
+}
+
+function matchMainWindows(saved, live) {
+    const matches = new Map();
+    const used = new Set();
+    function remaining(entry) {
+        return live.filter(row => row.view === entry.view && !used.has(row));
     }
-    // Outlook can reopen its own windows. Verify repeated views as a set
-    // without assigning an arbitrary saved frame to the wrong native window.
-    const liveKeys = new Map([...repeated.keys()].map(view => [view, []]));
-    try {
-        for (const window of app.mainWindows()) {
-            const keys = liveKeys.get(window.view());
-            if (keys) keys.push(key(window.name(), window.bounds()));
+    function bind(entry, row) {
+        matches.set(entry, row);
+        used.add(row);
+    }
+    // Reserve exact matches before considering any window whose frame or title changed.
+    for (const entry of saved) {
+        const row = remaining(entry).find(row => entry.title && row.title === entry.title && row.frame === entry.frame);
+        if (row) bind(entry, row);
+    }
+    for (const entry of saved) {
+        if (matches.has(entry) || !entry.title) continue;
+        const rows = remaining(entry).filter(row => row.title === entry.title);
+        const requests = saved.filter(other => !matches.has(other) && other.view === entry.view && other.title === entry.title);
+        if (rows.length === 1 && requests.every(other =>
+            JSON.stringify(other.folderPath) === JSON.stringify(entry.folderPath))) bind(entry, rows[0]);
+    }
+    for (const entry of saved) {
+        if (matches.has(entry)) continue;
+        const rows = remaining(entry);
+        const requests = saved.filter(other => other.view === entry.view && !matches.has(other));
+        if (rows.length === 1 && requests.length === 1) bind(entry, rows[0]);
+    }
+    return matches;
+}
+
+// Read IDs only when a saved window actually needs creating. Native window
+// order can change after a new window opens, so the typed ID distinguishes it.
+function mainWindowIdentities(app) {
+    const rows = app.mainWindows().map(window => ({window, id: window.id(), view: window.view()}));
+    if (rows.some(row => !Number.isInteger(row.id) || typeof row.view !== "string" || !row.view) ||
+        new Set(rows.map(row => row.id)).size !== rows.length) throw new Error("Unreadable Outlook window identity");
+    return rows;
+}
+
+function restoreMainWindows(app, entries, mode) {
+    const saved = entries.flatMap((entry, index) => {
+        const frame = frameKey(entry.bounds);
+        return entry.kind === "mainWindow" && typeof entry.view === "string" && entry.view && frame
+            ? [{...entry, frame, index}] : [];
+    });
+    const folders = [];
+    const total = entries.filter(entry => entry.kind === "mainWindow").length;
+    if (!saved.length) return {restored: 0, skipped: total, folders};
+    let live;
+    try { live = retryOutlookRead(() => app.mainWindows().map(window => readMainWindow(window))); }
+    catch (_) { return {restored: 0, skipped: total, folders}; }
+    const assigned = matchMainWindows(saved, live);
+    let restored = 0;
+    function place(entry, row) {
+        if (row.frame !== entry.frame) row.window.bounds = entry.bounds;
+        restored++;
+        if (Array.isArray(entry.folderPath) && entry.folderPath.length && row.title) {
+            folders.push({index: entry.index, title: row.title, bounds: entry.bounds});
         }
-    } catch (_) { return new Set(); }
-    const confirmed = new Set();
-    for (const [view, entries] of repeated) {
-        const saved = entries.map(entry => key(entry.title, entry.bounds)).sort();
-        const live = liveKeys.get(view).sort();
-        if (saved.length === live.length && saved.every((id, i) => id !== null && id === live[i])) confirmed.add(view);
     }
-    return confirmed;
+    // Finish using original native references before creating anything that might reorder them.
+    for (const [entry, row] of assigned) {
+        try { retryOutlookRead(() => place(entry, row)); } catch (_) {}
+    }
+    if (mode !== "restore" && live.every(row => row.view)) {
+        let identities;
+        for (const entry of saved) {
+            if (assigned.has(entry)) continue;
+            const wanted = saved.filter(row => row.view === entry.view).length;
+            if (live.filter(row => row.view === entry.view).length >= wanted) continue;
+            let requested = false, baseline, opened;
+            try {
+                retryOutlookRead(() => {
+                    if (!baseline) baseline = identities || mainWindowIdentities(app);
+                    if (baseline.filter(row => row.view === entry.view).length >= wanted) return;
+                    if (!requested) {
+                        requested = true;
+                        app.mainWindows.push(app.MainWindow({view: entry.view}));
+                    }
+                    if (!opened) {
+                        const old = new Set(baseline.map(row => row.id));
+                        const readNew = () => {
+                            identities = mainWindowIdentities(app);
+                            return identities.filter(row => row.view === entry.view && !old.has(row.id));
+                        };
+                        let added = readNew();
+                        if (!added.length) { delay(4); added = readNew(); } // One final read, no polling.
+                        if (added.length === 1) opened = readMainWindow(added[0].window, added[0].view);
+                    }
+                    if (opened) place(entry, opened);
+                });
+            } catch (_) {
+                // The open may have been accepted. Recheck the inventory for the next entry.
+                identities = undefined;
+            }
+        }
+    }
+    return {restored, skipped: total - restored, folders};
 }
 
 function resume(app, state, mode) {
     if (state.version !== 1 || !Array.isArray(state.windows)) throw new Error("Unknown Outlook checkpoint");
-    let restored = 0;
-    let skipped = 0;
-    const mainGroups = new Map();
+    const result = restoreMainWindows(app, state.windows, mode);
     for (const entry of state.windows) {
-        if (entry.kind !== "mainWindow") continue;
-        if (!mainGroups.has(entry.view)) mainGroups.set(entry.view, []);
-        mainGroups.get(entry.view).push(entry);
-    }
-    const confirmedSets = matchingMainViewSets(mainGroups, app);
-    for (const entry of state.windows) {
+        if (entry.kind === "mainWindow") continue;
         // Swift reports the terminal result for every native AX compose entry.
         if (entry.kind === "draftText" && (mode === "automatic-restore" || mode === "planned-restore")) continue;
-        if (entry.kind === "mainWindow" && mainGroups.get(entry.view).length > 1) {
-            if (confirmedSets.has(entry.view)) restored++;
-            else skipped++;
-            continue;
-        }
         const attempt = {requested: false};
         try {
-            if (retryOutlookRead(() => resumeView(app, entry, mode, attempt))) restored++;
-            else skipped++;
-        } catch (_) { skipped++; }
+            if (retryOutlookRead(() => resumeMessage(app, entry, attempt))) result.restored++;
+            else result.skipped++;
+        } catch (_) { result.skipped++; }
     }
-    const needsFolders = state.windows.some(entry => Array.isArray(entry.folderPath) && entry.folderPath.length > 0);
-    // Swift restores AX drafts after this script returns. Classify the mail windows
-    // after those mutations, once, rather than taking a snapshot that will be stale.
-    if (!needsFolders || state.windows.some(entry => entry.kind === "draftText")) return {restored, skipped};
-    try {
-        return {restored, skipped, mainWindows: mailFolderWindows(app)};
-    } catch (_) {
-        return {restored, skipped};
-    }
+    return result;
 }
 
 function run(args) {
     const app = Application("com.microsoft.Outlook");
-    if (args[0] === "folder-windows") {
-        if (!app.running()) throw new Error("Outlook is closed");
-        return JSON.stringify({mainWindows: mailFolderWindows(app)});
-    }
     if (["capture", "prepare", "automatic-capture"].includes(args[0])) {
         if (!app.running()) throw new Error("Outlook is closed");
         return JSON.stringify({version: 1, windows: inspect(app, args[0] === "prepare", args[0] === "automatic-capture")});

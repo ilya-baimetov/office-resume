@@ -68,26 +68,52 @@ final class OutlookSessionTests: XCTestCase {
         XCTAssertEqual(js.evaluateScript("requested")?.toInt32(), 1)
     }
 
-    func testOutlookRecognizesAlreadyRestoredDuplicateMainWindowsAsABatch() throws {
+    func testOutlookRecoversRepeatedMailWindowsIndependentlyWithOneCreation() throws {
         let script = try XCTUnwrap(Bundle.module.url(forResource: "outlook", withExtension: "js"))
         let js = try XCTUnwrap(JSContext())
         js.exceptionHandler = { _, error in XCTFail(error?.toString() ?? "Script exception") }
-        js.evaluateScript("var ObjC = { import: function() {} }")
+        js.evaluateScript("var ObjC = { import() {} }; function delay(_) {}")
         js.evaluateScript(try String(contentsOf: script, encoding: .utf8))
         js.evaluateScript("""
-            const mail = (x) => ({kind: 'mainWindow', view: 'mail view', title: 'Drafts • Mail',
-                bounds: {x, y: 20, width: 700, height: 600}});
-            const wrap = e => ({view: () => e.view, name: () => e.title, bounds: () => e.bounds});
-            const saved = {version: 1, windows: [mail(10), mail(30)]};
-            let readCount = 0, live = saved.windows.map(wrap).reverse();
-            const app = { mainWindows: () => { readCount++; return live } };
+            const mail = (x, title) => ({kind: 'mainWindow', view: 'mail view', title,
+                folderPath: ['Work', title], bounds: {x, y: 20, width: 700, height: 600}});
+            const saved = {version: 1, windows: [mail(10, 'Inbox'), mail(30, 'Drafts')]};
+            let writes = [], failPlacement = -1;
+            function window(id, entry) {
+                let bounds = entry.bounds;
+                return {id: () => id, view: () => entry.view, name: () => entry.title,
+                    get bounds() { return () => bounds; },
+                    set bounds(value) {
+                        writes.push(id);
+                        if (id === failPlacement) throw Error('Transient placement failure');
+                        bounds = value;
+                    }};
+            }
+            let reads = 0, inputs = 0, openReplyLost = false;
+            let live = [window(11, saved.windows[1]), window(10, saved.windows[0])];
+            function inventory() { reads++; return live.slice(); }
+            inventory.push = draft => {
+                inputs++;
+                live.unshift(window(55, mail(90, 'Inbox')));
+                if (openReplyLost) throw Error('The open reply was lost');
+            };
+            const app = {mainWindows: inventory, MainWindow: function(properties) { return properties; }};
             """)
         XCTAssertEqual(js.evaluateScript("resume(app, saved, 'planned-restore').restored")?.toInt32(), 2)
-        XCTAssertEqual(js.evaluateScript("readCount")?.toInt32(), 1)
-        js.evaluateScript("live = [wrap(mail(10)), wrap(mail(10))]")
-        XCTAssertEqual(js.evaluateScript("resume(app, saved, 'automatic-restore').skipped")?.toInt32(), 2)
-        js.evaluateScript("live = [wrap(mail(10))]")
-        XCTAssertEqual(js.evaluateScript("resume(app, saved, 'planned-restore').skipped")?.toInt32(), 2)
+        XCTAssertEqual(js.evaluateScript("reads")?.toInt32(), 1)
+        XCTAssertEqual(js.evaluateScript("writes.length")?.toInt32(), 0)
+        js.evaluateScript("live = [window(11, saved.windows[1])]; reads = 0; openReplyLost = true;")
+        XCTAssertEqual(js.evaluateScript("var result = resume(app, saved, 'planned-restore'); result.restored")?.toInt32(), 2)
+        XCTAssertEqual(js.evaluateScript("result.skipped")?.toInt32(), 0)
+        XCTAssertEqual(js.evaluateScript("inputs")?.toInt32(), 1)
+        XCTAssertEqual(js.evaluateScript("reads")?.toInt32(), 3)
+        XCTAssertEqual(js.evaluateScript("writes.join(',')")?.toString(), "55")
+        XCTAssertEqual(js.evaluateScript("result.folders.map(row => row.index).sort().join(',')")?.toString(), "0,1")
+        js.evaluateScript("live = [window(11, saved.windows[1]), window(10, mail(90, 'Inbox'))]; failPlacement = 10; writes = [];")
+        XCTAssertEqual(js.evaluateScript("var partial = resume(app, saved, 'planned-restore'); partial.restored")?.toInt32(), 1)
+        XCTAssertEqual(js.evaluateScript("partial.skipped")?.toInt32(), 1)
+        XCTAssertEqual(js.evaluateScript("writes.join(',')")?.toString(), "10,10")
+        XCTAssertEqual(js.evaluateScript("partial.folders[0].index")?.toInt32(), 1)
     }
 
     func testDuplicateDraftsFoldersPreferMatchingInlineThenFirstClearWindow() throws {
@@ -223,6 +249,46 @@ final class OutlookSessionTests: XCTestCase {
         XCTAssertEqual([lastFirst, longerSubject].filter {
             outlookDraftCellMatches($0, subject: "Quarterly Review", recipients: ["Smith, John"])
         }, [lastFirst])
+    }
+
+    func testBlankSubjectDraftUsesAccountRecipientAndBodyIdentity() throws {
+        let first: OutlookEntry = ["kind": "draftText", "subject": "", "title": "Untitled • Work",
+                                   "bodyText": "First version", "from": "owner@example.test"]
+        let second: OutlookEntry = ["kind": "draftText", "subject": "", "title": "Untitled • Work",
+                                    "bodyText": "Second version", "from": "owner@example.test"]
+        XCTAssertEqual(try accountForDraft(first), "Work")
+        XCTAssertEqual(try accountForDraft(["subject": "", "from": "owner@example.test"]), "owner@example.test")
+        XCTAssertThrowsError(try accountForDraft(["title": "Untitled • Work"]))
+        XCTAssertTrue(outlookDraftCellMatches("(no recipient), ,     10:00 AM,     ", subject: ""))
+        XCTAssertTrue(outlookDraftCellMatches("(no recipient), (No Subject),     10:00 AM,     ", subject: ""))
+        XCTAssertTrue(outlookDraftCellMatches("     Smith, John, (no subject),     Today,     ", subject: "", recipients: ["Smith, John"]))
+        XCTAssertFalse(outlookDraftCellMatches("Smith, John, (no subject),     Today,     ", subject: "", recipients: ["John"]))
+        XCTAssertFalse(outlookDraftCellMatches("(no recipient), Proposal,     10:00 AM,     ", subject: ""))
+        XCTAssertEqual(try uniqueOutlookDraft([first["bodyText"] as! String, second["bodyText"] as! String],
+                                             expected: "Second version") { $0 }, "Second version")
+
+        var entries = [first, second]
+        var attempts = 0
+        XCTAssertEqual(try saveOutlookDrafts(&entries) { _, _ in attempts += 1 }, 0)
+        XCTAssertEqual(attempts, 2)
+        XCTAssertTrue(entries.allSatisfy { $0["verifiedInDrafts"] as? Bool == true })
+        entries = [first, first]
+        XCTAssertEqual(try saveOutlookDrafts(&entries) { _, _ in XCTFail("Ambiguous drafts must stay untouched") }, 2)
+    }
+
+    func testUnmatchedBlankDraftTextPreservesPriorVersionsAtTheSameCheckpoint() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let checkpoint = root.appendingPathComponent("outlook.json")
+        let original = ["subject": "", "bodyText": "Original text"]
+        let later = ["subject": "", "bodyText": "Later text"]
+        let first = try recoverOutlookDraftText(original, index: 0, from: checkpoint, preserveVersions: true)
+        let second = try recoverOutlookDraftText(later, index: 0, from: checkpoint, preserveVersions: true)
+        XCTAssertNotEqual(first, second)
+        XCTAssertEqual(try recoverOutlookDraftText(original, index: 0, from: checkpoint, preserveVersions: true), first)
+        XCTAssertEqual(try String(contentsOf: first, encoding: .utf8), "Subject: \n\nOriginal text")
+        XCTAssertEqual(try String(contentsOf: second, encoding: .utf8), "Subject: \n\nLater text")
     }
 
     func testInlineDraftAccountResolutionAndSafeFontFingerprintAndRetryRecovery() throws {
@@ -407,15 +473,28 @@ final class OutlookSessionTests: XCTestCase {
         XCTAssertThrowsError(try verifyUnchangedOutlookWindows(initial: [1, 2], current: [1, 3]))
     }
 
-    func testFolderRestoreRequiresUniqueLiveAndSavedMailView() throws {
-        let mail: OutlookEntry = ["kind": "mainWindow", "view": "mail view", "title": "Inbox", "bounds": bounds]
-        let calendar: OutlookEntry = ["kind": "mainWindow", "view": "calendar view", "title": "Calendar", "bounds": ["x": 20.0, "y": 30.0, "width": 700.0, "height": 500.0]]
-
-        XCTAssertThrowsError(try outlookFolderWindow(for: mail, saved: [mail], live: [calendar]))
-        XCTAssertThrowsError(try outlookFolderWindow(for: mail, saved: [mail], live: [mail, mail]))
-        XCTAssertThrowsError(try outlookFolderWindow(for: mail, saved: [mail, mail], live: [mail]))
-        XCTAssertEqual(try outlookFolderWindow(for: mail, saved: [mail], live: [calendar, mail])["title"] as? String, "Inbox")
-
+    func testFolderRestoreBindsOnlyIndependentUnambiguousMailWindows() throws {
+        let mail: OutlookEntry = ["kind": "mainWindow", "view": "mail view", "title": "Inbox", "bounds": bounds,
+                                  "folderPath": ["Work", "Inbox"]]
+        let other: OutlookEntry = ["kind": "mainWindow", "view": "mail view", "title": "Archive", "bounds": bounds,
+                                   "folderPath": ["Work", "Archive"]]
+        var first = mail
+        first["index"] = 0
+        var second = other
+        second["index"] = 1
+        let keys = [1: try XCTUnwrap(OutlookWindowKey(mail)), 2: try XCTUnwrap(OutlookWindowKey(other))]
+        var reads = 0
+        let targets = outlookFolderTargets(saved: [mail, other], bindings: [first, second], windows: [2, 1]) {
+            reads += 1
+            return keys[$0]
+        }
+        XCTAssertEqual(targets.map(\.window), [1, 2])
+        XCTAssertEqual(targets.map(\.path), [["Work", "Inbox"], ["Work", "Archive"]])
+        XCTAssertEqual(reads, 2)
+        let remaining = outlookFolderTargets(saved: [mail, other], bindings: [first, second], windows: [2, 1, 1]) { keys[$0] }
+        XCTAssertEqual(remaining.map(\.window), [2])
+        let duplicate = outlookFolderTargets(saved: [mail, other], bindings: [first, first, second], windows: [2, 1]) { keys[$0] }
+        XCTAssertEqual(duplicate.map(\.window), [2])
     }
 
     func testFolderSelectionWritesOnceAndReadsAgainOnlyAfterAChangeOrDeadline() throws {
@@ -443,32 +522,6 @@ final class OutlookSessionTests: XCTestCase {
         }, waitForChange: { _ in false })
         XCTAssertEqual(reads, 2)
         XCTAssertEqual(writes, 4)
-    }
-
-    func testFolderRestoreReusesMailAndCalendarAndFallsBackAfterTransientWindowRead() throws {
-        let mail: OutlookEntry = ["kind": "mainWindow", "view": "mail view", "title": "Inbox", "bounds": bounds]
-        let calendar: OutlookEntry = ["kind": "mainWindow", "view": "calendar view", "title": "Calendar", "bounds": bounds]
-        let keys = [1: try XCTUnwrap(OutlookWindowKey(mail)), 2: try XCTUnwrap(OutlookWindowKey(calendar))]
-        let cached = try resolveOutlookFolderTarget(for: mail, saved: [mail], cached: [mail, calendar],
-            liveWindows: { [2, 1] }, freshInventory: { XCTFail("Cache was usable"); return [] }, key: { keys[$0] })
-        XCTAssertEqual(cached.window, 1)
-
-        var reads = 0, fresh = 0
-        let fallback = try resolveOutlookFolderTarget(for: mail, saved: [mail], cached: [mail, calendar],
-            liveWindows: {
-                reads += 1
-                if reads == 1 { throw Failure("Transient Accessibility window read") }
-                return [2, 1]
-            }, freshInventory: { fresh += 1; return [mail, calendar] }, key: { keys[$0] })
-        XCTAssertEqual(fallback.window, 1)
-        XCTAssertEqual(reads, 2)
-        XCTAssertEqual(fresh, 1)
-
-        var writes = 0
-        XCTAssertThrowsError(try selectOutlookFolder(["Inbox"], beforeSelection: {
-            try verifyUnchangedOutlookWindows(initial: fallback.inventory, current: [2, 1, 3])
-        }, select: { writes += 1; return true }, selectedPath: { ["Inbox"] }, waitForChange: { _ in false }))
-        XCTAssertEqual(writes, 0)
     }
 
     func testQuitWithholdsCheckpointWhenWindowOpensDuringLastDraftRead() {
@@ -526,27 +579,22 @@ final class OutlookSessionTests: XCTestCase {
 
     }
 
-    func testFolderInventoryUsesOnlyTypedMainWindowsAndPropagatesAnUnreadableView() throws {
+    func testUnidentifiedMainWindowDoesNotBlockAnExactMailMatch() throws {
         let script = try XCTUnwrap(Bundle.module.url(forResource: "outlook", withExtension: "js"))
         let js = try XCTUnwrap(JSContext())
-        js.evaluateScript("var ObjC = { import() {} }")
+        js.exceptionHandler = { _, error in XCTFail(error?.toString() ?? "Script exception") }
+        js.evaluateScript("var ObjC = { import() {} }; function delay(_) {}")
         js.evaluateScript(try String(contentsOf: script, encoding: .utf8))
         js.evaluateScript("""
-            let fail = true, count = 0;
-            const mail = {name: () => 'Inbox', bounds: () => ({}), view: () => 'mail view'};
-            const second = {view() { if (fail) throw Error('unreadable'); return 'mail view'; }};
-            const calendar = {view: () => 'calendar view', name() { throw Error('unreadable title'); }};
-            const app = {mainWindows() { count++; return [mail, second]; }};
-            const state = {version: 1, windows: [{kind: 'draftText', folderPath: ['Inbox']}]};
+            const mailbox = {name: () => 'Inbox', bounds: () => ({x: 0, y: 0, width: 400, height: 500}), view: () => 'mail view'};
+            const other = {view() { throw Error('unreadable'); }, name() { return ''; }, bounds() { return {}; }};
+            const app = {mainWindows() { return [other, mailbox]; }, windows() { throw Error('Unneeded inventory'); }};
+            const mail = {kind: 'mainWindow', view: 'mail view', title: mailbox.name(), bounds: mailbox.bounds()};
+            const state = {version: 1, windows: [mail, {...mail, title: 'Missing'}]};
+            const result = resume(app, state, 'planned-restore');
             """)
-        XCTAssertEqual(js.evaluateScript("resume(app, state, 'planned-restore').restored")?.toInt32(), 0)
-        XCTAssertEqual(js.evaluateScript("count")?.toInt32(), 0)
-        XCTAssertEqual(js.evaluateScript("try { mailFolderWindows(app); false } catch (e) { true }")?.toBool(), true)
-        XCTAssertEqual(js.evaluateScript("fail=false; mailFolderWindows(app).length")?.toInt32(), 0)
-        XCTAssertEqual(js.evaluateScript("mailFolderWindows({mainWindows:()=>[mail]})[0].title")?.toString(), "Inbox")
-        XCTAssertEqual(js.evaluateScript("mailFolderWindows({mainWindows:()=>[mail,calendar]})[1].view")?.toString(),
-                       "calendar view")
-        XCTAssertNil(js.exception)
+        XCTAssertEqual(js.evaluateScript("result.restored")?.toInt32(), 1)
+        XCTAssertEqual(js.evaluateScript("result.skipped")?.toInt32(), 1)
     }
 
     func testBatchFolderNavigationPreservesMostRecentUserSelection() {
