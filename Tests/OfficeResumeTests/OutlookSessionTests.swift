@@ -68,15 +68,51 @@ final class OutlookSessionTests: XCTestCase {
         XCTAssertEqual(js.evaluateScript("requested")?.toInt32(), 1)
     }
 
-    func testDuplicateDraftsFoldersUseOnlyAUniquelySafeWindow() throws {
+    func testOutlookRecognizesAlreadyRestoredDuplicateMainWindowsAsABatch() throws {
+        let script = try XCTUnwrap(Bundle.module.url(forResource: "outlook", withExtension: "js"))
+        let js = try XCTUnwrap(JSContext())
+        js.exceptionHandler = { _, error in XCTFail(error?.toString() ?? "Script exception") }
+        js.evaluateScript("var ObjC = { import: function() {} }")
+        js.evaluateScript(try String(contentsOf: script, encoding: .utf8))
+        js.evaluateScript("""
+            const mail = (x) => ({kind: 'mainWindow', view: 'mail view', title: 'Drafts • Mail',
+                bounds: {x, y: 20, width: 700, height: 600}});
+            const wrap = e => ({view: () => e.view, name: () => e.title, bounds: () => e.bounds});
+            const saved = {version: 1, windows: [mail(10), mail(30)]};
+            let readCount = 0, live = saved.windows.map(wrap).reverse();
+            const app = { mainWindows: () => { readCount++; return live } };
+            """)
+        XCTAssertEqual(js.evaluateScript("resume(app, saved, 'planned-restore').restored")?.toInt32(), 2)
+        XCTAssertEqual(js.evaluateScript("readCount")?.toInt32(), 1)
+        js.evaluateScript("live = [wrap(mail(10)), wrap(mail(10))]")
+        XCTAssertEqual(js.evaluateScript("resume(app, saved, 'automatic-restore').skipped")?.toInt32(), 2)
+        js.evaluateScript("live = [wrap(mail(10))]")
+        XCTAssertEqual(js.evaluateScript("resume(app, saved, 'planned-restore').skipped")?.toInt32(), 2)
+    }
+
+    func testDuplicateDraftsFoldersPreferMatchingInlineThenFirstClearWindow() throws {
         for candidates in [[1, 2], [2, 1]] {
-            XCTAssertEqual(try uniqueOutlookDraftFolder(candidates) { $0 == 2 }, 2)
-            XCTAssertThrowsError(try uniqueOutlookDraftFolder(candidates) { _ in true })
-            XCTAssertThrowsError(try uniqueOutlookDraftFolder(candidates) { _ in false })
+            var needsClear: [Bool] = []
+            XCTAssertEqual(try preferredOutlookDraftFolder(candidates, window: { $0 }) { _, needed in
+                needsClear.append(needed)
+                return needed ? .clear : .unavailable
+            }, candidates.first)
+            XCTAssertEqual(needsClear, [true, false])
+            XCTAssertEqual(try preferredOutlookDraftFolder(candidates, window: { $0 }) { row, _ in
+                row == 2 ? .matchingInline : .clear
+            }, 2)
+            XCTAssertEqual(try preferredOutlookDraftFolder(candidates, window: { $0 }) { row, _ in
+                row == 2 ? .clear : .unavailable
+            }, 2)
+            XCTAssertThrowsError(try preferredOutlookDraftFolder(candidates, window: { $0 }) { _, _ in .unavailable })
         }
-        XCTAssertEqual(try uniqueOutlookDraftFolder([1]) { _ in
+        XCTAssertThrowsError(try preferredOutlookDraftFolder([1, 2], window: { _ in 1 }) { _, _ in
+            XCTFail("Ambiguous rows in the same window should not be inspected")
+            return .clear
+        })
+        XCTAssertEqual(try preferredOutlookDraftFolder([1], window: { $0 }) { _, _ in
             XCTFail("The single folder's safety is checked before use")
-            return false
+            return .unavailable
         }, 1)
     }
 
@@ -519,6 +555,27 @@ final class OutlookSessionTests: XCTestCase {
         XCTAssertEqual(OutlookFolderSelection(current: drafts, target: personal, previous: first).prior, inbox)
         let archive = ["Work", "Archive"]
         XCTAssertEqual(OutlookFolderSelection(current: archive, target: personal, previous: first).prior, archive)
+    }
+
+    func testVerifiedDraftRetriesAnUnsettledMailboxOnceBeforeOpen() throws {
+        for (verified, dispatched, expectedAttempts) in [(true, false, 2), (false, false, 1), (true, true, 1)] {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: url) }
+            let entries: [OutlookEntry] = [["kind": "draftText", "verifiedInDrafts": verified]]
+            var attempts = 0
+            let skipped = try restoreOutlookDrafts(entries, progressURL: url, hash: "checkpoint") { _, _, _, opened in
+                attempts += 1
+                if attempts == 1 {
+                    opened = dispatched
+                    throw OutlookMailboxVerificationUnsettled()
+                }
+                return LiveWindow(launch: 1000, number: 1)
+            } onDraftSkip: { _, error in
+                XCTAssertTrue(error is OutlookMailboxVerificationUnsettled)
+            }
+            XCTAssertEqual(attempts, expectedAttempts)
+            XCTAssertEqual(skipped, expectedAttempts == 2 ? 0 : 1)
+        }
     }
 
     func testFailedDurableProgressFlushFailsRestoreAndRetryFlushesExistingReceipt() throws {

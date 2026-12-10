@@ -32,13 +32,19 @@ func isNonTransientFailure(_ error: Error) -> Bool {
 }
 
 /// Retry at most once after a brief backoff, only when the first attempt failed quickly
-/// with a potentially transient error (never after a timeout, permission, read-only, or cancel).
+/// with a potentially transient error. A caller can also identify a bounded
+/// wait whose deadline proves that the write command was never dispatched.
 func retryTransient<T>(delayMilliseconds: Int = 250, maxFirstAttemptSeconds: Double = 2.0,
+                       retryAfterWait: (Error) -> Bool = { _ in false },
                        _ operation: () throws -> T) throws -> T {
     let start = ProcessInfo.processInfo.systemUptime
     do {
         return try operation()
     } catch {
+        if retryAfterWait(error) {
+            try Task.checkCancellation()
+            return try operation()
+        }
         let elapsed = ProcessInfo.processInfo.systemUptime - start
         guard elapsed < maxFirstAttemptSeconds, !isNonTransientFailure(error) else { throw error }
         Thread.sleep(forTimeInterval: Double(delayMilliseconds) / 1000.0)

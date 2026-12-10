@@ -144,12 +144,12 @@ final class RecoveryHarnessTests: XCTestCase {
                 live.formUnion(pending) // simulate the window notification
                 pending.removeAll()
                 return live
-            }, retry: { retries.append($0); live.insert($0) })
+            }, retry: { retries.append(contentsOf: $0); live.formUnion($0) })
         XCTAssertEqual(localBatches, [[first, second]])
         XCTAssertEqual(cloudOpens, [cloud])
         XCTAssertEqual(retries, [second])
-        XCTAssertEqual(confirmations, 1)
-        XCTAssertEqual(inventoryReads, 2)
+        XCTAssertEqual(confirmations, 2)
+        XCTAssertEqual(inventoryReads, 1)
         XCTAssertEqual(restored, expected)
     }
 
@@ -174,10 +174,10 @@ final class RecoveryHarnessTests: XCTestCase {
             let recovered = try await replayNamedEditorFiles([unavailable, recoverable], inventory: { open },
                 openLocal: { _ in throw Failure("No documents opened in the first attempt") },
                 openCloud: { _ in XCTFail("Only local fixture files were requested") },
-                confirm: { _ in open }, retry: { file in
-                    retries.append(file)
-                    if file == unavailable { throw Failure("The original no longer exists") }
-                    open.insert(file)
+                confirm: { _ in open }, retry: { batch in
+                    retries.append(contentsOf: batch)
+                    open.insert(recoverable)
+                    throw Failure("The original no longer exists")
                 })
             XCTAssertEqual(recovered, [recoverable])
             XCTAssertEqual(retries, [unavailable, recoverable])
@@ -226,12 +226,12 @@ final class RecoveryHarnessTests: XCTestCase {
             stages.append("confirm")
             return live
         }, retry: {
-            retries.append($0)
-            if $0 == later { live.insert(later) }
+            retries.append(contentsOf: $0)
+            if $0.contains(later) { live.insert(later) }
         }, metrics: metrics)
         XCTAssertEqual(restored, [available, later])
         XCTAssertEqual(retries, [later, missing])
-        XCTAssertEqual(stages, ["inventory", "dispatch", "confirm", "inventory", "inventory", "confirm"])
+        XCTAssertEqual(stages, ["inventory", "dispatch", "confirm", "confirm"])
         XCTAssertEqual(metrics.snapshot?.retries, 2)
     }
 

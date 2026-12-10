@@ -82,10 +82,9 @@ function inspect(app, saveDraft, automatic) {
     return entries;
 }
 
-function resumeView(app, state, entry, mode, attempt) {
+function resumeView(app, entry, mode, attempt) {
     let matches;
     if (entry.kind === "mainWindow") {
-        if (state.windows.filter(w => w.kind === "mainWindow" && w.view === entry.view).length !== 1) return false;
         const matching = () => app.windows().filter(w => w.class() === "mainWindow" && w.view() === entry.view);
         matches = matching();
         if (!matches.length && mode !== "restore") {
@@ -144,16 +143,54 @@ function mailFolderWindows(app) {
     });
 }
 
+function matchingMainViewSets(groups, app) {
+    const repeated = new Map([...groups].filter(([, entries]) => entries.length > 1));
+    if (!repeated.size) return new Set();
+    function key(title, bounds) {
+        if (typeof title !== "string" || !title || !bounds) return null;
+        const frame = [bounds.x, bounds.y, bounds.width, bounds.height];
+        return frame.every(Number.isFinite) ? JSON.stringify([title, ...frame]) : null;
+    }
+    // Outlook can reopen its own windows. Verify repeated views as a set
+    // without assigning an arbitrary saved frame to the wrong native window.
+    const liveKeys = new Map([...repeated.keys()].map(view => [view, []]));
+    try {
+        for (const window of app.mainWindows()) {
+            const keys = liveKeys.get(window.view());
+            if (keys) keys.push(key(window.name(), window.bounds()));
+        }
+    } catch (_) { return new Set(); }
+    const confirmed = new Set();
+    for (const [view, entries] of repeated) {
+        const saved = entries.map(entry => key(entry.title, entry.bounds)).sort();
+        const live = liveKeys.get(view).sort();
+        if (saved.length === live.length && saved.every((id, i) => id !== null && id === live[i])) confirmed.add(view);
+    }
+    return confirmed;
+}
+
 function resume(app, state, mode) {
     if (state.version !== 1 || !Array.isArray(state.windows)) throw new Error("Unknown Outlook checkpoint");
     let restored = 0;
     let skipped = 0;
+    const mainGroups = new Map();
+    for (const entry of state.windows) {
+        if (entry.kind !== "mainWindow") continue;
+        if (!mainGroups.has(entry.view)) mainGroups.set(entry.view, []);
+        mainGroups.get(entry.view).push(entry);
+    }
+    const confirmedSets = matchingMainViewSets(mainGroups, app);
     for (const entry of state.windows) {
         // Swift reports the terminal result for every native AX compose entry.
         if (entry.kind === "draftText" && (mode === "automatic-restore" || mode === "planned-restore")) continue;
+        if (entry.kind === "mainWindow" && mainGroups.get(entry.view).length > 1) {
+            if (confirmedSets.has(entry.view)) restored++;
+            else skipped++;
+            continue;
+        }
         const attempt = {requested: false};
         try {
-            if (retryOutlookRead(() => resumeView(app, state, entry, mode, attempt))) restored++;
+            if (retryOutlookRead(() => resumeView(app, entry, mode, attempt))) restored++;
             else skipped++;
         } catch (_) { skipped++; }
     }

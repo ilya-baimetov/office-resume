@@ -5,7 +5,7 @@ import AppKit
 func replayNamedEditorFiles(_ files: [URL], inventory: () throws -> Set<URL>,
                             openLocal: ([URL]) async throws -> Void, openCloud: ([URL]) async throws -> Void,
                             confirm: (Set<URL>) async throws -> Set<URL>,
-                            retry: (URL) async throws -> Void, metrics: RecoveryMetrics? = nil) async throws -> Set<URL> {
+                            retry: ([URL]) async throws -> Void, metrics: RecoveryMetrics? = nil) async throws -> Set<URL> {
     let requested = Set(files)
     guard !requested.isEmpty else { return [] }
     let initial = try inventory()
@@ -36,20 +36,14 @@ func replayNamedEditorFiles(_ files: [URL], inventory: () throws -> Set<URL>,
     }
     let afterBatch = try await confirmBatch()
     let unresolved = ordered.filter { !afterBatch.contains($0) }
-    var afterRetry = afterBatch
-    for file in unresolved {
-        try Task.checkCancellation()
-        guard !afterRetry.contains(file) else { continue }
-        do {
-            metrics?.retried()
-            let started = ContinuousClock.now
-            defer { metrics?.add(\.dispatch, since: started) }
-            try await retry(file)
-        }
-        catch is CancellationError { throw CancellationError() }
-        catch { /* Leave this entry unresolved and continue checking other files. */ }
-        afterRetry = try inventory()
-    }
-    if unresolved.isEmpty || requested.isSubset(of: afterRetry) { return afterRetry }
+    if unresolved.isEmpty { return afterBatch }
+    try Task.checkCancellation()
+    do {
+        for _ in unresolved { metrics?.retried() }
+        let started = ContinuousClock.now
+        defer { metrics?.add(\.dispatch, since: started) }
+        try await retry(unresolved)
+    } catch is CancellationError { throw CancellationError() }
+    catch { /* Confirm partial success before reporting a missed file. */ }
     return try await confirmBatch()
 }

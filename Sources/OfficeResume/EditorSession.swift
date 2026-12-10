@@ -387,11 +387,10 @@ private final class EditorAdapter {
         scriptSource = source
     }
 
-    private func runScript(_ arguments: [String]) throws -> Data {
-        if let scriptSession { return try scriptSession.run(arguments) }
-        let session = try EditorScriptSession(source: scriptSource)
-        scriptSession = session
-        return try session.run(arguments)
+    private func runScript(_ arguments: [String], timeout: DispatchTimeInterval = .seconds(20)) throws -> Data {
+        if scriptSession == nil { scriptSession = try EditorScriptSession(source: scriptSource) }
+        guard let scriptSession else { throw Failure("The editor automation session is unavailable") }
+        return try scriptSession.run(arguments, timeout: timeout)
     }
 
     func list() throws -> [EditorDocument] {
@@ -413,6 +412,37 @@ private final class EditorAdapter {
 
     func act(_ verb: String, _ document: EditorDocument, _ extra: [String] = []) throws {
         _ = try runScript([verb, document.name, document.path] + extra)
+    }
+
+    func saveNamed(_ documents: [EditorDocument], instance: EditorInstance) throws -> [String?] {
+        guard documents.count > 1 else {
+            return try documents.map { document in
+                do {
+                    try retryTransient { try act("save", document) }
+                    return nil
+                }
+                catch is CancellationError { throw CancellationError() }
+                catch { return error.localizedDescription }
+            }
+        }
+        let arguments = ["save-named-batch"] + documents.flatMap { [$0.name, $0.path] }
+        let data = try runScript(arguments, timeout: .seconds(20 * documents.count + 5))
+        guard let rows = try JSONSerialization.jsonObject(with: data) as? [[Any]], rows.count == documents.count else {
+            throw Failure("The editor returned incomplete save results.")
+        }
+        return try zip(documents, rows).map { document, row in
+            try Task.checkCancellation()
+            guard row.count == 3, let saved = row[0] as? Bool, let detail = row[1] as? String,
+                  let quickFailure = row[2] as? Bool else { throw Failure("Invalid editor save result.") }
+            if saved { return nil }
+            guard quickFailure, !isNonTransientFailure(Failure(detail)),
+                  (try? EditorInstance(app)) == instance else { return detail }
+            do {
+                try act("save", document)
+                return nil
+            } catch is CancellationError { throw CancellationError() }
+            catch { return error.localizedDescription }
+        }
     }
 
     func captureFragment(_ doc: EditorDocument, to output: URL) throws {
@@ -443,17 +473,6 @@ private final class EditorAdapter {
 
     func exact(_ url: URL) async throws -> EditorDocument {
         try await wait { items in items.first { $0.path == url.path } }
-    }
-
-    func openCloud(_ original: URL) throws {
-        if app == .excel {
-            _ = try runScript(["open-workbook", original.absoluteString])
-            return
-        }
-        guard let action = editorOpenURL(original, app: app),
-              let handler = NSWorkspace.shared.urlForApplication(toOpen: action),
-              Bundle(url: handler)?.bundleIdentifier == app.rawValue,
-              NSWorkspace.shared.open(action) else { throw Failure("Editor could not open the cloud document") }
     }
 
     func openCloudBatch(_ originals: [URL], process: NSRunningApplication) async throws {
@@ -1041,10 +1060,8 @@ private func restoreNamedEditorFiles(_ host: EditorAdapter, process: NSRunningAp
     }
     func observe(_ requested: Set<URL>) async throws -> Set<URL> {
         func read() throws -> Set<URL> { try inventory(allowIncomplete: true) }
-        let current = try read()
-        guard !requested.isSubset(of: current) else { return current }
         if arrival == nil { arrival = await EditorWindowArrival(process: process) }
-        guard let arrival else { return current }
+        guard let arrival else { return try read() }
         return try await arrival.observe(read, until: { requested.isSubset(of: $0) })
     }
     func openLocal(_ urls: [URL]) async throws {
@@ -1055,14 +1072,20 @@ private func restoreNamedEditorFiles(_ host: EditorAdapter, process: NSRunningAp
     let opened = try await replayNamedEditorFiles(files, inventory: { try inventory() }, openLocal: openLocal, openCloud: {
         try await automation.require()
         try await host.openCloudBatch($0, process: process)
-    }, confirm: observe, retry: { file in
-        // An editor can expose the document before AX exposes its window.
-        // Recheck the exact native identity before any repeat open.
+    }, confirm: observe, retry: { unresolved in
+        // AX can lag behind the native document inventory. Read it once before
+        // reissuing any opens, then confirm the remaining windows as one batch.
         try await automation.require()
-        let documentIsOpen = try host.list().contains { editorDocumentURL($0.path) == file }
-        guard !documentIsOpen else { return }
-        if file.isFileURL { try await openLocal([file]) }
-        else { try host.openCloud(file) }
+        let nativeOpen = Set(try host.list().compactMap { editorDocumentURL($0.path) })
+        let missing = unresolved.filter { !nativeOpen.contains($0) }
+        let local = missing.filter(\.isFileURL)
+        let cloud = missing.filter { !$0.isFileURL }
+        if !local.isEmpty {
+            do { try await openLocal(local) }
+            catch is CancellationError { throw CancellationError() }
+            catch { /* The cloud batch still needs its chance to open. */ }
+        }
+        if !cloud.isEmpty { try await host.openCloudBatch(cloud, process: process) }
     }, metrics: metrics)
     try Task.checkCancellation()
     let requested = Set(files)
@@ -1168,21 +1191,39 @@ func prepareEditorSession(_ app: Office, in directory: URL, checkpoint: [Window]
     try state.write(directory)
     var issues: [String] = []
     var untitledIssue = false
-    // Native named saves are independent of the more fallible untitled capture.
-    let order = state.items.indices.sorted { !state.items[$0].path.isEmpty && state.items[$1].path.isEmpty }
-    for i in order {
+    // Complete independent named saves before any untitled Save As changes
+    // the document inventory. A failed original does not block the others.
+    var dirtyNamed: [(index: Int, document: EditorDocument)] = []
+    for i in state.items.indices {
         let item = state.items[i]
-        if item.closed { continue }
+        guard !item.closed, !item.path.isEmpty else { continue }
+        guard let doc = live.first(where: { $0.path == item.path }) else {
+            if !item.protected { issues.append("\(item.name): Original is no longer open") }
+            continue
+        }
+        if doc.saved { state.items[i].protected = true }
+        else { dirtyNamed.append((i, doc)) }
+    }
+    if !dirtyNamed.isEmpty {
+        do {
+            guard try EditorInstance(app) == instance else { throw Failure("Editor relaunched during preparation") }
+            let receipts = try host.saveNamed(dirtyNamed.map(\.document), instance: instance)
+            for (pending, failure) in zip(dirtyNamed, receipts) {
+                if let failure { issues.append("\(pending.document.name): \(failure)") }
+                else { state.items[pending.index].protected = true }
+            }
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            issues += dirtyNamed.map { "\($0.document.name): \(error.localizedDescription)" }
+        }
+    }
+    for i in state.items.indices {
+        let item = state.items[i]
+        guard item.path.isEmpty, !item.closed else { continue }
         do {
             guard try EditorInstance(app) == instance else { throw Failure("Editor relaunched during preparation") }
             let capture = item.captureURL(directory, host.ext)
-            if !item.path.isEmpty {
-                guard let doc = live.first(where: { $0.path == item.path }) else {
-                    if item.protected { continue }
-                    throw Failure("Original is no longer open")
-                }
-                if !doc.saved { try retryTransient { try host.act("save", doc) } }
-            } else if let rebound = live.first(where: { $0.path == capture.path }), host.isCaptured(capture) {
+            if let rebound = live.first(where: { $0.path == capture.path }), host.isCaptured(capture) {
                 try retryTransient { try host.act("save", rebound) }
             } else if let doc = live.first(where: { $0.path.isEmpty && $0.name == item.name }) {
                 // Only Excel recreates multi-view untitled workbooks; avoid persisting 0 or mismatched frames.
@@ -1204,16 +1245,12 @@ func prepareEditorSession(_ app: Office, in directory: URL, checkpoint: [Window]
             state.items[i].protected = true
             try state.write(directory)
         } catch {
-            if item.path.isEmpty {
-                // A partial native capture never authorizes closing the unprotected source.
-                // Save an editable fallback independently while the host still exposes it.
-                if let doc = live.first(where: { $0.path.isEmpty && $0.name == item.name }) {
-                    let fragment = directory.appendingPathComponent(item.id.uuidString + "-fragment." + host.ext)
-                    try? host.captureFragment(doc, to: fragment)
-                }
-                untitledIssue = true
+            // A partial native capture never authorizes closing the unprotected source.
+            if let doc = live.first(where: { $0.path.isEmpty && $0.name == item.name }) {
+                let fragment = directory.appendingPathComponent(item.id.uuidString + "-fragment." + host.ext)
+                try? host.captureFragment(doc, to: fragment)
             }
-            else { issues.append("\(item.name): \(error.localizedDescription)") }
+            untitledIssue = true
         }
     }
     if untitledIssue { issues.append("Some untitled documents could not be captured.") }

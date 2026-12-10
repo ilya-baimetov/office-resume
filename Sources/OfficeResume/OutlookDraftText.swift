@@ -87,8 +87,14 @@ func outlookAttachmentScope<Node: Hashable>(subject: [Node], body: [Node], grids
     return .grid(grid)
 }
 
-// Capture editable content for independent text recovery and native draft verification.
-func composeText(in window: AXUIElement) -> [String: String]? {
+struct OutlookComposeObservation {
+    let subject: String?
+    var fields: [String: String]?
+    let saved: Bool
+}
+
+// Walk the editor once when a check needs both its content and save receipt.
+func observeOutlookCompose(in window: AXUIElement, includeSaveStatus: Bool) -> OutlookComposeObservation? {
     var pending = [(window, false)]
     var visited = Set<AXUIElement>()
     var subjects: [AXUIElement] = [], bodies: [AXUIElement] = []
@@ -96,6 +102,8 @@ func composeText(in window: AXUIElement) -> [String: String]? {
     var hasMailbox = false
     var hasRecipientField = false
     var fields: [String: String] = [:]
+    var saving = false
+    var saved = false
     while let (element, inWebArea) = pending.popLast() {
         guard visited.insert(element).inserted else { continue }
         guard visited.count <= 2048 else { return nil }
@@ -104,6 +112,16 @@ func composeText(in window: AXUIElement) -> [String: String]? {
         // cannot consume the node budget or be mistaken for inline compose attachments.
         if isReadingPane(element, role: role) { hasMailbox = true; continue }
         if role == kAXOutlineRole { hasMailbox = true }
+        if includeSaveStatus {
+            if role == kAXProgressIndicatorRole { saving = true }
+            if role == kAXStaticTextRole, !inWebArea {
+                let labels = [kAXDescriptionAttribute, kAXValueAttribute].compactMap { attribute(element, $0) as? String }
+                saving = saving || labels.contains {
+                    $0.hasPrefix("Uploading") || $0.hasPrefix("Saving draft") || $0.hasPrefix("Draft saving")
+                }
+                saved = saved || labels.contains { $0.hasPrefix("Draft saved") }
+            }
+        }
         let identifier = attribute(element, kAXIdentifierAttribute) as? String
         if identifier == "attachmentGrid" { attachmentGrids.append(element) }
         if identifier == "accountPicker" { fields["from"] = attribute(element, kAXValueAttribute) as? String }
@@ -126,9 +144,12 @@ func composeText(in window: AXUIElement) -> [String: String]? {
         let children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
         for child in children.reversed() { pending.append((child, inWebArea || role == "AXWebArea")) }
     }
-    guard hasRecipientField, subjects.count == 1, bodies.count == 1,
-          let subject = attribute(subjects[0], kAXValueAttribute) as? String,
-          let body = attribute(bodies[0], kAXValueAttribute) as? String else { return nil }
+    let subject: String?
+    if subjects.count == 1 { subject = attribute(subjects[0], kAXValueAttribute) as? String }
+    else { subject = nil }
+    var observation = OutlookComposeObservation(subject: subject, fields: nil, saved: saved && !saving)
+    guard hasRecipientField, let subject, bodies.count == 1,
+          let body = attribute(bodies[0], kAXValueAttribute) as? String else { return observation }
     fields["subject"] = subject
     fields["bodyText"] = body
     fields["fontFingerprint"] = composeFontFingerprint(bodies[0], text: body)
@@ -152,7 +173,12 @@ func composeText(in window: AXUIElement) -> [String: String]? {
         guard let data = try? JSONEncoder().encode(names.sorted()) else { return nil }
         fields["attachmentNames"] = String(decoding: data, as: UTF8.self)
     }
-    return fields
+    observation.fields = fields
+    return observation
+}
+
+func composeText(in window: AXUIElement) -> [String: String]? {
+    observeOutlookCompose(in: window, includeSaveStatus: false)?.fields
 }
 
 struct OutlookWindowKey: Hashable {
@@ -180,15 +206,21 @@ struct OutlookWindowKey: Hashable {
 }
 
 func captureOutlookDraftText(_ entries: [[String: Any]], process: NSRunningApplication?,
-                             preRead: [(view: AXUIElement, key: OutlookWindowKey?)]? = nil) -> [[String: Any]] {
+                             preRead: [(view: AXUIElement, key: OutlookWindowKey?)]? = nil,
+                             onSaveStatus: ((AXUIElement, Bool) -> Void)? = nil) -> [[String: Any]] {
     guard entries.contains(where: { $0["kind"] as? String == "unresolved" }),
           let process, !process.isTerminated, AXIsProcessTrusted() else { return entries }
+    func fields(_ view: AXUIElement) -> [String: String]? {
+        let observation = observeOutlookCompose(in: view, includeSaveStatus: onSaveStatus != nil)
+        onSaveStatus?(view, observation?.saved == true)
+        return observation?.fields
+    }
     if let preRead {
         return enrichOutlookDrafts(entries, views: preRead, windowKey: { $0.key },
-                                   confirmKey: { OutlookWindowKey($0.view) }, fields: { composeText(in: $0.view) })
+                                   confirmKey: { OutlookWindowKey($0.view) }, fields: { fields($0.view) })
     }
     guard let live = try? windows(process) else { return entries }
-    return enrichOutlookDrafts(entries, views: live, windowKey: OutlookWindowKey.init, fields: composeText)
+    return enrichOutlookDrafts(entries, views: live, windowKey: OutlookWindowKey.init, fields: fields)
 }
 
 func enrichOutlookDrafts<View>(_ entries: [OutlookEntry], views: [View], windowKey: (View) -> OutlookWindowKey?,

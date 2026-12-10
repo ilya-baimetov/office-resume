@@ -96,6 +96,52 @@ on listDocuments(windowInventory)
     end tell
 end listDocuments
 
+-- Resolve the exact native name and path before changing a live document.
+on matchingDocument(wantedName, wantedPath, officeNames)
+    tell application id "__APP__"
+        set matched to missing value
+        repeat with i from 1 to count officeNames
+            if my sameText(item i of officeNames as text, wantedName) then
+                set f to __OBJECT__ i
+                if my sameText(name of f as text, wantedName) and my sameText(my localPath(f), wantedPath) then
+                    if matched is not missing value then error "Ambiguous document identity"
+                    set matched to f
+                end if
+            end if
+        end repeat
+        if matched is missing value then error "Document changed before operation"
+        return matched
+    end tell
+end matchingDocument
+
+on saveNamedDocument(matched, wantedPath)
+    tell application id "__APP__"
+        if wantedPath is "" then error "Expected a named document"
+        if not saved of matched then
+            if (read only of matched) or my localOriginalIsReadOnly(wantedPath) then error "The original is read-only and has unsaved edits"
+            save matched
+            if not saved of matched then error "The native save did not finish"
+        end if
+    end tell
+end saveNamedDocument
+
+on saveNamedBatch(argv, officeNames)
+    set receipts to {}
+    repeat with i from 2 to count argv by 2
+        set startedAt to current application's NSDate's timeIntervalSinceReferenceDate()
+        try
+            set wantedPath to item (i + 1) of argv
+            set matched to my matchingDocument(item i of argv, wantedPath, officeNames)
+            my saveNamedDocument(matched, wantedPath)
+            set end of receipts to {true, "", false}
+        on error reason
+            set finishedAt to current application's NSDate's timeIntervalSinceReferenceDate()
+            set end of receipts to {false, reason, ((finishedAt - startedAt) < 2)}
+        end try
+    end repeat
+    return my encodeRows(receipts)
+end saveNamedBatch
+
 on performCommand(argv)
     set actionName to item 1 of argv
     if not (application id "__APP__" is running) then error "Editor exited"
@@ -133,28 +179,14 @@ on performCommand(argv)
                 set workbookTarget to item 2 of argv
                 __OPEN_WORKBOOK__
                 return "ok"
+            else if actionName is "save-named-batch" then
+                return my saveNamedBatch(argv, name of every __OBJECT__)
             else
                 set wantedName to item 2 of argv
                 set wantedPath to item 3 of argv
-                set matched to missing value
-                set officeNames to name of every __OBJECT__
-                repeat with i from 1 to count officeNames
-                    if my sameText(item i of officeNames as text, wantedName) then
-                        set f to __OBJECT__ i
-                        if my sameText(name of f as text, wantedName) and my sameText(my localPath(f), wantedPath) then
-                            if matched is not missing value then error "Ambiguous document identity"
-                            set matched to f
-                        end if
-                    end if
-                end repeat
-                if matched is missing value then error "Document changed before operation"
+                set matched to my matchingDocument(wantedName, wantedPath, name of every __OBJECT__)
                 if actionName is "save" or actionName is "close" then
-                    if wantedPath is "" then error "Expected a named document"
-                    if not saved of matched then
-                        if (read only of matched) or my localOriginalIsReadOnly(wantedPath) then error "The original is read-only and has unsaved edits"
-                        save matched
-                        if not saved of matched then error "The native save did not finish"
-                    end if
+                    my saveNamedDocument(matched, wantedPath)
                     if actionName is "close" then close matched saving yes
                 else if actionName is "close-seed" then
                     if wantedPath is "" or not saved of matched then error "Transfer file has live edits"
