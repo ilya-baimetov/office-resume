@@ -22,13 +22,13 @@
     }
   ],
   "assets": {
-    "directory": "./site",
+    "directory": "./dist",
     "binding": "ASSETS",
     "run_worker_first": [
       "/api",
       "/api/*",
-      "/backoffice/v1",
-      "/backoffice/v1/*",
+      "/backoffice",
+      "/backoffice/*",
       "/admin",
       "/admin/*",
       "/downloads/Office-Resume.dmg",

@@ -87,7 +87,7 @@ export function dashboard(data, escape) {
     <header><div><h1>Office Resume dashboard</h1><p class="muted">${escape(email)}</p></div>
     <div class="actions"><a class="button" href="/admin/accounts">Account lookup</a>
     <a class="button" href="/admin/billing-check">Stripe release check</a>
-    <a class="button" href="/admin/tokens">Back-office tokens</a>
+    <a class="button" href="/backoffice/">Back office</a>
     <a class="button" href="/admin/installations">Version installs</a>
     <a class="button" href="/admin/incidents">Support incidents</a>
     <form method="post" action="/admin/sign-out"><button>Sign out</button></form></div></header>
@@ -201,7 +201,6 @@ export function deletionPreviewPage(preview, escape) {
     ["Installation records", preview.installations, "Remove account association"],
     ["Support incidents", preview.incidents, "Remove account association"],
     ["Stored incident logs", preview.incident_logs, "Review for removal"],
-    ["Records to check in Notion", preview.notion_pages, "Review copies and remove personal information"],
   ];
   return adminPage("Account deletion preview", header + `<section class="card">
     <h2>${escape(preview.email)}</h2>
@@ -210,7 +209,7 @@ export function deletionPreviewPage(preview, escape) {
     <div class="table-wrap"><table><thead><tr><th>Records</th><th>Count</th><th>Operator step</th></tr></thead>
       <tbody>${items.map(([label, count, step]) => `<tr><td>${label}</td><td>${count}</td><td>${step}</td></tr>`).join("")}</tbody>
     </table></div>
-    <p>Search Stripe and Notion for any unlinked records before closing the request.</p>
+    <p>Search Stripe for any unlinked billing records before closing the request.</p>
   </section>`, false);
 }
 

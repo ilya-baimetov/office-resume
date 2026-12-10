@@ -49,7 +49,7 @@ Workers Logs records structured billing and sync failures and overdue work. Sear
 
 For sign-in mail, filter by `operation = resend.sign_in`. An `operation_failed` entry shows the provider HTTP status or transport error class. An `email_accepted` entry includes the Resend message ID. Look that ID up in the Resend email dashboard to check delivery, suppression, or bounce status. [Resend sending dashboard](https://resend.com/docs/dashboard/emails/introduction)
 
-For access changes, filter by `event = admin_action`. Successful complimentary changes, account-wide sign-outs, and completed receipt rechecks show the operation, opaque account IDs and outcome. Changes initiated from the Notion roster identify Notion as the actor.
+For access changes, filter by `event = admin_action`. Successful complimentary changes, account-wide sign-outs, and completed receipt rechecks show the operation, opaque account IDs and outcome.
 
 The Mac app signs out locally and sends `POST /api/auth/sign-out` with the session being revoked. The endpoint accepts repeated requests and revokes only that Mac's app session. Server-side revocation requires the app to reach the backend.
 
@@ -96,21 +96,27 @@ Use **Complimentary access** to grant or remove free product access. The recipie
 
 Use **Account lookup** to inspect access and active app sessions by email or revoke all app sessions for an account. **Recheck in Stripe** re-reads a lifetime checkout, its successful charge and disputes. Use it when a refund or dispute event was missed or a D1 restore rolled back a bound checkout or receipt. Stripe API keys used for billing need read access to PaymentIntents, charges and disputes.
 
-For an account-deletion request, verify the requester's identity and open **Preview account deletion** in Account lookup. Use the inventory to plan session revocation, diagnostic log removal, and detachment of analytics and support data. For paid accounts, review active subscriptions, open Checkout Sessions, and lifetime entitlements before touching the account. Keep the billing history and check Stripe and Notion for copies that lack a current D1 link. The preview is read-only.
+For an account-deletion request, verify the requester's identity and open **Preview account deletion** in Account lookup. Use the inventory to plan session revocation, diagnostic log removal, and detachment of analytics and support data. For paid accounts, review active subscriptions, open Checkout Sessions, and lifetime entitlements before touching the account. Keep the billing history and check Stripe for billing records that lack a current D1 link. The preview is read-only.
 
 The installed app reports each observed build with a random installation ID and its existing account session. Each installation and build pair counts once and belongs to the verified email on its first report. A returning customer can link a fresh DMG download or in-app update to the same verified account after installation. A release before 0.4.4 can download an update that counts in **Downloads**, though the older app does not carry its download ID across the relaunch.
 
-## Back-office API and Notion reporting
+## Web back office
 
-The Website Worker exposes a [versioned back-office API](https://staging.previews.officeresume.com/backoffice/v1/openapi.json) at `/backoffice/v1`. Its change feed pages through a snapshot, then the D1 outbox. Clients take a per-token lease with a saved cursor and submit atomic lists of named commands using an `Idempotency-Key`. A token can be issued or revoked in the Website admin. The computed metrics and Funnels still use `/api/reporting/snapshot`.
+Open `/backoffice/` on the Website Worker and sign in through the existing admin page. The dashboard reads metrics, the weekly funnel and record lists through the cookie-authenticated `/backoffice/v1` API. Complimentary access, account-wide app sign-out and incident resolution use named commands. Stripe rechecks and account deletion stay in the Website admin.
 
-D1 triggers record changes in the same transaction. The Worker sends the existing `records.changed` webhook with affected table names to the configured HTTPS receiver. When delivery fails, changes remain available in the feed. Notion catches up every five minutes. See [Notion rollout and layout setup](notion-reports/README.md).
+The API requires same-origin writes and an `Idempotency-Key` for each command request. D1 guards check expected values in the same transaction as the change, audit and replay result. The generated OpenAPI contract is at `/backoffice/v1/openapi.json` after admin sign-in.
+
+D1 triggers populate the change feed in the same transaction as each source change. An optional doorbell can use `BACKOFFICE_WEBHOOK_URL` and `BACKOFFICE_WEBHOOK_TOKEN`. Leave them unset for the web app.
+
+Install dependencies in `Website/` and `Website/backoffice/`. Run `npm test --prefix Website`, `npm test --prefix Website/backoffice`, and `npm run build --prefix Website`. The build combines the public site with the panel in `Website/dist/`.
+
+For a backend-only release, `python3 scripts/publish-release.py --prepare-live` verifies and stages the currently published Mac assets. Deploy the named staging Preview and run `python3 .github/scripts/smoke_office.py https://staging.previews.officeresume.com`. The deployment workflow classifies changes against the last deployed commit. Read projections and panel changes can deploy automatically after CI. Migrations, authentication, entitlements, Stripe, cron, and deployment configuration require the manual workflow on a green current `main`. Store the scoped Cloudflare credential in the GitHub `office-resume-production` environment. Both deployment paths verify staging first.
 
 ## Support incidents
 
 **Send Report** submits a bounded, structured version of the preview to `/api/support/incidents`. The incident row holds the log and, for a valid signed-in session, the verified account ID. Signed-out submissions are allowed and rate-limited. The same incident ID is reused on retry.
 
-The **Incidents** Notion database mirrors incident metadata. The **incident** link opens the details, and **log** retrieves the text export. Both require dashboard sign-in. Use the [support queue](https://officeresume.com/admin/incidents) to mark incidents resolved. The Cloudflare Worker removes expired log contents, and the next reporting refresh clears the direct download link. The exported text leaves out the account email.
+The back office **Incidents** list displays incident status and opens details in the authenticated support dashboard. The dashboard provides the text export. The Worker removes expired log contents. The exported text leaves out the account email.
 
 ### D1 backup export
 

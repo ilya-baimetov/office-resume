@@ -14,7 +14,7 @@
 | `installations` | An observed build on one installation, keyed by installation ID and build | Account deletion clears the association. Counts are used for reporting. Accounts can use the app on multiple Macs. |
 | `incidents` | A support incident and its optional diagnostic log | Attribution is optional. Account deletion clears the association. The payload expires 30 days after upload or seven days after resolution, whichever comes first. |
 
-Application timestamps and durations use Unix epoch milliseconds, and price amounts use integer cents. Stripe identifiers and Notion page IDs identify objects in those systems. D1 foreign keys cover local relationships.
+Application timestamps and durations use Unix epoch milliseconds, and price amounts use integer cents. Stripe identifiers identify objects in Stripe. D1 foreign keys cover local relationships.
 
 The [billing and audit migration](migrations/0004_billing_and_audit.sql) adds two operational tables. `stripe_events` records delivery IDs, completion, and attempts without storing event payloads. `admin_audit_log` stores action outcomes and internal IDs without copying email addresses or diagnostic logs.
 
@@ -25,11 +25,11 @@ The [billing and audit migration](migrations/0004_billing_and_audit.sql) adds tw
 - A draft checkout carries a short-lived token hash. Stripe metadata carries the durable checkout ID. Active reservations and paid introductory purchases count against the launch allocation. The Stripe coupon is checked again when starting an introductory checkout.
 - Stripe payment verification uses the stored currency, amounts, and price ID. A recurring receipt and its initial subscription state commit together. Subscription refreshes remain tied to the Stripe subscription ID when its price changes.
 - Checkout and subscription recovery use retry timestamps on the affected rows. A full lifetime refund or a lost dispute revokes online access and keeps the receipt.
-- D1 stores and enforces access. The Notion Free Users roster accepts explicit administrator grants and removals. The Notion Worker submits commands through the back-office API and reconciles the read-only views from the change feed.
+- D1 stores and enforces access. Authorized administrators grant or revoke complimentary access through the back-office API.
 
 
 ## Back-office data
 
 `0006_backoffice.sql` adds `events`, `outbox_state`, `tokens`, `consumers`, `idempotency`, and `guard`. Triggers append changes to events in the same transaction, using the existing record IDs. Related writes also enqueue an account refresh when they affect its projection. The cron removes events older than 30 days and records the purge floor atomically. A cursor behind the floor gets HTTP 410 and restarts at a snapshot.
 
-`tokens` stores a bearer digest and its named scopes. `consumers` keeps a lease and state per token. `idempotency` saves the result of a command list in the same D1 batch as its changes and audit rows. A failed guard leaves all of them unapplied. The guard table has no persistent rows.
+The current panel authenticates with the admin session cookie. `0007_admin_command_requests.sql` adds per-administrator idempotency results in the same batch as command writes and audits. Earlier integration columns and tables are retained as migration history. The guard table has no persistent rows.

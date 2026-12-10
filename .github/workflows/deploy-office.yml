@@ -1,0 +1,132 @@
+name: Deploy Office Resume
+
+on:
+  workflow_run:
+    workflows: [Office Resume CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  checks: read
+  contents: write
+  issues: write
+
+concurrency:
+  group: office-resume-deploy
+  cancel-in-progress: false
+
+jobs:
+  decide:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.gate.outputs.mode }}
+      sha: ${{ steps.gate.outputs.sha }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SHA: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.workflow_run.head_sha }}
+      MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          fetch-depth: 0
+      - id: gate
+        name: Check main and classify changes
+        run: |
+          set -euo pipefail
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          if [ "$MANUAL" = true ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Manual deployment runs from main only"
+            exit 1
+          fi
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          if [ "$tip" != "$SHA" ]; then
+            if [ "$MANUAL" = true ]; then echo "::error::Stale manual deployment"; exit 1; fi
+            echo "mode=none" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$MANUAL" = true ]; then
+            check=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs" --jq '[.check_runs[] | select(.name=="Office Resume checks")] | sort_by(.id) | last | .conclusion')
+            [ "$check" = success ] || { echo "::error::CI must pass for this commit"; exit 1; }
+            echo "mode=deploy-manual" >> "$GITHUB_OUTPUT"
+          else
+            base=$(git rev-parse -q --verify 'refs/tags/office-resume-live^{commit}' || true)
+            echo "mode=$(python3 .github/scripts/deploy_gate.py "$base" "$SHA")" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Open the manual deployment issue
+        if: steps.gate.outputs.mode == 'manual'
+        run: |
+          set -euo pipefail
+          title="Office Resume deployment is waiting for the Deploy button"
+          issue=$(gh issue list --state open --search '"Office Resume deployment is waiting for the Deploy button" in:title' --json number --jq '.[0].number // empty')
+          if [ -z "$issue" ]; then
+            gh issue create --title "$title" --body "Commit $SHA touches a protected deployment path or has no recorded live baseline. Review CI, then run the [Deploy Office Resume workflow]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/deploy-office.yml) on main."
+          fi
+
+  deploy:
+    needs: decide
+    if: needs.decide.outputs.mode == 'auto' || needs.decide.outputs.mode == 'deploy-manual'
+    runs-on: macos-latest
+    environment: office-resume-production
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CLOUDFLARE_ACCOUNT_ID: 2f26060a68f7297a6c57ca6b1b9704ca
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      SHA: ${{ needs.decide.outputs.sha }}
+      MODE: ${{ needs.decide.outputs.mode }}
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Verify prerequisites and prepare the published Mac assets
+        run: |
+          set -euo pipefail
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "::error::Set CLOUDFLARE_API_TOKEN in the office-resume-production environment"; exit 1; }
+          npm ci --prefix Website
+          npm ci --prefix Website/backoffice
+          python3 scripts/publish-release.py --prepare-live
+      - name: Stage and smoke-test the Worker
+        id: staged
+        run: |
+          set -euo pipefail
+          [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$SHA" ] || { echo "::error::Main moved before staging"; exit 1; }
+          if [ "$MODE" = deploy-manual ]; then
+            python3 scripts/publish-release.py --migrate-d1 staging
+          else
+            for db in office-resume-entitlements-staging office-resume-entitlements-v2; do
+              list=$(./Website/node_modules/.bin/wrangler d1 migrations list "$db" --remote --config Website/wrangler.jsonc 2>&1) || { echo "$list"; exit 1; }
+              if ! echo "$list" | grep -q "No migrations to apply"; then
+                title="Office Resume deployment is waiting for the Deploy button"
+                issue=$(gh issue list --state open --search '"Office Resume deployment is waiting for the Deploy button" in:title' --json number --jq '.[0].number // empty')
+                [ -n "$issue" ] || gh issue create --title "$title" --body "The staging or production database has pending migrations for $SHA. Run the Deploy Office Resume workflow on main after review."
+                exit 0
+              fi
+            done
+          fi
+          ./Website/node_modules/.bin/wrangler preview --config Website/wrangler.jsonc --name staging --ignore-base-config
+          python3 .github/scripts/smoke_office.py https://staging.previews.officeresume.com
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+      - name: Apply approved production migrations
+        if: steps.staged.outputs.ok == 'true' && needs.decide.outputs.mode == 'deploy-manual'
+        run: |
+          set -euo pipefail
+          [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$SHA" ] || { echo "::error::Main moved before migration"; exit 1; }
+          ./Website/node_modules/.bin/wrangler d1 time-travel info office-resume-entitlements-v2 --config Website/wrangler.jsonc --json >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/publish-release.py --migrate-d1 production
+      - name: Deploy the verified commit and check production
+        if: steps.staged.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          python3 scripts/publish-release.py --deploy --reuse-live --expected-main "$SHA"
+          python3 .github/scripts/smoke_office.py https://officeresume.com
+          git tag -f office-resume-live "$SHA"
+          git push -f origin refs/tags/office-resume-live
+          issue=$(gh issue list --state open --search '"Office Resume deployment is waiting for the Deploy button" in:title' --json number --jq '.[0].number // empty')
+          if [ -n "$issue" ]; then gh issue close "$issue" --comment "Deployed $SHA after staging passed."; fi

@@ -1,0 +1,30 @@
+name: Office Resume CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Office Resume checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            Website/package-lock.json
+            Website/backoffice/package-lock.json
+      - run: python3 -m unittest discover -s .github/scripts
+      - run: npm ci --prefix Website
+      - run: npm test --prefix Website
+      - run: npm ci --prefix Website/backoffice
+      - run: npm test --prefix Website/backoffice
+      - run: npm run build --prefix Website
+      - run: npx --prefix Website wrangler deploy --dry-run --config Website/wrangler.jsonc

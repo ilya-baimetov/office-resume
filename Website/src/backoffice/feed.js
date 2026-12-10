@@ -79,7 +79,7 @@ export async function changes(db, { since, selection = tables, limit, now }) {
 }
 
 export async function ring(env, before, { fetchImpl = fetch.bind(globalThis), now = Date.now() } = {}) {
-  if (before === null || !env.REPORTING_WEBHOOK_URL) return;
+  if (before === null || !env.BACKOFFICE_WEBHOOK_URL) return;
   try {
     const db = env.ENTITLEMENTS_DB;
     const { results } = await db.prepare("SELECT DISTINCT tbl FROM events WHERE id > ?").bind(before).all();

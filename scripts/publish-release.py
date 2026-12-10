@@ -118,6 +118,8 @@ def check_database(binding, *, allow_pending=False):
         expected_tables = expected_tables | {"stripe_events", "admin_audit_log"}
     if "0006_backoffice.sql" in applied:
         expected_tables = expected_tables | {"events", "outbox_state", "tokens", "consumers", "idempotency", "guard"}
+    if "0007_admin_command_requests.sql" in applied:
+        expected_tables = expected_tables | {"admin_command_requests"}
     require({row["name"] for row in checks[1]["results"]} == expected_tables, f"Unexpected D1 tables for {name}")
     require(not checks[2]["results"], f"D1 foreign-key violations in {name}")
     print(f"Verified D1 schema and foreign keys for {name} at {applied[-1]}.", flush=True)
@@ -243,21 +245,64 @@ def verify_live(assets, work, attempts=1):
             time.sleep(3)
 
 
+def get_live_release(work):
+    release = work / "release"
+    updates = release / "updates"
+    updates.mkdir(parents=True)
+    manifest = updates / "appcast.xml"
+    get(FEED, manifest)
+    key = base64.b64decode(plistlib.loads((ROOT / "App/Updates.plist").read_bytes())["SUPublicEDKey"], validate=True)
+    latest = verify_manifest(manifest, work, key)[0]
+    version = latest.findtext(f"{SPARKLE}shortVersionString")
+    number = latest.findtext(f"{SPARKLE}version")
+    require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version), "Invalid published version")
+    require(re.fullmatch(r"[0-9]+", number), "Invalid published build")
+    name = f"OfficeResume-{version}-{number}.zip"
+    get("/updates/" + name, updates / name)
+    get(DMG, release / "Office Resume.dmg")
+    return release
+
+
+def stage_assets(assets):
+    for path, asset in assets.items():
+        destination = SITE / path.lstrip("/")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination != asset:
+            shutil.copyfile(asset, destination)
+    run("npm", "run", "build", "--prefix", "Website")
+
+
+def require_main(expected):
+    if expected:
+        tip = run("git", "ls-remote", "--exit-code", "origin", "refs/heads/main", capture=True).decode().split()[0]
+        require(tip == expected, "main moved after deployment verification")
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifacts", type=Path, default=ROOT / ".build/distribution/release")
+    parser.add_argument("--reuse-live", action="store_true", help="reuse and verify the signed assets already in production")
+    parser.add_argument("--expected-main", help="refuse deployment unless this commit is still on main")
     parser.add_argument("--build", action="store_true", help="build, sign and notarize before publishing")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--deploy", action="store_true")
+    modes.add_argument("--prepare-live", action="store_true", help="prepare staging assets from the signed live Mac release")
     modes.add_argument("--verify-live", action="store_true")
     modes.add_argument("--check-tests", action="store_true", help="run the headless release regression tests only")
     modes.add_argument("--check-d1", action="store_true", help="verify both remote D1 schemas and foreign keys")
     modes.add_argument("--migrate-d1", choices=("staging", "production"), help="bookmark and apply pending D1 migrations")
     args = parser.parse_args()
-    if args.build and (args.verify_live or args.check_tests or args.check_d1 or args.migrate_d1
+    if args.reuse_live and (not args.deploy or args.build):
+        parser.error("--reuse-live requires a deployment without --build")
+    if args.expected_main and not args.deploy:
+        parser.error("--expected-main requires --deploy")
+    if args.build and (args.verify_live or args.prepare_live or args.check_tests or args.check_d1 or args.migrate_d1
                        or args.artifacts.resolve() != ROOT / ".build/distribution/release"):
         parser.error("--build uses the default output directory and cannot run a check-only mode")
-    if args.check_tests or (args.deploy and not args.build):
+    if args.reuse_live:
+        run("npm", "test", "--prefix", "Website")
+    elif args.check_tests or (args.deploy and not args.build):
         check_release_tests()
     if args.check_tests:
         return
@@ -267,26 +312,28 @@ def main():
     if args.migrate_d1:
         migrate_database(args.migrate_d1)
         return
-    expected = verify_binding()
+    expected = verify_binding() if not args.prepare_live else None
     if args.deploy:
         check_databases()
     if args.build:
         run(ROOT / "scripts/build-package.sh")
     with TemporaryDirectory(prefix="office-resume-publish.") as folder:
         work = Path(folder)
-        assets = verify_assets(args.artifacts.resolve(), work)
-        if args.deploy:
-            for path, asset in assets.items():
-                destination = SITE / path.lstrip("/")
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                if destination != asset:
-                    shutil.copyfile(asset, destination)
+        release = get_live_release(work) if args.reuse_live or args.prepare_live else args.artifacts.resolve()
+        assets = verify_assets(release, work)
+        if args.prepare_live:
+            stage_assets(assets)
+        elif args.deploy:
+            run("npm", "ci", "--prefix", "Website/backoffice", "--no-audit", "--no-fund")
+            stage_assets(assets)
+            require_main(args.expected_main)
             output = run(*WRANGLER, "versions", "upload", "--config", CONFIG, "--keep-vars", "--strict", capture=True)
             print(output.decode(), flush=True)
             version = re.search(rb"Worker Version ID:\s+([0-9a-f-]{36})", output)
             require(version, "Wrangler did not identify an uploaded version; no deployment was made")
             version_id = version[1].decode()
             verify_version_binding(version_id, expected)
+            require_main(args.expected_main)
             run(*WRANGLER, "versions", "deploy", version_id + "@100", "--config", CONFIG, "--yes")
             verify_live(assets, work, attempts=5)
             verify_binding()

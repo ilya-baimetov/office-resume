@@ -1,17 +1,17 @@
 import { logFailure } from "./operations.js";
 
 export async function publishReportingChange(env, changes, fetchImpl = fetch.bind(globalThis)) {
-  if (!env.REPORTING_WEBHOOK_URL || !changes.size) return;
+  if (!env.BACKOFFICE_WEBHOOK_URL || !changes.size) return;
   try {
-    const url = new URL(env.REPORTING_WEBHOOK_URL);
-    if (url.protocol !== "https:" || url.username || url.password || !env.REPORTING_WEBHOOK_TOKEN) {
+    const url = new URL(env.BACKOFFICE_WEBHOOK_URL);
+    if (url.protocol !== "https:" || url.username || url.password || !env.BACKOFFICE_WEBHOOK_TOKEN) {
       throw new Error("Invalid reporting webhook configuration");
     }
     const response = await fetchImpl(url, {
       method: "POST",
       redirect: "manual",
       headers: {
-        Authorization: `Bearer ${env.REPORTING_WEBHOOK_TOKEN}`,
+        Authorization: `Bearer ${env.BACKOFFICE_WEBHOOK_TOKEN}`,
         "Content-Type": "application/json",
       },
       signal: AbortSignal.timeout(8000),

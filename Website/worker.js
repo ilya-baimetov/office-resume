@@ -1,7 +1,7 @@
 import { LaunchCheckouts, launchCatalog, stripeKeyFromEnvironment } from "./src/launch-checkouts.js";
 import { createApp } from "./src/billing.js";
 import { serveDownload, downloadSource } from "./src/downloads.js";
-import { REPORTING_PATH, serveReporting } from "./src/reporting.js";
+import { PANEL_PREFIX, servePanel } from "./src/panel.js";
 import { BACKOFFICE_PREFIX, serveBackoffice } from "./src/backoffice/api.js";
 import { lastEvent, purgeEvents, ring } from "./src/backoffice/feed.js";
 import { expireIncidentLogs } from "./src/incidents.js";
@@ -27,7 +27,7 @@ async function purgeExpired(db, now) {
 }
 
 async function outboxStart(env) {
-  if (!env.REPORTING_WEBHOOK_URL || !env.ENTITLEMENTS_DB) return null;
+  if (!env.BACKOFFICE_WEBHOOK_URL || !env.ENTITLEMENTS_DB) return null;
   try { return await lastEvent(env.ENTITLEMENTS_DB); }
   catch (error) { logFailure("reporting.outbox", error); return null; }
 }
@@ -64,8 +64,11 @@ export default {
 
   async fetch(request, env, context) {
     const url = new URL(request.url);
-    if (url.pathname === REPORTING_PATH) return serveReporting(request, env);
     const backoffice = url.pathname === BACKOFFICE_PREFIX || url.pathname.startsWith(BACKOFFICE_PREFIX + "/");
+    if (!backoffice && (url.pathname === PANEL_PREFIX || url.pathname.startsWith(PANEL_PREFIX + "/"))) {
+      try { return await servePanel(request, env); }
+      catch (error) { logFailure("backoffice.panel", error); return new Response("Back office unavailable", { status: 503 }); }
+    }
     const source = downloadSource(url.pathname);
     const isAdmin = url.pathname === "/admin" || url.pathname.startsWith("/admin/");
     if (url.pathname === "/api/admin" || url.pathname.startsWith("/api/admin/")) {
