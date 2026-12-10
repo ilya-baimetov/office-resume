@@ -411,7 +411,11 @@ func beginPreparedHostRecovery(_ app: Office, entry: PlannedHost, process: NSRun
     guard let launch = process.launchDate else { throw Failure("The application launch is unidentified.") }
     let folder = entry.directory(app, in: root)
     _ = try profileDestination(folder.path)
-    try await AutomationSetup().requireForCommand(app, capturedPID: process.processIdentifier)
+    if app == .outlook {
+        try await AutomationSetup().requireForCommand(app, capturedPID: process.processIdentifier)
+    } else {
+        _ = try await AutomationSetup().prepareRunningHost(app, capturedPID: process.processIdentifier)
+    }
     // Older Outlook generations belong to separate sessions. The explicit
     // Resume operation reconciles those in their original order.
     return try await OfficeHostAdapter.forApp(app).resume(process, launch, folder, entry, false, [], metrics)
@@ -631,15 +635,9 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
     guard !apps.isEmpty || !outstandingOutlook.isEmpty || legacyAvailable else {
         throw Failure("No saved Office session.")
     }
-    // Launch Services can start independent hosts in the background. Finish launching
-    // before the first focus-sensitive restore. Each host still gets its own permission
-    // check and receipt.
+    // Hosts launch independently. Editor recovery starts with local files and
+    // checks Automation only when it needs to use the native scripting adapter.
     let restoreStarted = ContinuousClock.now
-    let coldHosts = apps.filter { app in
-        guard sources[app] == .planned, let entry = hosts[app.rawValue], app.running == nil,
-              (try? profileDestination(entry.directory(app, in: root).path)) != nil else { return false }
-        return FileManager.default.fileExists(atPath: preparedInventory(entry, app: app, in: root).path)
-    }
     let metrics = Dictionary(uniqueKeysWithValues: apps.map { ($0, RecoveryMetrics()) })
     let topology = await MainActor.run { EditorDisplayTopology.current() }
     try await runHostOperations(apps, perform: { app -> HostOperation<(Date, Int)?> in
@@ -671,13 +669,18 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
         guard let entry = hosts[app.rawValue] else { throw Failure("Missing host checkpoint.") }
         let folder = entry.directory(app, in: root)
         _ = try profileDestination(folder.path)
-        let launchingWithoutWindows = entry.windows.isEmpty && (coldHosts.contains(app) || app.running == nil)
-        if customAuthorization == nil, coldHosts.count > 1, coldHosts.contains(app), app.running == nil {
-            let setup = await AutomationSetup()
-            if let url = await setup.installed(app) { _ = try? await setup.open(url) }
+        let launchingWithoutWindows = entry.windows.isEmpty && app.running == nil
+        let expectedPID: pid_t?
+        if app == .outlook || customAuthorization != nil {
+            try await authorize(app)
+            expectedPID = nil
+        } else {
+            expectedPID = try await AutomationSetup().prepareRunningHost(app)
         }
-        try await authorize(app)
         let (process, launch) = try runningHost(app)
+        if let expectedPID, process.processIdentifier != expectedPID {
+            throw Failure("The editor relaunched before recovery.")
+        }
         switch try await OfficeHostAdapter.forApp(app).resume(
             process, launch, folder, entry.positioned(using: monitored[app], on: topology),
             launchingWithoutWindows, outstandingOutlook, metrics[app]

@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import XCTest
 @testable import OfficeResume
 
@@ -26,6 +27,95 @@ final class EditorPerformanceTests: XCTestCase {
         XCTAssertEqual(try session.run([large]), Data(large.utf8))
         XCTAssertThrowsError(try session.run(["fail"]))
         XCTAssertEqual(try session.run(["next"]), Data("next".utf8))
+    }
+
+    /// Uses exact paths and never closes the host or any unrelated document.
+    func testNativeWordLocalRestoreWithBlockedAutomation() async throws {
+        guard ProcessInfo.processInfo.environment["OFFICE_RESUME_TEST_LOCAL_WORD_RESTORE"] == "1" else {
+            throw XCTSkip("Opt-in native Word restore test")
+        }
+        guard AXIsProcessTrusted(), let word = Office.word.running, let launch = word.launchDate else {
+            throw XCTSkip("An existing Word process and Accessibility access are required.")
+        }
+        let root = try officeTemporaryDirectory().appendingPathComponent("word-local-restore-" + UUID().uuidString)
+        let sessions = root.appendingPathComponent("Sessions")
+        let paths = Set((1...2).map { root.appendingPathComponent(root.lastPathComponent + "-\($0).docx") })
+        let plan = PlannedHost(generation: UUID(), launch: launch, pid: word.processIdentifier, windows: paths.map { Window(file: $0) })
+        let state = plan.directory(.word, in: sessions)
+        let fm = FileManager.default
+        try fm.createDirectory(at: state, withIntermediateDirectories: true)
+        func inventory() throws -> [(AXUIElement, URL)] {
+            try windows(word).compactMap { window in
+                guard let file = editorWindowURL(window), paths.contains(file) else { return nil }
+                return (window, file)
+            }
+        }
+        func closeFixtures() throws {
+            for (window, _) in try inventory() {
+                guard let button = attribute(window, kAXCloseButtonAttribute),
+                      CFGetTypeID(button) == AXUIElementGetTypeID(),
+                      AXUIElementPerformAction(button as! AXUIElement, kAXPressAction as CFString) == .success else {
+                    throw Failure("Could not close a disposable Word window.")
+                }
+            }
+        }
+        defer {
+            try? closeFixtures()
+            try? fm.removeItem(at: root)
+        }
+        for path in paths {
+            try fm.copyItem(at: resources.appendingPathComponent("EditorSeeds/blank.docx"), to: path)
+        }
+        let namedItems: [[String: Any]] = paths.map {
+            ["id": UUID().uuidString, "name": $0.lastPathComponent, "path": $0.path,
+             "protected": true, "closed": true]
+        }
+        let untitledItems: [[String: Any]] = (1...2).map {
+            ["id": UUID().uuidString, "name": "Disposable Untitled \($0)", "path": "",
+             "protected": false, "closed": true]
+        }
+        func writeInventory(_ items: [[String: Any]]) throws {
+            let checkpoint: [String: Any] = [
+                "version": 1, "app": Office.word.rawValue,
+                "instance": ["pid": word.processIdentifier, "launch": launch.timeIntervalSinceReferenceDate] as [String: Any],
+                "items": items,
+            ]
+            try JSONSerialization.data(withJSONObject: checkpoint).write(to: state.appendingPathComponent("editor.json"))
+        }
+        func checkWindows() throws {
+            let observed = try inventory().map { $0.1 }
+            XCTAssertEqual(Set(observed), paths)
+            XCTAssertEqual(observed.count, paths.count)
+        }
+        try writeInventory(namedItems)
+        try PlannedSession(version: 1, hosts: [Office.word.rawValue: plan]).write(sessions)
+        _ = try await resumePlannedOffice(root: sessions)
+        try checkWindows()
+        XCTAssertNotNil(try PlannedSession.read(sessions)?.hosts[Office.word.rawValue]?.resumedLaunch)
+
+        try closeFixtures()
+        let arrival = await EditorWindowArrival(process: word)
+        let remaining = try await arrival.observe({ try inventory().count }, until: { $0 == 0 })
+        XCTAssertEqual(remaining, 0)
+        try writeInventory(namedItems + untitledItems)
+        var checks = 0
+        let restore = try await beginEditorSessionRestore(.word, from: state, process: word, probeAutomation: { _ in
+            checks += 1
+            return .unavailable("Automation permission check timed out.")
+        })
+        guard case .finished(2) = restore else { return XCTFail("Only the untitled items should be skipped.") }
+        XCTAssertEqual(checks, 1)
+        try checkWindows()
+        try writeInventory(namedItems)
+        let repeatRestore = try await beginEditorSessionRestore(.word, from: state, process: word, probeAutomation: { _ in
+            XCTFail("Saved local documents must not need an Automation permission check.")
+            return .denied
+        })
+        guard case .finished(0) = repeatRestore else { return XCTFail("Named-only repeat should fully restore.") }
+        try checkWindows()
+        try closeFixtures()
+        let closed = try await arrival.observe({ try inventory().count }, until: { $0 == 0 })
+        XCTAssertEqual(closed, 0)
     }
 
     /// Run explicitly with an empty Word session. Use only paths from our unique directory.

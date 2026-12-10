@@ -914,8 +914,9 @@ func beginNamedEditorCheckpoint(_ app: Office, views: [Window], metrics: Recover
     }
     let host = try EditorAdapter(app, retryInventory: false)
     let process = try await runningEditor(app)
+    let automation = EditorRecoveryAutomation(process: process)
     let (opened, inventory, placed, identity) = try await restoreNamedEditorFiles(
-        host, process: process, views: views, preauthorized: false, metrics: metrics
+        host, process: process, views: views, automation: automation, metrics: metrics
     )
     let restored = views.filter { $0.file.map(opened.contains) == true }
     let skipped = paths.subtracting(opened).count + views.filter { $0.file == nil }.count
@@ -937,24 +938,39 @@ private func runningEditor(_ app: Office) async throws -> NSRunningApplication {
     return try await NSWorkspace.shared.openApplication(at: bundle, configuration: config)
 }
 
+// Local document opens and AX layout don't require Apple Events consent.
+private final class EditorRecoveryAutomation {
+    let process: NSRunningApplication
+    private let probe: (pid_t) async -> AutomationAccess
+    private var access: AutomationAccess?
+    var allowed: Bool { access == .allowed }
+
+    init(process: NSRunningApplication, probe: ((pid_t) async -> AutomationAccess)? = nil) {
+        self.process = process
+        self.probe = probe ?? { await AutomationSetup().probe($0, false) }
+    }
+
+    func require() async throws {
+        try Task.checkCancellation()
+        guard !process.isTerminated else { throw Failure("The editor closed during recovery.") }
+        if access == nil { access = await probe(process.processIdentifier) }
+        try Task.checkCancellation()
+        guard !process.isTerminated else { throw Failure("The editor closed during recovery.") }
+        guard allowed else {
+            throw Failure("Automation: " + (access?.label ?? "Editor Automation is unavailable."))
+        }
+    }
+}
+
 private func restoreNamedEditorFiles(_ host: EditorAdapter, process: NSRunningApplication,
-                                     views: [Window], layoutViews: [Window]? = nil, preauthorized: Bool = true,
-                                     metrics: RecoveryMetrics? = nil) async throws
+                                     views: [Window], layoutViews: [Window]? = nil,
+                                     automation: EditorRecoveryAutomation, metrics: RecoveryMetrics? = nil) async throws
 -> (opened: Set<URL>, inventory: [ObservedNamedView<AXUIElement>], placed: [URL: Window], identity: NamedEditorLayoutIdentity?) {
     let files = views.compactMap(\.file)
     guard !files.isEmpty else { return ([], [], [:], nil) }
     var captured: [(view: AXUIElement, window: Window, caption: String?)] = []
     var native: [EditorDocument] = []
     var arrival: EditorWindowArrival?
-    var nativeAccess: AutomationAccess? = preauthorized ? .allowed : nil
-    func authorizeNative() async throws {
-        if nativeAccess == nil {
-            nativeAccess = await AutomationSetup().probe(process.processIdentifier, false)
-        }
-        guard !process.isTerminated, nativeAccess == .allowed else {
-            throw Failure("Editor Automation is unavailable for this document.")
-        }
-    }
     func readViews() throws -> [(view: AXUIElement, window: Window, caption: String?)] {
         try windows(process).map {
             let (window, caption) = readEditorView($0)
@@ -969,7 +985,7 @@ private func restoreNamedEditorFiles(_ host: EditorAdapter, process: NSRunningAp
         }
         let identified = Set(captured.compactMap { $0.window.file })
         native = []
-        if nativeAccess == .allowed, captured.contains(where: { $0.window.file == nil }), !Set(files).isSubset(of: identified) {
+        if automation.allowed, captured.contains(where: { $0.window.file == nil }), !Set(files).isSubset(of: identified) {
             do { native = try host.list() }
             catch where allowIncomplete && !process.isTerminated {
                 // A window can arrive while the document collection is changing.
@@ -992,12 +1008,12 @@ private func restoreNamedEditorFiles(_ host: EditorAdapter, process: NSRunningAp
         if !available.isEmpty { try await host.open(available) }
     }
     let opened = try await replayNamedEditorFiles(files, inventory: { try inventory() }, openLocal: openLocal, openCloud: {
-        try await authorizeNative()
+        try await automation.require()
         try await host.openCloudBatch($0, process: process)
     }, confirm: observe, retry: { file in
         // An editor can expose the document before AX exposes its window.
         // Recheck the exact native identity before any repeat open.
-        try await authorizeNative()
+        try await automation.require()
         let documentIsOpen = try host.list().contains { editorDocumentURL($0.path) == file }
         guard !documentIsOpen else { return }
         if file.isFileURL { try await openLocal([file]) }
@@ -1334,14 +1350,16 @@ private func editorTransfer(_ file: URL, host: EditorAdapter, before: Set<String
 }
 
 // Office can show its native template chooser a moment after launching with no documents.
-private func dismissStartupGallery(_ process: NSRunningApplication, host: EditorAdapter) async throws {
+private func dismissStartupGallery(_ process: NSRunningApplication, host: EditorAdapter,
+                                   automation: EditorRecoveryAutomation) async throws {
     let arrival = await EditorWindowArrival(process: process)
     let views = try await arrival.observe({ try windows(process) }, until: { !$0.isEmpty })
     guard !process.isTerminated, views.count == 1, let gallery = views.first,
           attribute(gallery, kAXIdentifierAttribute) as? String == "DocStage",
           attribute(gallery, kAXSubroleAttribute) as? String == kAXStandardWindowSubrole,
-          (attribute(gallery, "AXSheets") as? [AXUIElement] ?? []).isEmpty,
-          try host.list().isEmpty else { return }
+          (attribute(gallery, "AXSheets") as? [AXUIElement] ?? []).isEmpty else { return }
+    try await automation.require()
+    guard try host.list().isEmpty else { return }
     try Task.checkCancellation()
     guard let button = attribute(gallery, kAXCloseButtonAttribute),
           CFGetTypeID(button) == AXUIElementGetTypeID(),
@@ -1403,14 +1421,18 @@ func clearEditorMarker(owner: String, previouslyVerified: Bool, find: () throws 
 
 func beginEditorSessionRestore(_ app: Office, from directory: URL, process captured: NSRunningApplication? = nil,
                                savedWindows: [Window] = [], capturedWithoutWindows: Bool = false,
-                               metrics: RecoveryMetrics? = nil) async throws -> HostOperation<Int> {
+                               metrics: RecoveryMetrics? = nil,
+                               probeAutomation: ((pid_t) async -> AutomationAccess)? = nil) async throws -> HostOperation<Int> {
     var state = try EditorInventory.load(directory, app)
     let host = try EditorAdapter(app, retryInventory: false)
     let process: NSRunningApplication
     if let captured { process = captured }
     else { process = try await runningEditor(app) }
     let instance = try EditorInstance(app)
-    if capturedWithoutWindows && state.items.isEmpty { try await dismissStartupGallery(process, host: host) }
+    let automation = EditorRecoveryAutomation(process: process, probe: probeAutomation)
+    if capturedWithoutWindows && state.items.isEmpty {
+        try await dismissStartupGallery(process, host: host, automation: automation)
+    }
     let namedViews = state.items.compactMap { item -> Window? in
         guard let url = editorDocumentURL(item.path) else { return nil }
         var frame = item.frame ?? Window()
@@ -1421,11 +1443,12 @@ func beginEditorSessionRestore(_ app: Office, from directory: URL, process captu
         !savedWindows.contains { $0.file == named.file }
     }
     let (restoredNamed, namedInventory, placed, identity) = try await restoreNamedEditorFiles(
-        host, process: process, views: namedViews, layoutViews: layoutViews, metrics: metrics
+        host, process: process, views: namedViews, layoutViews: layoutViews, automation: automation, metrics: metrics
     )
     let temp = try officeTemporaryDirectory()
     func restoreItem(_ i: Int) async throws {
         let item = state.items[i]
+        if item.path.isEmpty { try await automation.require() }
         if item.path.isEmpty && item.restored == instance {
             _ = try host.restoredView(item, instance: instance, temp: temp)
             return

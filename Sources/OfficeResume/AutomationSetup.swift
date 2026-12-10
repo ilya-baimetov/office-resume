@@ -153,8 +153,8 @@ struct AutomationSetup {
         catch { return .unavailable("Cannot verify saved session") }
     }
 
-    /// Quit binds to a captured process. Only explicit Resume may open a closed saved host.
-    func requireForCommand(_ app: Office, capturedPID: pid_t? = nil) async throws {
+    /// A captured process is never replaced. Resume can launch a closed app on demand.
+    func prepareRunningHost(_ app: Office, capturedPID: pid_t? = nil) async throws -> pid_t {
         let process: pid_t
         if let existing = capturedPID ?? pid(app) {
             process = existing
@@ -163,15 +163,21 @@ struct AutomationSetup {
             process = try await open(url)
         }
         if !ready(app, process) { try await awaitLaunch(process) }
-        if ready(app, process) {
-            let access = await probe(process, false)
-            if access != .closed, pid(app) == process {
-                guard access != .allowed else { return }
-                if case .unavailable(let reason) = access { throw Failure("\(app.displayName): \(reason)") }
-                throw Failure("\(app.displayName) Automation: \(access.label). Open Office Resume Setup, select “Review permissions after installation”, choose Update Office Resume, and review \(app.displayName).")
-            }
+        guard ready(app, process) else {
+            throw Failure("Could not confirm the running \(app.displayName) instance. Retry when it has finished launching.")
         }
-        throw Failure("Could not confirm the running \(app.displayName) instance for Automation. Retry when it has finished launching.")
+        return process
+    }
+
+    func requireForCommand(_ app: Office, capturedPID: pid_t? = nil) async throws {
+        let process = try await prepareRunningHost(app, capturedPID: capturedPID)
+        let access = await probe(process, false)
+        guard access != .closed, pid(app) == process else {
+            throw Failure("Could not confirm the running \(app.displayName) instance for Automation. Retry when it has finished launching.")
+        }
+        guard access != .allowed else { return }
+        if case .unavailable(let reason) = access { throw Failure("\(app.displayName): \(reason)") }
+        throw Failure("\(app.displayName) Automation: \(access.label). Open Office Resume Setup, select “Review permissions after installation”, choose Update Office Resume, and review \(app.displayName).")
     }
 
     func request(_ app: Office, allowLaunch: Bool, didLaunch: (Office, pid_t) -> Void) async -> AutomationAccess {

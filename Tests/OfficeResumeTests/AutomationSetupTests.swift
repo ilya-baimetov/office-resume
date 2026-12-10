@@ -86,6 +86,22 @@ final class AutomationSetupTests: XCTestCase {
         XCTAssertEqual(lookups, 1)
     }
 
+    func testEditorLaunchCanWaitForReadinessWithoutCheckingAutomation() async throws {
+        var setup = AutomationSetup()
+        var launched = false
+        var ready = false
+        setup.installed = { _ in self.officeURL }
+        setup.pid = { _ in launched ? 42 : nil }
+        setup.open = { _ in launched = true; return 42 }
+        setup.ready = { _, pid in pid == 42 && ready }
+        setup.awaitLaunch = { pid in XCTAssertEqual(pid, 42); ready = true }
+        setup.probe = { _, _ in XCTFail("Local-file restore must be able to launch without Automation"); return .denied }
+
+        let pid = try await setup.prepareRunningHost(.word)
+        XCTAssertEqual(pid, 42)
+        XCTAssertTrue(ready)
+    }
+
     func testStagingOnlyHoldsClosedHostsOnceInventoryExists() throws {
         let root = try officeTemporaryDirectory().appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
