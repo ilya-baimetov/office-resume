@@ -6,6 +6,11 @@ private struct EditorInstance: Codable, Equatable {
     let pid: pid_t
     let launch: Date
 
+    init(pid: pid_t, launch: Date) {
+        self.pid = pid
+        self.launch = launch
+    }
+
     init(_ app: Office) throws {
         guard let process = app.running, !process.isTerminated, let launch = process.launchDate else {
             throw Failure("Cannot identify the running editor")
@@ -25,7 +30,7 @@ struct EditorDocument: Hashable {
 private struct EditorItem: Codable {
     var id = UUID()
     let name: String
-    let path: String
+    var path: String
     var frame: Window?
     var untitledViewCount: Int?
     var untitledFrames: [Window]?
@@ -68,6 +73,48 @@ private struct EditorInventory: Codable {
             try data.write(to: target, options: .atomic)
         }
     }
+}
+
+// Seed a replacement before publishing its staging pointer. The old generation stays
+// intact until the existing checkpoint retirement rules can prove it is redundant.
+func carryEditorCheckpoint(_ app: Office, from previous: PlannedHost?, staged: PlannedHost?,
+                           into replacement: PlannedHost, root: URL) throws {
+    let host = try EditorAdapter(app)
+    let destination = replacement.directory(app, in: root)
+    let instance = EditorInstance(pid: replacement.pid, launch: replacement.launch)
+    var inventory = EditorInventory(version: 1, app: app, instance: instance, items: [])
+    var ids: Set<UUID> = []
+    var named: Set<URL> = []
+    let predecessors = [staged, previous].compactMap { $0 }
+    for predecessor in predecessors {
+        let source = predecessor.directory(app, in: root)
+        _ = try profileDestination(source.appendingPathComponent("editor.json").path)
+        let prior = try EditorInventory.load(source, app)
+        for var item in prior.items where ids.insert(item.id).inserted {
+            if let file = editorDocumentURL(item.path) {
+                guard named.insert(namedLayoutURL(file)).inserted else { continue }
+            } else if item.path.isEmpty {
+                // A successfully recovered untitled window belongs to the live inventory now.
+                guard item.restored != instance else { continue }
+                for suffix in [".", "-fragment."] {
+                    let name = item.id.uuidString + suffix + host.ext
+                    let capture = try profileDestination(source.appendingPathComponent(name).path)
+                    guard FileManager.default.fileExists(atPath: capture.path) else { continue }
+                    guard try capture.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                        throw Failure("An earlier recovery copy is unreadable.")
+                    }
+                    let copy = destination.appendingPathComponent(name)
+                    try FileManager.default.copyItem(at: capture, to: copy)
+                    let writer = try FileHandle(forReadingFrom: copy)
+                    defer { try? writer.close() }
+                    try writer.synchronize()
+                }
+            }
+            item.closed = true
+            inventory.items.append(item)
+        }
+    }
+    try inventory.write(destination, durable: true)
 }
 
 @discardableResult
@@ -1107,10 +1154,12 @@ func prepareEditorSession(_ app: Office, in directory: URL, checkpoint: [Window]
     for doc in live {
         let matched = state.items.firstIndex {
             ($0.path.isEmpty && $0.captureURL(directory, host.ext).path == doc.path)
-                || ($0.path == doc.path && (doc.path.isEmpty ? $0.name == doc.name && !$0.closed : true))
+                || (doc.path.isEmpty ? $0.path.isEmpty && $0.name == doc.name && !$0.closed
+                                     : sameEditorPath($0.path, doc.path))
         }
         if let matched {
             // A partial quit may be retried after the user manually reopened a named file.
+            if !state.items[matched].path.isEmpty { state.items[matched].path = doc.path }
             state.items[matched].closed = false
         } else {
             let matches = views.filter { $0.matches(doc) }

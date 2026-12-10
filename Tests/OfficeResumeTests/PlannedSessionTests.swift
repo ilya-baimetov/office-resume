@@ -29,6 +29,58 @@ final class PlannedSessionTests: XCTestCase {
         XCTAssertEqual(disk.hosts[Office.word.rawValue]?.generation, earlier.generation)
     }
 
+    func testOlderEditorInventoryCarriesNamedAndUntitledWorkIntoReplacement() throws {
+        let old = PlannedHost(generation: UUID(), launch: Date(timeIntervalSinceReferenceDate: 10), pid: 1, windows: [])
+        let staged = PlannedHost(generation: UUID(), launch: Date(timeIntervalSinceReferenceDate: 20), pid: 2, windows: [])
+        var replacement = PlannedHost(generation: UUID(), launch: Date(timeIntervalSinceReferenceDate: 30), pid: 3, windows: [])
+        replacement.carriedEditorGenerations = [old.generation, staged.generation]
+        let olderCopy = UUID()
+        let fragment = UUID()
+        let resumed = UUID()
+        let named = "/fixtures/older.docx"
+        let missing = "/fixtures/missing.docx"
+
+        func item(_ id: UUID, name: String, path: String = "", restored: Bool = false) -> [String: Any] {
+            var value: [String: Any] = ["id": id.uuidString, "name": name, "path": path, "protected": true, "closed": false]
+            if restored {
+                value["restored"] = ["pid": replacement.pid, "launch": replacement.launch.timeIntervalSinceReferenceDate]
+            }
+            return value
+        }
+
+        func save(_ host: PlannedHost, _ items: [[String: Any]]) throws -> URL {
+            let folder = host.directory(.word, in: root)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let metadata: [String: Any] = ["version": 1, "app": Office.word.rawValue,
+                "instance": ["pid": host.pid, "launch": host.launch.timeIntervalSinceReferenceDate], "items": items]
+            try JSONSerialization.data(withJSONObject: metadata).write(to: folder.appendingPathComponent("editor.json"))
+            return folder
+        }
+
+        let previous = try save(old, [item(UUID(), name: "First", path: named), item(UUID(), name: "Missing", path: missing),
+                                     item(olderCopy, name: "Full copy"), item(resumed, name: "Already recovered", restored: true)])
+        let interrupted = try save(staged, [item(UUID(), name: "Newer", path: named), item(fragment, name: "Partial copy")])
+        let fullName = olderCopy.uuidString + ".docx"
+        let fragmentName = fragment.uuidString + "-fragment.docx"
+        let bytes = Data("recoverable bytes".utf8)
+        try bytes.write(to: previous.appendingPathComponent(fullName))
+        try bytes.write(to: interrupted.appendingPathComponent(fragmentName))
+
+        let destination = replacement.directory(.word, in: root)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        try carryEditorCheckpoint(.word, from: old, staged: staged, into: replacement, root: root)
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: destination.appendingPathComponent("editor.json"))) as? [String: Any])
+        let items = try XCTUnwrap(document["items"] as? [[String: Any]])
+        XCTAssertEqual(Set(items.compactMap { $0["name"] as? String }), ["Newer", "Missing", "Full copy", "Partial copy"])
+        XCTAssertTrue(items.allSatisfy { $0["closed"] as? Bool == true })
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(fullName)), bytes)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(fragmentName)), bytes)
+        XCTAssertEqual(try Data(contentsOf: previous.appendingPathComponent(fullName)), bytes)
+        XCTAssertEqual(try Data(contentsOf: interrupted.appendingPathComponent(fragmentName)), bytes)
+        XCTAssertEqual(checkpointForResume(old, replacement).generation, replacement.generation)
+        XCTAssertEqual(checkpointForResume(old, staged).generation, old.generation)
+    }
+
     func testRetriedQuitRefreshesOpenNamedViewsAndKeepsAlreadyClosedDocuments() throws {
         let file = root.appendingPathComponent("open.xlsx")
         let closed = root.appendingPathComponent("closed.xlsx")

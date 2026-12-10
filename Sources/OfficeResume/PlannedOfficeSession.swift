@@ -14,6 +14,7 @@ struct PlannedHost: Codable {
     var capturedAt: Date?
     var automaticAttemptedLaunch: Date?
     var displayTopology: EditorDisplayTopology?
+    var carriedEditorGenerations: Set<UUID>?
 
     func positioned(using history: History?, on topology: EditorDisplayTopology?) -> Self {
         guard let displayTopology, let topology, displayTopology != topology,
@@ -366,9 +367,8 @@ private func prepareHost(_ app: Office, process: NSRunningApplication, previous:
     let adapter = OfficeHostAdapter.forApp(app)
     // Preserve the only copy of pending work, even after a manual relaunch.
     let stagedURL = preparingFile(app, in: root)
-    if app != .outlook, var old = previous, old.quitIncomplete != true || old.matches(process) {
+    if app != .outlook, var old = previous, old.matches(process) {
         old.quitIncomplete = nil
-        guard old.matches(process) else { throw Failure("Resume the saved session first.") }
         old.refreshEditorViews(try windows(process).map(recordEditorWindow), captureDirectory: old.directory(app, in: root))
         try await adapter.prepareExisting(old.directory(app, in: root))
         return .finished(old)
@@ -380,7 +380,7 @@ private func prepareHost(_ app: Office, process: NSRunningApplication, previous:
         if FileManager.default.fileExists(atPath: stagedURL.path) {
             staged = try JSONDecoder().decode(PlannedHost.self, from: Data(contentsOf: stagedURL))
         } else { staged = nil }
-        let entry: PlannedHost
+        var entry: PlannedHost
         if var staged, staged.matches(process) {
             staged.quitIncomplete = nil
             if app != .outlook {
@@ -389,16 +389,36 @@ private func prepareHost(_ app: Office, process: NSRunningApplication, previous:
             }
             entry = staged
         } else {
-            if let staged, staged.quitIncomplete != true, FileManager.default.fileExists(atPath: preparedInventory(staged, app: app, in: root).path) {
+            let interrupted = staged.flatMap {
+                FileManager.default.fileExists(atPath: preparedInventory($0, app: app, in: root).path) ? $0 : nil
+            }
+            if app == .outlook, let interrupted, interrupted.quitIncomplete != true {
                 throw Failure("Resume the interrupted session first.")
             }
+            let live = try windows(process).map(recordEditorWindow)
             entry = PlannedHost(generation: generation, launch: launch, pid: process.processIdentifier,
-                                windows: try windows(process).map(recordEditorWindow), resumedLaunch: nil,
-                                recoverWhenOpened: true)
+                                windows: live, resumedLaunch: nil, recoverWhenOpened: true)
+            let folder = try profileDestination(entry.directory(app, in: root).path)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            if app != .outlook, previous != nil || interrupted != nil {
+                try carryEditorCheckpoint(app, from: previous, staged: interrupted, into: entry, root: root)
+                var capturedFiles = Set(live.compactMap { $0.file.map(namedLayoutURL) })
+                var generations: Set<UUID> = []
+                for prior in [interrupted, previous].compactMap({ $0 }) {
+                    generations.insert(prior.generation)
+                    generations.formUnion(prior.carriedEditorGenerations ?? [])
+                    let missing = prior.windows.filter { window in
+                        window.file.map { !capturedFiles.contains(namedLayoutURL($0)) } == true
+                    }
+                    entry.windows.append(contentsOf: missing)
+                    capturedFiles.formUnion(missing.compactMap { $0.file.map(namedLayoutURL) })
+                }
+                entry.carriedEditorGenerations = generations
+            }
             try persist(JSONEncoder().encode(entry), to: stagedURL)
         }
-        let folder = entry.directory(app, in: root)
-        _ = try profileDestination(folder.path)
+        let folder = try profileDestination(entry.directory(app, in: root).path)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let history = currentMonitoredHistory(for: app, launch: launch, in: monitorDirectory)
@@ -589,6 +609,13 @@ struct ResumeLayoutIssue: LocalizedError {
     var errorDescription: String? { ([details] + otherErrors).joined(separator: "\n") }
 }
 
+func checkpointForResume(_ current: PlannedHost, _ staged: PlannedHost) -> PlannedHost {
+    if staged.carriedEditorGenerations?.contains(current.generation) == true || current.resumedLaunch != nil {
+        return staged
+    }
+    return current
+}
+
 func resumePlannedOffice(root: URL = plannedSessionRoot,
                          authorize customAuthorization: ((Office) async throws -> Void)? = nil,
                          supportLog: SupportLog? = nil) async throws -> String {
@@ -597,7 +624,7 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
     defer { withExtendedLifetime(lock) {} }
     let interrupted = try interruptedHosts(in: root)
     var saved = try PlannedSession.read(root) ?? PlannedSession(version: 1, hosts: [:])
-    saved.hosts.merge(interrupted) { current, staged in current.resumedLaunch == nil ? current : staged }
+    saved.hosts.merge(interrupted, uniquingKeysWith: checkpointForResume)
     let monitorDirectory = root.deletingLastPathComponent().appendingPathComponent("Monitor", isDirectory: true)
     let monitored = Dictionary(uniqueKeysWithValues: Office.allCases.compactMap { app in
         savedMonitoredHistory(app, in: monitorDirectory).map { (app, $0) }
