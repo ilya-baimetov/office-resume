@@ -300,7 +300,9 @@ def main():
     if args.build and (args.verify_live or args.prepare_live or args.check_tests or args.check_d1 or args.migrate_d1
                        or args.artifacts.resolve() != ROOT / ".build/distribution/release"):
         parser.error("--build uses the default output directory and cannot run a check-only mode")
-    if args.check_tests or (args.deploy and not args.build):
+    if args.reuse_live:
+        run("npm", "test", "--prefix", "Website")
+    elif args.check_tests or (args.deploy and not args.build):
         check_release_tests()
     if args.check_tests:
         return

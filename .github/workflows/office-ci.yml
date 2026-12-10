@@ -11,7 +11,7 @@ permissions:
 jobs:
   verify:
     name: Office Resume checks
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -22,7 +22,8 @@ jobs:
             Website/package-lock.json
             Website/backoffice/package-lock.json
       - run: python3 -m unittest discover -s .github/scripts
-      - run: python3 scripts/publish-release.py --check-tests
+      - run: npm ci --prefix Website
+      - run: npm test --prefix Website
       - run: npm ci --prefix Website/backoffice
       - run: npm test --prefix Website/backoffice
       - run: npm run build --prefix Website
