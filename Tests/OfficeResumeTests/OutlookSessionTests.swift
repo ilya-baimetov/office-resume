@@ -68,6 +68,18 @@ final class OutlookSessionTests: XCTestCase {
         XCTAssertEqual(js.evaluateScript("requested")?.toInt32(), 1)
     }
 
+    func testDuplicateDraftsFoldersUseOnlyAUniquelySafeWindow() throws {
+        for candidates in [[1, 2], [2, 1]] {
+            XCTAssertEqual(try uniqueOutlookDraftFolder(candidates) { $0 == 2 }, 2)
+            XCTAssertThrowsError(try uniqueOutlookDraftFolder(candidates) { _ in true })
+            XCTAssertThrowsError(try uniqueOutlookDraftFolder(candidates) { _ in false })
+        }
+        XCTAssertEqual(try uniqueOutlookDraftFolder([1]) { _ in
+            XCTFail("The single folder's safety is checked before use")
+            return false
+        }, 1)
+    }
+
     func testDuplicateDraftsRequireAnExactAndUniquePreview() throws {
         let expected = "Current body"
         let other = "Different body"

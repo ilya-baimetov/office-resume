@@ -148,15 +148,22 @@ private func axLabel(_ element: AXUIElement, equals label: String) -> Bool {
 }
 
 private func waitForOutlook<T>(_ seconds: Double = 5, _ failure: String = "Outlook did not confirm the requested window or draft.",
-                               window: AXUIElement? = nil, _ read: () throws -> T?) throws -> T {
+                               window: AXUIElement? = nil, dispatch: (() throws -> Void)? = nil,
+                               _ read: () throws -> T?) throws -> T {
     try Task.checkCancellation()
-    if let value = try read() { return value }
+    if dispatch == nil, let value = try read() { return value }
     let process = try requireOutlook()
     let app = AXUIElementCreateApplication(process.processIdentifier)
     var subscriptions = [(app, kAXWindowCreatedNotification), (app, kAXFocusedUIElementChangedNotification),
                          (window ?? app, kAXLayoutChangedNotification)]
     if let window { subscriptions.append((window, kAXSelectedChildrenChangedNotification)) }
     let changes = OutlookFolderChanges(process: process, subscriptions: subscriptions)
+    if let dispatch {
+        // Subscribe before the command so its first window event can wake this wait.
+        try dispatch()
+        try Task.checkCancellation()
+        if let value = try read() { return value }
+    }
     let deadline = ProcessInfo.processInfo.systemUptime + seconds
     while ProcessInfo.processInfo.systemUptime < deadline, changes.wait(until: deadline) {
         try Task.checkCancellation()
@@ -580,6 +587,13 @@ func dispatchOutlookCommand(resolve: () throws -> (() throws -> Void),
     try action()
 }
 
+private func requireOutlookCommandFocus(_ window: AXUIElement, process: NSRunningApplication) throws {
+    try Task.checkCancellation()
+    let app = AXUIElementCreateApplication(process.processIdentifier)
+    guard process.isActive, axElement(app, kAXFocusedWindowAttribute) == window,
+          axList(window, "AXSheets").isEmpty else { throw Failure("Outlook focus changed before the command.") }
+}
+
 private func sendOutlookCommand(_ char: Character, fallbackKey: CGKeyCode, window: AXUIElement, process: NSRunningApplication,
                                 checkSelection: () throws -> Void = {}, beforeDispatch: () -> Void = {}) throws {
     try focusOutlookWindow(window, process: process)
@@ -603,10 +617,7 @@ private func sendOutlookCommand(_ char: Character, fallbackKey: CGKeyCode, windo
             }
         }
     } confirm: {
-        try Task.checkCancellation()
-        let app = AXUIElementCreateApplication(process.processIdentifier)
-        guard process.isActive, axElement(app, kAXFocusedWindowAttribute) == window,
-              axList(window, "AXSheets").isEmpty else { throw Failure("Outlook focus changed before the command.") }
+        try requireOutlookCommandFocus(window, process: process)
         try checkSelection()
     } beforeDispatch: {
         beforeDispatch()
@@ -741,15 +752,20 @@ private final class OutlookFolderChanges {
 
     // If Outlook omits the notification, the caller takes one final reading at the deadline.
     func wait(until deadline: TimeInterval) -> Bool {
-        changed = false
-        let remaining = deadline - ProcessInfo.processInfo.systemUptime
-        guard remaining > 0 else { return false }
-        guard observer != nil else {
-            Thread.sleep(forTimeInterval: remaining)
-            return false
+        while !changed {
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { return false }
+            guard observer != nil else {
+                Thread.sleep(forTimeInterval: remaining)
+                return false
+            }
+            // Another observer on this thread can wake the shared run loop.
+            // Keep waiting for this observer's own notification or the deadline.
+            guard CFRunLoopRunInMode(mode, remaining, true) == .handledSource else { break }
         }
-        _ = CFRunLoopRunInMode(mode, remaining, true)
-        return changed
+        let receivedChange = changed
+        changed = false
+        return receivedChange
     }
 }
 
@@ -882,6 +898,14 @@ struct OutlookFolderSelection {
     }
 }
 
+func uniqueOutlookDraftFolder<Row>(_ candidates: [Row], canInspect: (Row) throws -> Bool) throws -> Row {
+    if let only = candidates.only { return only }
+    guard let row = try candidates.filter(canInspect).only else {
+        throw Failure("Outlook could not identify a unique Drafts folder for the original account.")
+    }
+    return row
+}
+
 // Private to a single prepare, validate or resume phase. Message rows and
 // compose data are always read live. Outlook can replace outlines on navigation.
 private final class DraftNavigation {
@@ -932,10 +956,13 @@ private final class DraftNavigation {
                 candidates.append((outline.window, row))
             }
         }
-        guard let found = candidates.only else {
-            throw Failure("Outlook could not identify a unique Drafts folder for the original account.")
+        // Two mail windows can expose the same account and folder. Only use a
+        // uniquely safe window, and reassess it on every ambiguous lookup.
+        let found = try uniqueOutlookDraftFolder(candidates) { candidate in
+            try Task.checkCancellation()
+            return (try? checkMailSurface(candidate.window)) != nil
         }
-        folders[account] = found
+        if candidates.count == 1 { folders[account] = found }
         return found
     }
 
@@ -998,6 +1025,40 @@ private struct OutlookDraftRow {
             throw Failure("The selected Outlook draft changed during verification.")
         }
     }
+}
+
+private func openSelectedOutlookDraft(_ match: OutlookDraftRow, process: NSRunningApplication,
+                                      beforeDispatch: () -> Void) throws {
+    try focusOutlookWindow(match.window, process: process)
+    func confirmSelection() throws {
+        try requireOutlookCommandFocus(match.window, process: process)
+        try match.requireSelected()
+    }
+    try confirmSelection()
+
+    // New Outlook can ignore synthetic Command-O. The Drafts table exposes
+    // its own Open command, with a selector independent of the menu language.
+    guard AXUIElementPerformAction(match.table, kAXShowMenuAction as CFString) == .success else {
+        try sendOutlookCommand("o", fallbackKey: 31, window: match.window, process: process,
+                               checkSelection: match.requireSelected, beforeDispatch: beforeDispatch)
+        return
+    }
+    let menus = axList(match.table).filter { attribute($0, kAXRoleAttribute) as? String == kAXMenuRole }
+    guard let menu = menus.only else { throw Failure("Outlook did not expose the selected draft’s menu.") }
+    var opened = false
+    defer {
+        if !opened { _ = AXUIElementPerformAction(menu, kAXCancelAction as CFString) }
+    }
+    let actions = axList(menu).filter { attribute($0, kAXIdentifierAttribute) as? String == "open:" }
+    guard let action = actions.only, attribute(action, kAXEnabledAttribute) as? Bool == true else {
+        throw Failure("Outlook did not expose a unique Open action for the selected draft.")
+    }
+    try confirmSelection()
+    beforeDispatch()
+    guard AXUIElementPerformAction(action, kAXPressAction as CFString) == .success else {
+        throw Failure("Outlook did not confirm opening the selected draft.")
+    }
+    opened = true
 }
 
 private func draftRows(account: String, subject: String, navigation: DraftNavigation, entry: OutlookEntry) throws -> [OutlookDraftRow] {
@@ -1400,17 +1461,14 @@ private func restoreNativeDraft(_ entry: OutlookEntry, _ process: NSRunningAppli
     guard entry["attachmentOwnership"] as? String != "unknown" else { throw Failure("Outlook attachment ownership is ambiguous.") }
     guard entry["verifiedInDrafts"] as? Bool != true || entry["accountLabel"] as? String == from,
           let title = entry["title"] as? String else { throw Failure("The draft recovery identity is incomplete.") }
-    func candidates() throws -> [AXUIElement] {
-        try windows(process).filter { view in
-            if entry["inline"] as? Bool == true {
-                guard let fields = composeText(in: view) else { return false }
-                return sameCompose(entry, fields)
-            }
-            return attribute(view, kAXTitleAttribute) as? String == title
+    let baseline = try windows(process)
+    let live = baseline.filter { view in
+        if entry["inline"] as? Bool == true {
+            return composeText(in: view).map { sameCompose(entry, $0) } == true
         }
+        return attribute(view, kAXTitleAttribute) as? String == title
     }
     guard let launch = process.launchDate else { throw Failure("Outlook has no current launch identity.") }
-    let live = try candidates()
     var existing: [AXUIElement] = []
     for view in live {
         guard let fields = composeText(in: view) else {
@@ -1428,12 +1486,13 @@ private func restoreNativeDraft(_ entry: OutlookEntry, _ process: NSRunningAppli
     guard existing.count <= 1 else { throw Failure("Outlook could not identify one compose window in this launch.") }
     // A user can open an unrelated compose window before Resume. Its title and
     // contents alone do not establish a unique match in the account's Drafts.
-    return try reopenMailboxDraft(entry, navigation: navigation, existing: existing.only, launch: launch,
-                                  metrics: metrics, didRequestOpen: &didRequestOpen)
+    return try reopenMailboxDraft(entry, navigation: navigation, existing: existing.only, baseline: Set(baseline),
+                                  launch: launch, metrics: metrics, didRequestOpen: &didRequestOpen)
 }
 
-private func reopenMailboxDraft(_ entry: OutlookEntry, navigation: DraftNavigation, existing: AXUIElement?, launch: Date,
-                                metrics: RecoveryMetrics?, didRequestOpen: inout Bool) throws -> LiveWindow {
+private func reopenMailboxDraft(_ entry: OutlookEntry, navigation: DraftNavigation, existing: AXUIElement?,
+                                baseline: Set<AXUIElement>, launch: Date, metrics: RecoveryMetrics?,
+                                didRequestOpen: inout Bool) throws -> LiveWindow {
     let process = navigation.process
     let match: OutlookDraftRow
     do {
@@ -1441,35 +1500,53 @@ private func reopenMailboxDraft(_ entry: OutlookEntry, navigation: DraftNavigati
         defer { metrics?.add(\.confirmation, since: started) }
         match = try verifyMailboxBody(entry, navigation: navigation)
     }
-    if existing == nil && !didRequestOpen {
+    let compose: AXUIElement
+    var focusedByPopOut = false
+    if let existing {
+        compose = existing
+    } else if !didRequestOpen, let fields = composeText(in: match.window), sameCompose(entry, fields) {
         let started = ContinuousClock.now
         defer { metrics?.add(\.dispatch, since: started) }
-        if let fields = composeText(in: match.window), sameCompose(entry, fields) {
-            _ = try popOutDraft(in: match.window, process: process) {
-                try match.requireSelected()
-                didRequestOpen = true
-            }
-        } else {
-            // Command-O acts on the selection after the main window gains focus.
-            try sendOutlookCommand("o", fallbackKey: 31, window: match.window, process: process, checkSelection: match.requireSelected,
-                                   beforeDispatch: { didRequestOpen = true })
+        compose = try popOutDraft(in: match.window, process: process) {
+            try match.requireSelected()
+            didRequestOpen = true
         }
-    }
-    let confirmationStarted = ContinuousClock.now
-    let compose: AXUIElement
-    let identity: LiveWindow
-    do {
+        focusedByPopOut = true
+    } else {
+        var confirmationStarted = ContinuousClock.now
         defer { metrics?.add(\.confirmation, since: confirmationStarted) }
-        compose = try waitForOutlook(6, "Outlook could not identify the reopened compose window.") {
+        // An earlier attempt may have dispatched the Open before losing its reply.
+        let needsOpen = !didRequestOpen
+        var requestedOpen = didRequestOpen
+        defer { didRequestOpen = requestedOpen }
+        let open: (() throws -> Void)? = needsOpen ? {
+            let dispatchStarted = ContinuousClock.now
+            defer {
+                metrics?.add(\.dispatch, since: dispatchStarted)
+                confirmationStarted = .now
+            }
+            try openSelectedOutlookDraft(match, process: process) { requestedOpen = true }
+        } : nil
+        compose = try waitForOutlook(9, "Outlook could not identify the reopened compose window.", dispatch: open) {
             let candidates = try windows(process).filter { view in
+                if needsOpen && baseline.contains(view) { return false }
                 if entry["inline"] as? Bool != true,
                    attribute(view, kAXTitleAttribute) as? String != entry["title"] as? String { return false }
-                return composeText(in: view).map { sameCompose(entry, $0) } == true
+                return true
             }
-            guard let view = candidates.only, try hasComposeSubject(view, subject: entry["subject"] as? String) else { return nil }
-            return view
+            // WebKit may not expose the body until its compose window has focus.
+            // On a retry only accept a fully matching window if we lack its pre-open inventory.
+            return try candidates.filter { view in
+                if needsOpen { return try hasComposeSubject(view, subject: entry["subject"] as? String) }
+                return composeText(in: view).map { sameCompose(entry, $0) } == true
+            }.only
         }
-        try focusOutlookWindow(compose, process: process)
+    }
+    let identity: LiveWindow
+    do {
+        let started = ContinuousClock.now
+        defer { metrics?.add(\.confirmation, since: started) }
+        if !focusedByPopOut { try focusOutlookWindow(compose, process: process) }
         let _: Bool = try waitForOutlook(6, "Outlook could not verify the reopened editable draft.", window: compose) {
             guard let fields = composeText(in: compose), sameCompose(entry, fields) else { return nil }
             return true
