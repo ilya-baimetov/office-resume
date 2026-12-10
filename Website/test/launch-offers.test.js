@@ -9,7 +9,7 @@ const script = readFileSync(new URL("../site/launch-offers.js", import.meta.url)
 function createHarness(fetchImpl, elements = {}) {
   const annualBadge = { textContent: "Save 44%", hidden: true };
   const pricingEyebrow = { textContent: "§04 / Pricing" };
-  const heroCTA = { textContent: "See pricing — $19.99/year" };
+  const heroCTA = { textContent: "See pricing ($19.99/year)" };
   const cards = ["monthly", "yearly", "lifetime"].map((plan) => {
     const launch = { hidden: true };
     const standard = { hidden: false };
@@ -82,7 +82,7 @@ function createHarness(fetchImpl, elements = {}) {
 }
 
 test("index.html defaults fail closed and launch-offers.js wires all dynamic hooks", async () => {
-  assert.match(html, /data-hero-pricing-cta>See pricing — \$19\.99\/year</);
+  assert.match(html, /data-hero-pricing-cta>See pricing \(\$19\.99\/year\)</);
   assert.match(html, /data-pricing-eyebrow>§04 \/ Pricing</);
   assert.match(html, /data-annual-badge hidden>Save 44%</);
 
@@ -107,8 +107,8 @@ test("index.html defaults fail closed and launch-offers.js wires all dynamic hoo
   await h.triggerPageshow();
   assert.equal(h.annualBadge.hidden, false);
   assert.equal(h.annualBadge.textContent, "50% off yr 1");
-  assert.equal(h.pricingEyebrow.textContent, "§04 / Launch Pricing");
-  assert.equal(h.heroCTA.textContent, "See launch pricing — from $0.99/mo");
+  assert.equal(h.pricingEyebrow.textContent, "§04 / Launch pricing");
+  assert.equal(h.heroCTA.textContent, "See launch pricing (from $0.99/mo)");
   assert.equal(h.cards.monthly.launch.hidden, false);
   assert.equal(h.cards.yearly.status.textContent, "1 of 100 launch discounts left");
   assert.equal(h.cards.lifetime.status.textContent, "100 of 100 launch discounts left");
@@ -118,8 +118,8 @@ test("index.html defaults fail closed and launch-offers.js wires all dynamic hoo
   await h.triggerVisibility();
   assert.equal(h.annualBadge.hidden, false);
   assert.equal(h.annualBadge.textContent, "50% off yr 1");
-  assert.equal(h.pricingEyebrow.textContent, "§04 / Launch Pricing");
-  assert.equal(h.heroCTA.textContent, "See launch pricing — from $9.99/yr");
+  assert.equal(h.pricingEyebrow.textContent, "§04 / Launch pricing");
+  assert.equal(h.heroCTA.textContent, "See launch pricing (from $9.99/yr)");
   assert.equal(h.cards.monthly.launch.hidden, true);
   assert.equal(h.cards.monthly.status.textContent, "Launch discount sold out");
 
@@ -127,8 +127,8 @@ test("index.html defaults fail closed and launch-offers.js wires all dynamic hoo
   mode = "lifetime-only";
   await h.triggerVisibility();
   assert.equal(h.annualBadge.textContent, "Save 44%");
-  assert.equal(h.pricingEyebrow.textContent, "§04 / Launch Pricing");
-  assert.equal(h.heroCTA.textContent, "See launch pricing — from $19.99");
+  assert.equal(h.pricingEyebrow.textContent, "§04 / Launch pricing");
+  assert.equal(h.heroCTA.textContent, "See launch pricing (from $19.99)");
 
   assert.equal(h.annualBadge.hidden, false);
 
@@ -137,7 +137,7 @@ test("index.html defaults fail closed and launch-offers.js wires all dynamic hoo
   await h.triggerVisibility();
   assert.equal(h.annualBadge.textContent, "Save 44%");
   assert.equal(h.pricingEyebrow.textContent, "§04 / Pricing");
-  assert.equal(h.heroCTA.textContent, "See pricing — $19.99/year");
+  assert.equal(h.heroCTA.textContent, "See pricing ($19.99/year)");
 
   // 5. Re-enable launch offers, then fail refresh: badge, eyebrow, and CTA must reset cleanly
   mode = "all";
@@ -148,7 +148,7 @@ test("index.html defaults fail closed and launch-offers.js wires all dynamic hoo
   await h.triggerVisibility();
   assert.equal(h.annualBadge.hidden, true);
   assert.equal(h.pricingEyebrow.textContent, "§04 / Pricing");
-  assert.equal(h.heroCTA.textContent, "See pricing — $19.99/year");
+  assert.equal(h.heroCTA.textContent, "See pricing ($19.99/year)");
   assert.equal(h.cards.yearly.launch.hidden, true);
   assert.equal(h.cards.yearly.standard.hidden, false);
 });
@@ -170,7 +170,7 @@ test("offer refreshes coalesce while loading and wait for the cache window", asy
   assert.equal(resolvers.length, 2);
   resolvers[1](Response.json({ offers: { monthly: { remaining: 0 }, yearly: { remaining: 0 }, lifetime: { remaining: 0 } } }));
   await next;
-  assert.equal(h.heroCTA.textContent, "See pricing — $19.99/year");
+  assert.equal(h.heroCTA.textContent, "See pricing ($19.99/year)");
 });
 
 test("annual savings compare available prices and impossible counts stay unknown", async () => {
@@ -181,7 +181,7 @@ test("annual savings compare available prices and impossible counts stay unknown
 
   await h.triggerPageshow();
   assert.equal(h.annualBadge.hidden, true);
-  assert.equal(h.heroCTA.textContent, "See launch pricing — from $0.99/mo");
+  assert.equal(h.heroCTA.textContent, "See launch pricing (from $0.99/mo)");
 
   monthly = 0;
   await h.triggerVisibility();

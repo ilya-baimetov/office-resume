@@ -14,14 +14,15 @@ const INLINE_CSS = `
     --c-bg-soft: #f7f7f6;
     --c-bg-mute: #efeeec;
     --c-ink: #0a0a0a;
-    --c-ink-2: #1a1a1a;
-    --c-ink-3: #383838;
-    --c-ink-4: #555555;
-    --c-ink-5: #666666;
-    --c-line: #e4e2dd;
-    --c-line-2: #cfccc4;
+    --c-ink-2: #2a2a2a;
+    --c-ink-3: #3a3a3a;
+    --c-ink-4: #5a5a5a;
+    --c-ink-5: #707070;
+    --c-line: #e6e4e0;
+    --c-line-2: #d6d3cd;
     --c-red: #e84057;
-    --c-red-deep: #b92e47;
+    --c-red-deep: #c43a50;
+    --c-red-text: #9b1f38;
     --c-red-soft: #fbe6ea;
     --c-red-tint: rgba(232, 64, 87, 0.08);
     --f-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -73,7 +74,7 @@ const INLINE_CSS = `
     letter-spacing: 0.08em;
     text-transform: uppercase;
     padding: 2px 6px;
-    border-radius: 4px;
+    border-radius: 2px;
     background: var(--c-bg-mute);
     color: var(--c-ink-4);
     border: 1px solid var(--c-line);
@@ -99,9 +100,9 @@ const INLINE_CSS = `
     background: var(--c-bg);
     border: 1.5px solid var(--c-ink);
     border-top: 4px solid var(--c-red);
-    border-radius: 14px;
+    border-radius: 6px;
     padding: 32px 28px;
-    box-shadow: 0 2px 10px rgba(10, 10, 10, 0.05), 0 18px 44px rgba(10, 10, 10, 0.07);
+    box-shadow: 0 1px 2px rgba(10, 10, 10, 0.05), 0 6px 18px rgba(10, 10, 10, 0.08);
   }
   .shell.is-wide { max-width: 980px; }
   .eyebrow {
@@ -113,7 +114,7 @@ const INLINE_CSS = `
     font-weight: 700;
     letter-spacing: 0.12em;
     text-transform: uppercase;
-    color: var(--c-red-deep);
+    color: var(--c-red-text);
     margin-bottom: 12px;
   }
   .eyebrow::before { content: ""; width: 16px; height: 2px; background: var(--c-red); }
@@ -133,7 +134,7 @@ const INLINE_CSS = `
     border-left: 3px solid var(--c-red);
     color: var(--c-ink);
     padding: 12px 14px;
-    border-radius: 8px;
+    border-radius: 3px;
     font-size: 0.9rem;
     margin-block: 16px;
   }
@@ -145,7 +146,7 @@ const INLINE_CSS = `
     justify-content: center;
     min-block-size: 46px;
     padding: 12px 20px;
-    border-radius: 9px;
+    border-radius: 3px;
     font-family: var(--f-sans);
     font-size: 0.94rem;
     font-weight: 600;
@@ -173,7 +174,7 @@ const INLINE_CSS = `
     gap: 12px;
     background: var(--c-bg-soft);
     border: 1px solid var(--c-line-2);
-    border-radius: 12px;
+    border-radius: 6px;
     padding: 20px;
   }
   .plan-form.is-featured {
@@ -195,13 +196,13 @@ const INLINE_CSS = `
     letter-spacing: 0.06em;
     text-transform: uppercase;
     padding: 3px 7px;
-    border-radius: 5px;
+    border-radius: 2px;
     background: var(--c-red-tint);
-    color: var(--c-red-deep);
+    color: var(--c-red-text);
   }
   .plan-price-wrap { padding-bottom: 12px; border-bottom: 1px solid var(--c-line); }
   .price { font-size: 1.45rem; font-weight: 800; letter-spacing: -0.03em; color: var(--c-ink); line-height: 1.2; }
-  .price.is-intro { color: var(--c-red-deep); }
+  .price.is-intro { color: var(--c-red-text); }
   .price-was {
     display: inline-block;
     margin-top: 4px;
@@ -215,11 +216,11 @@ const INLINE_CSS = `
     font-family: var(--f-mono);
     font-size: 0.72rem;
     font-weight: 600;
-    color: var(--c-red-deep);
+    color: var(--c-red-text);
     background: var(--c-red-tint);
     border: 1px solid var(--c-red-soft);
     padding: 6px 9px;
-    border-radius: 6px;
+    border-radius: 3px;
   }
   .shell-footer {
     margin-top: 24px;
@@ -235,7 +236,7 @@ const INLINE_CSS = `
     color: var(--c-ink-5);
   }
   .shell-footer a { color: var(--c-ink); font-weight: 600; text-underline-offset: 0.18em; }
-  .shell-footer a:hover { color: var(--c-red-deep); }
+  .shell-footer a:hover { color: var(--c-red-text); }
   @media (max-width: 820px) {
     .plans { grid-template-columns: 1fr; }
   }

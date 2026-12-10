@@ -63,19 +63,19 @@ async function loadLaunchOffers() {
 
   const pricingEyebrow = document.querySelector("[data-pricing-eyebrow]");
   if (pricingEyebrow) {
-    pricingEyebrow.textContent = anyLaunch ? "§04 / Launch Pricing" : "§04 / Pricing";
+    pricingEyebrow.textContent = anyLaunch ? "§04 / Launch pricing" : "§04 / Pricing";
   }
 
   const heroCTA = document.querySelector("[data-hero-pricing-cta]");
   if (heroCTA) {
     if (monthly.available) {
-      heroCTA.textContent = "See launch pricing — from $0.99/mo";
+      heroCTA.textContent = "See launch pricing (from $0.99/mo)";
     } else if (annual.available) {
-      heroCTA.textContent = "See launch pricing — from $9.99/yr";
+      heroCTA.textContent = "See launch pricing (from $9.99/yr)";
     } else if (lifetime.available) {
-      heroCTA.textContent = "See launch pricing — from $19.99";
+      heroCTA.textContent = "See launch pricing (from $19.99)";
     } else {
-      heroCTA.textContent = "See pricing — $19.99/year";
+      heroCTA.textContent = "See pricing ($19.99/year)";
     }
   }
 }

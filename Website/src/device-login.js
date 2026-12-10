@@ -152,7 +152,7 @@ export function createDeviceRoutes({ options, devices, canSignIn, helpers }) {
                     eyebrow: "Verify email",
                     heading: "Confirm your sign-in",
                     siteOrigin,
-                    bodyHTML: `<p>Confirm sign-in for the Mac where you requested this link. Your 15-day free trial starts on your first verified sign-in—no card required.</p>
+                    bodyHTML: `<p>Confirm sign-in for the Mac where you requested this link. Your 15-day free trial starts on your first verified sign-in, with no card required.</p>
 <form class="actions" method="post" action="${action}"><input type="hidden" name="code" value="${code}">
 <button type="submit" class="btn btn-primary btn-block">Confirm email</button></form>`,
                     footerHTML: `<span>Links expire after 15 minutes</span><a href="${privacyHref}">Privacy notice</a>`,
