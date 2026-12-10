@@ -1,5 +1,8 @@
 import { accountsPage, billingCheckPage, dashboard, deletionPreviewPage, installationsPage, incidentsPage, incidentPage, loginPage, adminPage } from "./admin-html.js";
-import { incidentText, LOG_MAX_AGE, LOG_RETENTION_AFTER_RESOLUTION } from "./incidents.js";
+import { incidentText } from "./incidents.js";
+import { executeCommands } from "./backoffice/commands.js";
+import { createToken } from "./backoffice/tokens.js";
+import { Problem } from "./backoffice/problems.js";
 import { isDownloadID } from "./downloads.js";
 import { latestSubscription } from "./entitlements.js";
 import { logAdminAction, logFailure } from "./operations.js";
@@ -287,6 +290,46 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, checkBil
         await logAdminAction(db, "admin.sign_out", session.id, session.id, "applied");
         return redirect("/admin", [cookie(SESSION_COOKIE, "", 0)]);
       }
+      if (path === "/admin/tokens" && (method === "GET" || method === "POST")) {
+        let issued;
+        let notice = "";
+        if (method === "POST") {
+          const fields = await parseRequestBody(request);
+          if (fields.action === "create") {
+            const name = typeof fields.name === "string" ? fields.name.trim() : "";
+            const scopes = [fields.read === "on" && "read", fields.write === "on" && "write"].filter(Boolean);
+            if (await db.prepare("SELECT 1 FROM tokens WHERE name = ?").bind(name).first()) notice = "Choose a unique token name.";
+            else {
+              try {
+                issued = await createToken(db, name, scopes, nowMillis());
+                await logAdminAction(db, "tokens.create", session.id, issued.id, "applied");
+              } catch (error) {
+                if (error instanceof Problem) notice = error.details.errors[0].message;
+                else if (/UNIQUE constraint failed: tokens.name/i.test(String(error?.message))) notice = "Choose a unique token name.";
+                else throw error;
+              }
+            }
+          } else if (fields.action === "revoke" && typeof fields.id === "string") {
+            const revoked = await db.prepare("UPDATE tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL RETURNING id")
+              .bind(nowMillis(), fields.id).first();
+            await logAdminAction(db, "tokens.revoke", session.id, revoked?.id ?? null, revoked ? "applied" : "no_change");
+            return redirect("/admin/tokens");
+          }
+        }
+        const { results } = await db.prepare("SELECT id, name, scope_read, scope_write, revoked_at FROM tokens ORDER BY name").all();
+        const rows = results.map(row => `<tr><td>${escapeHTML(row.name)}</td>
+          <td>${[row.scope_read && "Read", row.scope_write && "Write"].filter(Boolean).join(", ")}</td>
+          <td>${row.revoked_at ? "Revoked" : `<form method="post">
+          <input type="hidden" name="id" value="${escapeHTML(row.id)}">
+          <button name="action" value="revoke">Revoke</button></form>`}</td></tr>`).join("");
+        return html(adminPage("Back-office tokens", `<header><h1>Back-office tokens</h1><a href="/admin">Dashboard</a></header>
+          ${notice ? `<p role="status">${escapeHTML(notice)}</p>` : ""}
+          ${issued ? `<p>Copy this token now. It is shown once.</p><p><code>${escapeHTML(issued.secret)}</code></p>` : ""}
+          <form class="actions card" method="post"><label>Name <input name="name" maxlength="80" required></label>
+          <label><input type="checkbox" name="read" checked> Read</label><label><input type="checkbox" name="write"> Write</label>
+          <button name="action" value="create">Create token</button></form>
+          <table><thead><tr><th>Name</th><th>Scopes</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>`));
+      }
       if (path === "/admin/billing-check" && (method === "GET" || method === "POST")) {
         const checks = method === "POST" ? await checkBilling() : null;
         return html(billingCheckPage(checks, escapeHTML), checks?.some(check => !check.ok) ? 503 : 200);
@@ -316,9 +359,9 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, checkBil
           if (fields.confirm !== "yes") {
             return html(adminPage("Confirmation required", '<p><a href="/admin/accounts">Account lookup</a></p>'), 400);
           }
-          const result = await db.prepare("DELETE FROM sessions WHERE kind = 'app' AND account_id = ?").bind(target.id).run();
-          const count = Number(result.meta.changes);
-          await logAdminAction(db, "sessions.revoke_all", session.id, target.id, count ? "applied" : "no_change", { count });
+          await executeCommands({ db, actor: "admin", adminId: session.id, now }, [
+            { type: "sessions.revoke_all", args: { account_id: target.id } },
+          ]);
           notice = "All app sessions for this account were revoked.";
         } else {
           const checkout = fields.checkout;
@@ -345,15 +388,9 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, checkBil
         if (email.length > 254 || !EMAIL.test(email) || (action !== "grant" && action !== "remove")) {
           return redirect("/admin?notice=invalid#complimentary");
         }
-        const result = action === "grant"
-          ? await db.prepare(`INSERT INTO accounts (email, created_at, complimentary_enabled, complimentary_version)
-            VALUES (?, ?, 1, 1) ON CONFLICT(email) DO UPDATE SET
-              complimentary_enabled = 1, complimentary_version = accounts.complimentary_version + 1, notion_grant_retry_at = NULL
-              WHERE accounts.complimentary_enabled = 0 RETURNING id`).bind(email, nowMillis()).first()
-          : await db.prepare(`UPDATE accounts SET complimentary_enabled = 0, complimentary_version = complimentary_version + 1, notion_grant_retry_at = NULL
-            WHERE email = ? AND complimentary_enabled = 1 RETURNING id`).bind(email).first();
-        const target = result ?? await db.prepare("SELECT id FROM accounts WHERE email = ?").bind(email).first();
-        await logAdminAction(db, "complimentary." + action, session.id, target?.id ?? null, result ? "applied" : "no_change");
+        await executeCommands({ db, actor: "admin", adminId: session.id, now: nowMillis() }, [
+          { type: action === "grant" ? "complimentary.grant" : "complimentary.revoke", args: { email } },
+        ]);
         return redirect("/admin?notice=" + action + "#complimentary");
       }
       if (path === "/admin/installations" && (method === "GET" || method === "POST")) {
@@ -371,11 +408,13 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, checkBil
         const detail = `${INCIDENTS_PATH}/${incident.id}`;
         const now = nowMillis();
         if (method === "POST" && incident.action === "resolve") {
-          const resolution = await db.prepare(`UPDATE incidents SET resolved_at = ?1, log_expires_at = MIN(
-            COALESCE(log_expires_at, received_at + ?2), ?3)
-            WHERE id = ?4 AND resolved_at IS NULL`)
-            .bind(now, LOG_MAX_AGE, now + LOG_RETENTION_AFTER_RESOLUTION, incident.id).run();
-          await logAdminAction(db, "incidents.resolve", session.id, incident.id, resolution.meta.changes ? "applied" : "no_change");
+          try {
+            await executeCommands({ db, actor: "admin", adminId: session.id, now }, [
+              { type: "incidents.resolve", args: { id: incident.id } },
+            ]);
+          } catch (error) {
+            if (!(error instanceof Problem) || error.status !== 409) throw error;
+          }
           return redirect(detail);
         }
         if (method === "GET" && incident.action === "log.txt") {

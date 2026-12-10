@@ -25,4 +25,11 @@ The [billing and audit migration](migrations/0004_billing_and_audit.sql) adds tw
 - A draft checkout carries a short-lived token hash. Stripe metadata carries the durable checkout ID. Active reservations and paid introductory purchases count against the launch allocation. The Stripe coupon is checked again when starting an introductory checkout.
 - Stripe payment verification uses the stored currency, amounts, and price ID. A recurring receipt and its initial subscription state commit together. Subscription refreshes remain tied to the Stripe subscription ID when its price changes.
 - Checkout and subscription recovery use retry timestamps on the affected rows. A full lifetime refund or a lost dispute revokes online access and keeps the receipt.
-- D1 stores and enforces access. The Notion Free Users roster accepts explicit administrator grants and removals. The scheduled pull applies those changes to D1 and reconciles the read-only Records views. Only Free Users grant sync markers remain on accounts.
+- D1 stores and enforces access. The Notion Free Users roster accepts explicit administrator grants and removals. The Notion Worker submits commands through the back-office API and reconciles the read-only views from the change feed.
+
+
+## Back-office data
+
+`0006_backoffice.sql` adds `events`, `outbox_state`, `tokens`, `consumers`, `idempotency`, and `guard`. Triggers append changes to events in the same transaction, using the existing record IDs. Related writes also enqueue an account refresh when they affect its projection. The cron removes events older than 30 days and records the purge floor atomically. A cursor behind the floor gets HTTP 410 and restarts at a snapshot.
+
+`tokens` stores a bearer digest and its named scopes. `consumers` keeps a lease and state per token. `idempotency` saves the result of a command list in the same D1 batch as its changes and audit rows. A failed guard leaves all of them unapplied. The guard table has no persistent rows.

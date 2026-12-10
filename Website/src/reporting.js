@@ -1,4 +1,5 @@
-import { readNotionReport, syncNotionGrants } from "./notion.js";
+import { readNotionReport } from "./notion.js";
+import { readCredential } from "./backoffice/tokens.js";
 import { logFailure } from "./operations.js";
 
 export const REPORTING_PATH = "/api/reporting/snapshot";
@@ -7,22 +8,22 @@ const LEASE_MILLIS = 4 * 60_000;
 const VIEW_NAMES = new Set(["users", "downloads", "installs", "incidents", "metrics", "funnel"]);
 const headers = { "Cache-Control": "private, no-store" };
 
-async function authorized(request, expected) {
-  const value = request.headers.get("Authorization");
-  if (!expected || !value?.startsWith("Bearer ")) return false;
-  const encode = new TextEncoder();
-  const [actual, correct] = await Promise.all([value.slice(7), expected].map(async secret =>
-    new Uint8Array(await crypto.subtle.digest("SHA-256", encode.encode(secret)))));
-  return actual.reduce((diff, byte, index) => diff | (byte ^ correct[index]), 0) === 0;
-}
-
 const release = (db, acquiredAt) => db.prepare("DELETE FROM limits WHERE key = ? AND window_started_at = ?")
   .bind(LEASE, acquiredAt).run();
 
 export async function serveReporting(request, env) {
   const db = env.ENTITLEMENTS_DB;
-  if (!db || !env.REPORTING_READ_TOKEN) return new Response(null, { status: 404, headers });
-  if (!await authorized(request, env.REPORTING_READ_TOKEN)) return new Response(null, { status: 401, headers });
+  if (!db) return new Response(null, { status: 404, headers });
+  const auth = await readCredential(request, env);
+  if (!auth?.scope_read) return new Response(null, { status: 401, headers });
+  if (auth.id) {
+    const query = new URL(request.url).searchParams.get("views");
+    const views = new Set((query ?? "metrics,funnel").split(","));
+    if (!["GET", "POST"].includes(request.method)) return new Response(null, { status: 405, headers });
+    if ([...views].some(name => !["metrics", "funnel"].includes(name))) return new Response(null, { status: 400, headers });
+    const report = await readNotionReport(db, Date.now(), env.SITE_ORIGIN ?? "https://officeresume.com", views);
+    return Response.json(report, { headers });
+  }
   const now = Date.now();
   if (request.method === "DELETE") {
     const lease = request.headers.get("Reporting-Lease");
@@ -60,11 +61,7 @@ export async function serveReporting(request, env) {
         .bind(LEASE, now, now + LEASE_MILLIS).first();
       if (!acquired) return new Response(null, { status: 409, headers });
       locked = true;
-      try {
-        if (!views) await syncNotionGrants(env);
-      } catch (error) {
-        logFailure("notion.grants", error);
-      }
+
     }
     const report = await readNotionReport(db, Date.now(), origin, views);
     return Response.json(report, { headers: { ...headers, ...(locked && { "Reporting-Lease": String(now) }) } });

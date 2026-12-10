@@ -87,6 +87,7 @@ export function dashboard(data, escape) {
     <header><div><h1>Office Resume dashboard</h1><p class="muted">${escape(email)}</p></div>
     <div class="actions"><a class="button" href="/admin/accounts">Account lookup</a>
     <a class="button" href="/admin/billing-check">Stripe release check</a>
+    <a class="button" href="/admin/tokens">Back-office tokens</a>
     <a class="button" href="/admin/installations">Version installs</a>
     <a class="button" href="/admin/incidents">Support incidents</a>
     <form method="post" action="/admin/sign-out"><button>Sign out</button></form></div></header>

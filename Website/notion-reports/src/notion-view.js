@@ -1,4 +1,4 @@
-import { notionClient, richText, title, date, plain, updatePage, NotionError, RUN_MILLIS } from "./notion-api.js";
+import { richText, title, date, plain, NotionError } from "./notion-api.js";
 
 const linkedText = (content, url) => ({ rich_text: [{ type: "text", text: { content, link: { url } } }] });
 const METRICS = ["Downloads", "Version installs", "Free users", "Launch discounts", "Last synced"];
@@ -110,111 +110,46 @@ function incidentProperties(row, report) {
   };
 }
 
-const reportTables = [
-  ["users", "REPORTING_USERS", "Email", userProperties],
+export const reportTables = [
+  ["accounts", "REPORTING_USERS", "Email", userProperties],
   ["downloads", "REPORTING_DOWNLOADS", "Download ID", row => ({
     "Download ID": title(row.id), Source: select(row.source === "in_app" ? "In-app update" : "Website"),
     Downloaded: date(row.downloaded_at), Installed: date(row.installed_at), Activated: date(row.activated_at),
     "Verified email": email(row.email),
   })],
-  ["installs", "REPORTING_INSTALLS", "Install ID", row => ({
+  ["installations", "REPORTING_INSTALLS", "Install ID", row => ({
     "Install ID": title(`${row.installation_id}/${row.build}`), "Installation ID": textProperty(row.installation_id),
     Build: number(row.build), "Verified email": email(row.email), Recorded: date(row.recorded_at),
   })],
   ["incidents", "REPORTING_INCIDENTS", "Incident ID", incidentProperties],
 ];
 
-function propertyValue(property, type) {
+export function propertyValue(property, type) {
   const value = property?.[type];
   if (type === "title" || type === "rich_text") {
     return JSON.stringify([plain(value), (value ?? []).map(run => run.text?.link?.url ?? run.href).filter(Boolean)]);
   }
-  if (type === "date") return value?.start ? Date.parse(value.start) : null;
+  // Notion round-trips database dates at minute precision.
+  if (type === "date") return value?.start ? Math.floor(Date.parse(value.start) / 60_000) : null;
   if (type === "select") return value?.name ?? null;
   return value ?? null;
 }
 
-async function reconcileRecords(notion, source, key, rows, format, report) {
-  const existing = new Map();
-  const incoming = new Map();
-  let cursor;
-  do {
-    const listing = await notion("POST", `/data_sources/${source}/query`, {
-      page_size: 100, ...(cursor && { start_cursor: cursor }),
-    });
-    for (const page of listing.results) {
-      if (page.in_trash || page.archived) continue;
-      const id = plain(page.properties?.[key]?.title);
-      if (!id || existing.has(id)) throw new Error("Missing or duplicate Notion record key");
-      existing.set(id, page);
-    }
-    if (listing.has_more && (!listing.next_cursor || listing.next_cursor === cursor)) {
-      throw new Error("Incomplete Notion records listing");
-    }
-    cursor = listing.has_more ? listing.next_cursor : null;
-  } while (cursor);
-
-  for (const row of rows) {
-    const properties = format(row, report);
-    const id = plain(properties[key].title);
-    if (!id || incoming.has(id)) throw new Error("Missing or duplicate reporting record key");
-    incoming.set(id, properties);
+export async function publishComputedViews(notion, env, report) {
+  if (report?.version !== 1 || !report.metrics || !Array.isArray(report.funnel)) {
+    throw new Error("Incomplete computed reporting snapshot");
   }
-
-  for (const [id, properties] of incoming) {
-    const page = existing.get(id);
-    if (!page) {
-      const created = await notion("POST", "/pages", { parent: { type: "data_source_id", data_source_id: source }, properties });
-      await notion("PATCH", `/pages/${created.id}`, { is_locked: true });
-      continue;
-    }
-    const changes = Object.fromEntries(Object.entries(properties).filter(([name, value]) => {
-      const [type] = Object.keys(value);
-      return propertyValue(page.properties?.[name], type) !== propertyValue(value, type);
-    }));
-    if (Object.keys(changes).length || !page.is_locked) await updatePage(notion, page.id, changes, true);
-  }
-
-  for (const [id, page] of existing) {
-    if (incoming.has(id)) continue;
-    if (page.is_locked) await notion("PATCH", `/pages/${page.id}`, { is_locked: false });
-    await notion("PATCH", `/pages/${page.id}`, { in_trash: true });
-  }
-}
-
-/** @param {{fetchImpl?: typeof fetch, views?: string[]}} [options] */
-export async function publishNotionReport(report, env, options = {}) {
-  const { fetchImpl = fetch.bind(globalThis), views } = options;
-  if (!env.REPORTING_NOTION_TOKEN) throw new Error("Notion reporting integration is not configured");
-  const selected = new Set(views ?? [...reportTables.map(([name]) => name), "metrics", "funnel"]);
-  const tables = reportTables.filter(([name]) => selected.has(name));
-  if (report?.version !== 1 || (selected.has("metrics") && !report.metrics) ||
-      (selected.has("funnel") && !Array.isArray(report.funnel)) ||
-      !tables.every(([name]) => Array.isArray(report[name]))) {
-    throw new Error("Incomplete reporting snapshot");
-  }
-  const deadline = AbortSignal.timeout(RUN_MILLIS);
-  const notion = notionClient(env.REPORTING_NOTION_TOKEN, fetchImpl, Date.now, deadline, RUN_MILLIS);
   const failures = [];
-  async function update(name, apply) {
-    try {
-      await apply();
-    } catch (error) {
-      if (deadline.aborted || (error instanceof NotionError && error.retryAt !== null)) throw error;
+  for (const [name, key, publish] of [
+    ["dashboard", "REPORTING_HOME_PAGE", updateDashboard],
+    ["funnel", "REPORTING_FUNNEL_PAGE", (client, page) => updateFunnel(client, page, report.funnel)],
+  ]) {
+    if (!env[key]) continue;
+    try { await publish(notion, env[key], report); }
+    catch (error) {
+      if (error instanceof NotionError && error.retryAt !== null) throw error;
       failures.push(name);
     }
-  }
-  for (const [name, setting, key, format] of tables) {
-    await update(name, () => {
-      if (!env[setting]) throw new Error(`Missing ${setting}`);
-      return reconcileRecords(notion, env[setting], key, report[name], format, report);
-    });
-  }
-  if (selected.has("metrics") && env.REPORTING_HOME_PAGE) {
-    await update("dashboard", () => updateDashboard(notion, env.REPORTING_HOME_PAGE, report));
-  }
-  if (selected.has("funnel") && env.REPORTING_FUNNEL_PAGE) {
-    await update("funnel", () => updateFunnel(notion, env.REPORTING_FUNNEL_PAGE, report.funnel));
   }
   if (failures.length) throw new Error(`Reporting views failed: ${failures.join(", ")}`);
 }
