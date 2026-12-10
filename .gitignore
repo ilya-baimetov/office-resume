@@ -5,3 +5,6 @@ __pycache__/
 /Website/node_modules/
 /Website/site/downloads/Office-Resume.dmg
 /Website/site/updates/
+/Website/dist/
+/Website/backoffice/dist/
+/Website/backoffice/node_modules/

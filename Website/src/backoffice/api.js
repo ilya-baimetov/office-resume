@@ -3,14 +3,14 @@ import { changes } from "./feed.js";
 import { openapi } from "./openapi.js";
 import { invalid, Problem } from "./problems.js";
 import { list, record, recordQuery, tables } from "./records.js";
-import { readCredential } from "./tokens.js";
+import { readAdminSession } from "../admin-session.js";
+import { readSummary } from "../metrics.js";
+import { panelOrigin } from "../panel.js";
 import { logFailure } from "../operations.js";
 
 export const BACKOFFICE_PREFIX = "/backoffice/v1";
-const leaseMillis = 120_000;
 const headers = { "Cache-Control": "no-store" };
 const json = body => Response.json(body, { headers });
-const busy = () => new Problem(409, "lease", "Sync lease is held by another run or has expired");
 
 async function readJson(request, limit = 80_000) {
   const reader = request.body?.getReader();
@@ -40,29 +40,6 @@ async function readJson(request, limit = 80_000) {
   }
 }
 
-async function lease(request, db, auth, now) {
-  if (!auth.id) throw new Problem(403, "scope", "A named read token is required for a sync lease");
-  if (request.method === "POST") {
-    const id = crypto.randomUUID();
-    const expiry = now + leaseMillis;
-    const row = await db.prepare(`INSERT INTO consumers (token_id, lease, lease_expires_at) VALUES (?, ?, ?)
-      ON CONFLICT(token_id) DO UPDATE SET lease = excluded.lease, lease_expires_at = excluded.lease_expires_at
-      WHERE consumers.lease IS NULL OR consumers.lease_expires_at <= ? RETURNING state`)
-      .bind(auth.id, id, expiry, now).first();
-    if (!row) throw busy();
-    return json({ lease: id, expires: new Date(expiry).toISOString(), state: JSON.parse(row.state) });
-  }
-  const body = await readJson(request);
-  if (typeof body.lease !== "string" || body.lease.length > 64 || body.state === null ||
-      typeof body.state !== "object" || Array.isArray(body.state)) throw invalid("body", "Provide the lease and a state object.");
-  const state = JSON.stringify(body.state);
-  if (new TextEncoder().encode(state).length > 64_000) throw invalid("state", "Sync state is too large.");
-  const updated = await db.prepare(`UPDATE consumers SET lease = NULL, lease_expires_at = NULL, state = ?
-    WHERE token_id = ? AND lease = ? AND lease_expires_at > ? RETURNING token_id`).bind(state, auth.id, body.lease, now).first();
-  if (!updated) throw busy();
-  return new Response(null, { status: 204, headers });
-}
-
 export async function serveBackoffice(request, env, clock = Date.now) {
   const db = env.ENTITLEMENTS_DB;
   const url = new URL(request.url);
@@ -74,24 +51,28 @@ export async function serveBackoffice(request, env, clock = Date.now) {
     catch { throw invalid("path", "Invalid URL encoding."); }
     const [path, id] = parts;
     const collection = parts.length === 1;
-    if (collection && path === "openapi.json" && method === "GET") return json(openapi());
-    const known = (collection && ["changes", "lease", "commands"].includes(path)) ||
+    const known = (collection && ["openapi.json", "summary", "session", "changes", "commands"].includes(path)) ||
       (tables.includes(path) && parts.length <= 2 && (collection || id));
-    if (!known) throw new Problem(404, "not-found", "Endpoint not found");
+    if (!known || url.origin !== panelOrigin(env)) throw new Problem(404, "not-found", "Endpoint not found");
     if (!db) throw new Problem(503, "unavailable", "Back office unavailable");
-    const auth = await readCredential(request, env);
-    if (!auth) throw new Problem(401, "authentication", "A valid bearer token is required");
     const now = clock();
+    const admin = await readAdminSession(request, db, now);
+    if (!admin) throw new Problem(401, "authentication", "Admin sign-in required");
+    if (method === "GET" && collection) {
+      if (path === "openapi.json") return json(openapi());
+      if (path === "summary") return json(await readSummary(db, now));
+      if (path === "session") return json({ email: admin.email });
+    }
+    if (!["GET", "HEAD"].includes(method) && request.headers.get("Origin") !== url.origin) {
+      throw new Problem(403, "origin", "Open the back office to perform this action");
+    }
     if (path === "commands" && method === "POST") {
-      if (!auth.scope_write) throw new Problem(403, "scope", "Write permission required");
       const key = request.headers.get("Idempotency-Key");
       if (!key || !/^[!-~]{1,200}$/.test(key)) throw new Problem(400, "idempotency-key", "A valid Idempotency-Key is required");
       const body = await readJson(request);
       if (Object.keys(body).some(field => field !== "commands")) throw invalid("body", "Provide an atomic commands list.");
-      return json(await executeCommands({ db, actor: "notion", now, tokenId: auth.id }, body.commands, key));
+      return json(await executeCommands({ db, actor: "admin", now, adminId: admin.id, sessionHash: admin.tokenHash }, body.commands, key));
     }
-    if (!auth.scope_read) throw new Problem(403, "scope", "Read permission required");
-    if (path === "lease" && ["POST", "DELETE"].includes(method)) return await lease(request, db, auth, now);
     const params = url.searchParams;
     if (method === "GET" && (path === "changes" || tables.includes(path))) {
       const limit = Number(params.get("limit") ?? 100);

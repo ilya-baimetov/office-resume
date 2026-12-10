@@ -1,13 +1,12 @@
 import { accountsPage, billingCheckPage, dashboard, deletionPreviewPage, installationsPage, incidentsPage, incidentPage, loginPage, adminPage } from "./admin-html.js";
 import { incidentText } from "./incidents.js";
 import { executeCommands } from "./backoffice/commands.js";
-import { createToken } from "./backoffice/tokens.js";
+import { readAdminSession, requestCookie, SESSION_COOKIE } from "./admin-session.js";
 import { Problem } from "./backoffice/problems.js";
 import { isDownloadID } from "./downloads.js";
 import { latestSubscription } from "./entitlements.js";
 import { logAdminAction, logFailure } from "./operations.js";
 
-const SESSION_COOKIE = "__Host-office-resume-admin";
 const SIGN_IN_COOKIE = "__Host-office-resume-google";
 const SESSION_SECONDS = 8 * 60 * 60;
 const SIGN_IN_SECONDS = 10 * 60;
@@ -61,11 +60,6 @@ function html(body, status = 200, extra = {}) {
 
 function cookie(name, value, seconds) {
   return `${name}=${value}; Max-Age=${seconds}; Path=/; Secure; HttpOnly; SameSite=Lax`;
-}
-
-function requestCookie(request, name) {
-  return (request.headers.get("Cookie") ?? "").split(";").map(part => part.trim())
-    .find(part => part.startsWith(name + "="))?.slice(name.length + 1) ?? "";
 }
 
 function redirect(url, cookies = []) {
@@ -211,12 +205,7 @@ async function readDeletionPreview(db, id) {
     (SELECT COUNT(*) FROM downloads WHERE account_id = a.id) AS downloads,
     (SELECT COUNT(*) FROM installations WHERE account_id = a.id) AS installations,
     (SELECT COUNT(*) FROM incidents WHERE account_id = a.id) AS incidents,
-    (SELECT COUNT(*) FROM incidents WHERE account_id = a.id AND log_json IS NOT NULL) AS incident_logs,
-    (a.email_verified_at IS NOT NULL OR a.complimentary_version > 0)
-      + (a.complimentary_enabled = 1 OR a.notion_grant_page_id IS NOT NULL)
-      + (SELECT COUNT(*) FROM downloads WHERE account_id = a.id)
-      + (SELECT COUNT(*) FROM installations WHERE account_id = a.id)
-      + (SELECT COUNT(*) FROM incidents WHERE account_id = a.id) AS notion_pages
+    (SELECT COUNT(*) FROM incidents WHERE account_id = a.id AND log_json IS NOT NULL) AS incident_logs
     FROM accounts a WHERE a.id = ?`).bind(id).first();
 }
 
@@ -276,59 +265,15 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, checkBil
       if (method === "GET" && path === "/admin/google") return await signIn(incidentDestination(url.searchParams.get("return")));
       if (method === "GET" && path === GOOGLE_CALLBACK_PATH) return await completeSignIn(request, url);
 
-      const token = requestCookie(request, SESSION_COOKIE);
-      const tokenHash = db && TOKEN.test(token) ? await digest(token) : null;
-      const session = tokenHash && await db.prepare(`SELECT a.id, a.email FROM sessions s JOIN accounts a ON a.id = s.account_id
-        WHERE s.kind = 'admin' AND a.is_admin = 1 AND s.token_hash = ? AND s.expires_at > ?`)
-        .bind(tokenHash, nowMillis()).first();
+      const session = await readAdminSession(request, db, nowMillis(), digest);
 
       if (!session) {
         return html(loginPage("", incidentDestination(path)), method === "GET" && (path === "/admin" || path === "/admin/") ? 200 : 401);
       }
       if (method === "POST" && path === "/admin/sign-out") {
-        await db.prepare("DELETE FROM sessions WHERE kind = 'admin' AND token_hash = ?").bind(tokenHash).run();
+        await db.prepare("DELETE FROM sessions WHERE kind = 'admin' AND token_hash = ?").bind(session.tokenHash).run();
         await logAdminAction(db, "admin.sign_out", session.id, session.id, "applied");
         return redirect("/admin", [cookie(SESSION_COOKIE, "", 0)]);
-      }
-      if (path === "/admin/tokens" && (method === "GET" || method === "POST")) {
-        let issued;
-        let notice = "";
-        if (method === "POST") {
-          const fields = await parseRequestBody(request);
-          if (fields.action === "create") {
-            const name = typeof fields.name === "string" ? fields.name.trim() : "";
-            const scopes = [fields.read === "on" && "read", fields.write === "on" && "write"].filter(Boolean);
-            if (await db.prepare("SELECT 1 FROM tokens WHERE name = ?").bind(name).first()) notice = "Choose a unique token name.";
-            else {
-              try {
-                issued = await createToken(db, name, scopes, nowMillis());
-                await logAdminAction(db, "tokens.create", session.id, issued.id, "applied");
-              } catch (error) {
-                if (error instanceof Problem) notice = error.details.errors[0].message;
-                else if (/UNIQUE constraint failed: tokens.name/i.test(String(error?.message))) notice = "Choose a unique token name.";
-                else throw error;
-              }
-            }
-          } else if (fields.action === "revoke" && typeof fields.id === "string") {
-            const revoked = await db.prepare("UPDATE tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL RETURNING id")
-              .bind(nowMillis(), fields.id).first();
-            await logAdminAction(db, "tokens.revoke", session.id, revoked?.id ?? null, revoked ? "applied" : "no_change");
-            return redirect("/admin/tokens");
-          }
-        }
-        const { results } = await db.prepare("SELECT id, name, scope_read, scope_write, revoked_at FROM tokens ORDER BY name").all();
-        const rows = results.map(row => `<tr><td>${escapeHTML(row.name)}</td>
-          <td>${[row.scope_read && "Read", row.scope_write && "Write"].filter(Boolean).join(", ")}</td>
-          <td>${row.revoked_at ? "Revoked" : `<form method="post">
-          <input type="hidden" name="id" value="${escapeHTML(row.id)}">
-          <button name="action" value="revoke">Revoke</button></form>`}</td></tr>`).join("");
-        return html(adminPage("Back-office tokens", `<header><h1>Back-office tokens</h1><a href="/admin">Dashboard</a></header>
-          ${notice ? `<p role="status">${escapeHTML(notice)}</p>` : ""}
-          ${issued ? `<p>Copy this token now. It is shown once.</p><p><code>${escapeHTML(issued.secret)}</code></p>` : ""}
-          <form class="actions card" method="post"><label>Name <input name="name" maxlength="80" required></label>
-          <label><input type="checkbox" name="read" checked> Read</label><label><input type="checkbox" name="write"> Write</label>
-          <button name="action" value="create">Create token</button></form>
-          <table><thead><tr><th>Name</th><th>Scopes</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>`));
       }
       if (path === "/admin/billing-check" && (method === "GET" || method === "POST")) {
         const checks = method === "POST" ? await checkBilling() : null;

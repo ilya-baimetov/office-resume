@@ -19,14 +19,15 @@ const tableQueries = {
     FROM accounts a LEFT JOIN subscriptions s ON s.stripe_subscription_id = (
       SELECT stripe_subscription_id FROM subscriptions WHERE account_id = a.id AND status IN ('active','trialing')
         AND period_ends_at > ? ORDER BY period_ends_at DESC LIMIT 1)`,
-  checkouts: `SELECT id, account_id, state, plan, intro_applied, created_at, paid_at, updates_until, license_revoked_at
-    FROM checkouts`,
-  subscriptions: `SELECT stripe_subscription_id AS id, account_id, checkout_id, plan, status, period_ends_at FROM subscriptions`,
+  checkouts: `SELECT c.id, c.account_id, a.email, c.state, c.plan, c.intro_applied, c.created_at,
+    c.paid_at, c.updates_until, c.license_revoked_at, c.total_cents FROM checkouts c JOIN accounts a ON a.id = c.account_id`,
+  subscriptions: `SELECT s.stripe_subscription_id AS id, s.account_id, a.email, s.checkout_id, s.plan, s.status, s.period_ends_at
+    FROM subscriptions s JOIN accounts a ON a.id = s.account_id`,
   downloads: `SELECT d.id, d.source, d.downloaded_at, d.installed_at, d.activated_at, a.email
     FROM downloads d LEFT JOIN accounts a ON a.id = d.account_id`,
   installations: `SELECT i.installation_id || '/' || CAST(i.build AS TEXT) AS id, i.installation_id, i.build, i.recorded_at,
     a.email FROM installations i LEFT JOIN accounts a ON a.id = i.account_id`,
-  incidents: `SELECT i.id, i.received_at, a.email, i.app_version, i.build, i.resolved_at, i.log_json IS NOT NULL AS has_log
+  incidents: `SELECT i.id, i.received_at, a.email, i.app_version, i.build, i.resolved_at, i.resolved_at IS NOT NULL AS resolved, i.log_json IS NOT NULL AS has_log
     FROM incidents i LEFT JOIN accounts a ON a.id = i.account_id`,
 };
 

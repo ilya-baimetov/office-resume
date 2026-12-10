@@ -3,29 +3,34 @@ import test from "node:test";
 import { database } from "../test-support/d1.js";
 import { serveBackoffice } from "../src/backoffice/api.js";
 import { lastEvent, purgeEvents, ring } from "../src/backoffice/feed.js";
-import { createToken } from "../src/backoffice/tokens.js";
+import { digest } from "../src/request-limits.js";
+import { servePanel } from "../src/panel.js";
 
-const origin = "https://officeresume.test/backoffice/v1";
-const minute = 60_000;
+const origin = "https://officeresume.test";
+const prefix = "/backoffice/v1";
+const fixtureSession = "c".repeat(64);
 
 async function fixture(t) {
   const { db, sql } = database(t);
   let now = Date.now();
-  const env = { ENTITLEMENTS_DB: db, REPORTING_READ_TOKEN: "legacy" };
-  const { secret } = await createToken(db, "test", ["read", "write"], now);
-  const call = (path, { method = "GET", body, key, token = secret } = {}) =>
-    serveBackoffice(new Request(origin + path, {
-      method, headers: { Authorization: "Bearer " + token, ...(key && { "Idempotency-Key": key }),
+  const env = { ENTITLEMENTS_DB: db, SITE_ORIGIN: origin };
+  sql.prepare("INSERT INTO accounts (id,email,created_at,is_admin) VALUES ('owner','owner@example.test',1,1)").run();
+  const hash = await digest(fixtureSession);
+  sql.prepare("INSERT INTO sessions (token_hash,account_id,kind,created_at,expires_at) VALUES (?,'owner','admin',?,?)")
+    .run(hash, now, now + 120_000);
+  const call = (path, { method = "GET", body, key, cookie = fixtureSession, source = origin, authorization } = {}) =>
+    serveBackoffice(new Request(origin + prefix + path, {
+      method, headers: { Origin: source, ...(cookie && { Cookie: "__Host-office-resume-admin=" + cookie }),
+        ...(authorization && { Authorization: authorization }), ...(key && { "Idempotency-Key": key }),
         ...(body && { "content-type": "application/json" }) },
       ...(body && { body: JSON.stringify(body) }),
     }), env, () => now);
   const command = (key, ...commands) => call("/commands", { method: "POST", key, body: { commands } });
-  return { db, sql, call, command, advance: elapsed => { now += elapsed; } };
+  return { db, sql, env, call, command, advance: elapsed => { now += elapsed; } };
 }
 
 test("a failed expect guard rolls back earlier commands, outbox rows, audit and idempotency", async t => {
   const { sql, command } = await fixture(t);
-  sql.prepare("INSERT INTO accounts (id,email,created_at) VALUES ('owner','owner@example.test',1)").run();
   const head = sql.prepare("SELECT max(id) AS id FROM events").get().id;
   const response = await command("atomic",
     { type: "complimentary.grant", args: { email: "another@example.test" } },
@@ -35,7 +40,7 @@ test("a failed expect guard rolls back earlier commands, outbox rows, audit and 
   assert.equal((await response.json()).current[0].record.complimentary_version, 0);
   assert.equal(sql.prepare("SELECT count(*) AS n FROM accounts").get().n, 1);
   assert.equal(sql.prepare("SELECT max(id) AS id FROM events").get().id, head);
-  assert.equal(sql.prepare("SELECT count(*) AS n FROM idempotency").get().n, 0);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM admin_command_requests").get().n, 0);
   assert.equal(sql.prepare("SELECT count(*) AS n FROM admin_audit_log").get().n, 0);
 });
 
@@ -48,7 +53,7 @@ test("idempotent replay returns the original result and conflicting reuse return
   assert.ok(original.results[0].id);
   assert.deepEqual(await (await command("once", grant)).json(), original);
   assert.equal((await command("once", { ...grant, args: { email: "other@example.test" } })).status, 409);
-  assert.equal(sql.prepare("SELECT count(*) AS n FROM admin_audit_log WHERE actor = 'notion'").get().n, 1);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM admin_audit_log WHERE actor = 'admin'").get().n, 1);
 });
 
 test("feed paginates a snapshot then delivers a composite-id delete and rejects a purged cursor", async t => {
@@ -74,26 +79,36 @@ test("feed paginates a snapshot then delivers a composite-id delete and rejects 
   assert.equal((await call("/changes?tables=installations&since=" + encodeURIComponent(second.next))).status, 410);
 });
 
-test("one consumer holds the lease, an expired holder cannot checkpoint, and legacy credentials only read", async t => {
-  const { call, advance } = await fixture(t);
-  const first = await (await call("/lease", { method: "POST" })).json();
-  assert.equal((await call("/lease", { method: "POST" })).status, 409);
-  advance(2 * minute + 1);
-  const second = await (await call("/lease", { method: "POST" })).json();
-  assert.notEqual(second.lease, first.lease);
-  const release = (lease, state) => call("/lease", { method: "DELETE", body: { lease, state } });
-  assert.equal((await release(first.lease, { cursor: "bad" })).status, 409);
-  assert.equal((await release(second.lease, { cursor: "valid" })).status, 204);
-  assert.equal((await (await call("/lease", { method: "POST" })).json()).state.cursor, "valid");
-  assert.equal((await call("/accounts", { token: "legacy" })).status, 200);
-  assert.equal((await call("/lease", { token: "legacy", method: "POST" })).status, 403);
-  assert.equal((await call("/commands", { token: "legacy", method: "POST", key: "legacy", body: {} })).status, 403);
-  assert.equal((await call("/admin/accounts", { token: "legacy" })).status, 404);
+test("the panel API requires an admin cookie and rejects writes from other origins", async t => {
+  const { sql, call, advance } = await fixture(t);
+  assert.equal((await call("/accounts", { cookie: null })).status, 401);
+  assert.equal((await call("/accounts", { cookie: null, authorization: "Bearer fixture" })).status, 401);
+  const response = await call("/commands", { method: "POST", source: "https://external.test", key: "foreign",
+    body: { commands: [{ type: "complimentary.grant", args: { email: "blocked@example.test" } }] } });
+  assert.equal(response.status, 403);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM accounts").get().n, 1);
+  assert.equal((await call("/summary")).status, 200);
+  assert.equal((await call("/admin/accounts")).status, 404);
+  advance(120_001);
+  assert.equal((await call("/accounts")).status, 401);
+});
+
+test("the panel serves its assets only after admin authentication", async t => {
+  const { env } = await fixture(t);
+  env.ASSETS = { fetch: async () => new Response("<div>Panel</div>", { headers: { "Content-Type": "text/html" } }) };
+  const url = origin + "/backoffice/";
+  const signedOut = await servePanel(new Request(url), env);
+  assert.equal(signedOut.status, 303);
+  assert.equal(signedOut.headers.get("location"), "/admin");
+  const signedIn = await servePanel(new Request(url, { headers: { Cookie: "__Host-office-resume-admin=" + fixtureSession } }), env);
+  assert.equal(signedIn.status, 200);
+  assert.equal(signedIn.headers.get("cache-control"), "private, no-store");
+  assert.match(signedIn.headers.get("content-security-policy"), /frame-ancestors 'none'/);
 });
 
 test("doorbell uses only committed outbox events and coalesces download-only traffic", async t => {
   const { db } = await fixture(t);
-  const env = { ENTITLEMENTS_DB: db, REPORTING_WEBHOOK_URL: "https://notion.example.test/hook", REPORTING_WEBHOOK_TOKEN: "fixture" };
+  const env = { ENTITLEMENTS_DB: db, BACKOFFICE_WEBHOOK_URL: "https://reporting.example.test/hook", BACKOFFICE_WEBHOOK_TOKEN: "fixture" };
   const deliveries = [];
   const fetchImpl = async (url, options) => {
     deliveries.push({ url: url.href, options, event: JSON.parse(options.body) });

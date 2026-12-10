@@ -34,9 +34,8 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
     d1Databases: { ENTITLEMENTS_DB: "worker-smoke" },
     bindings: {
       SITE_ORIGIN: origin,
-      REPORTING_WEBHOOK_URL: destination,
-      REPORTING_WEBHOOK_TOKEN: "mock-notification",
-      REPORTING_READ_TOKEN: "mock-report-read",
+      BACKOFFICE_WEBHOOK_URL: destination,
+      BACKOFFICE_WEBHOOK_TOKEN: "mock-notification",
       RESEND_API_KEY: "mock-resend",
       RESEND_FROM_EMAIL: "sign-in@example.test",
       STRIPE_SECRET_KEY: "sk_test_worker_smoke",
@@ -121,9 +120,8 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   const post = (path, body) => call(path, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   });
-  assert.equal((await call("/api/reporting/snapshot")).status, 401);
-  const reporting = () => call("/api/reporting/snapshot", { headers: { Authorization: "Bearer mock-report-read" } });
-  assert.deepEqual((await (await reporting()).json()).users, []);
+  assert.equal((await call("/backoffice/v1/summary")).status, 401);
+  assert.equal((await call("/backoffice/")).status, 303);
   const verifier = "a".repeat(64);
   const challenge = createHash("sha256").update(verifier).digest("hex");
   assert.equal((await post("/api/auth/device/start", { email, challenge })).status, 202);
@@ -143,7 +141,6 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
     new Promise((_, reject) => AbortSignal.timeout(5000).addEventListener("abort", () => reject(new Error("No reporting webhook")), { once: true })),
   ]);
   assert.ok(event.tables.includes("accounts"));
-  assert.ok((await (await reporting()).json()).users.some(row => row.email === email));
 
   const handoff = await call("/api/billing/entry", auth);
   assert.equal(handoff.status, 200);
@@ -231,7 +228,7 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   await db.prepare("INSERT INTO limits (key, window_started_at, request_count, expires_at) VALUES ('expired-test-limit', 0, 1, 1)").run();
   const changesBeforeCleanup = changes.length;
   const scheduledNotifications = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 202 }));
-  await officeWorker.scheduled(null, { ENTITLEMENTS_DB: db, REPORTING_WEBHOOK_URL: destination, REPORTING_WEBHOOK_TOKEN: "test" });
+  await officeWorker.scheduled(null, { ENTITLEMENTS_DB: db, BACKOFFICE_WEBHOOK_URL: destination, BACKOFFICE_WEBHOOK_TOKEN: "test" });
   // Outbox triggers also capture draft deletion. It is harmless to consumers
   // and the webhook now carries a real checkouts change.
   assert.equal(scheduledNotifications.mock.callCount(), 1);

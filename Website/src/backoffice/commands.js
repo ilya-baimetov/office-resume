@@ -1,4 +1,5 @@
 import { LOG_MAX_AGE, LOG_RETENTION_AFTER_RESOLUTION } from "../incidents.js";
+import { ADMIN_SESSION_SQL } from "../admin-session.js";
 import { digest } from "../request-limits.js";
 import { invalid, Problem } from "./problems.js";
 import { record } from "./records.js";
@@ -119,23 +120,23 @@ function replay(prior, hash) {
   return { results: JSON.parse(prior.response) };
 }
 
-export async function executeCommands({ db, actor, now, tokenId, adminId }, input, key) {
+export async function executeCommands({ db, actor, now, adminId, sessionHash }, input, key) {
   const commands = validate(input);
   const plans = commands.map(command => plan(db, command, now));
-  const hash = tokenId && await digest(JSON.stringify(commands));
-  const existing = () => db.prepare("SELECT request_hash, response FROM idempotency WHERE token_id = ? AND key = ?")
-    .bind(tokenId, key).first();
-  if (tokenId) {
+  const hash = key && await digest(JSON.stringify(commands));
+  const existing = () => db.prepare("SELECT request_hash, response FROM admin_command_requests WHERE account_id = ? AND key = ?")
+    .bind(adminId, key).first();
+  if (key) {
     const prior = await existing();
     if (prior) return replay(prior, hash);
   }
 
   const statements = [];
-  if (tokenId) {
-    statements.push(guardStatement(db, "token", {
-      cond: "EXISTS (SELECT 1 FROM tokens WHERE id = ? AND revoked_at IS NULL AND scope_write = 1)", bindings: [tokenId],
-    }), db.prepare("INSERT INTO idempotency (token_id, key, request_hash, created_at) VALUES (?, ?, ?, ?)")
-      .bind(tokenId, key, hash, now));
+  if (key) {
+    statements.push(guardStatement(db, "admin session", {
+      cond: `EXISTS (SELECT 1 FROM (${ADMIN_SESSION_SQL}) WHERE id = ?)`, bindings: [sessionHash, now, adminId],
+    }), db.prepare("INSERT INTO admin_command_requests (account_id, key, request_hash, created_at) VALUES (?, ?, ?, ?)")
+      .bind(adminId, key, hash, now));
   }
   for (const [index, p] of plans.entries()) {
     if (p.guard) statements.push(guardStatement(db, `commands.${index}`, p.guard));
@@ -150,11 +151,11 @@ export async function executeCommands({ db, actor, now, tokenId, adminId }, inpu
     statements.push(db.prepare(`INSERT INTO admin_audit_log (recorded_at, operation, actor, target, outcome, details_json)
       SELECT ?, ?, ?, (${p.tableLookup}), CASE WHEN changes() > 0 THEN 'applied' ELSE 'no_change' END, ${details}
       RETURNING operation, actor, target, outcome, details_json`).bind(now, p.type, actor, p.value, ...(adminId ? [adminId] : [])));
-    if (tokenId) {
-      statements.push(db.prepare(`UPDATE idempotency SET response = json_insert(response, '$[#]', json((
+    if (key) {
+      statements.push(db.prepare(`UPDATE admin_command_requests SET response = json_insert(response, '$[#]', json((
         SELECT json_object('type', operation, 'ok', json('true'), 'id', target, 'outcome', outcome,
           'details', json(details_json)) FROM admin_audit_log WHERE id = last_insert_rowid())))
-        WHERE token_id = ? AND key = ?`).bind(tokenId, key));
+        WHERE account_id = ? AND key = ?`).bind(adminId, key));
     }
   }
 
@@ -163,13 +164,13 @@ export async function executeCommands({ db, actor, now, tokenId, adminId }, inpu
     results = await db.batch(statements);
   } catch (error) {
     const message = String(error?.message ?? "");
-    if (tokenId && /UNIQUE constraint failed: idempotency/i.test(message)) {
+    if (key && /UNIQUE constraint failed: admin_command_requests/i.test(message)) {
       const prior = await existing();
       if (prior) return replay(prior, hash);
     }
     if (/CHECK constraint failed: (?:command_guard|ok\s*=\s*1)/i.test(message)) {
-      if (tokenId && !await db.prepare("SELECT 1 FROM tokens WHERE id = ? AND revoked_at IS NULL AND scope_write = 1").bind(tokenId).first()) {
-        throw new Problem(403, "scope", "Write permission required");
+      if (key && !await db.prepare(ADMIN_SESSION_SQL).bind(sessionHash, now).first()) {
+        throw new Problem(401, "authentication", "Admin sign-in required");
       }
       throw await conflict(db, plans, now);
     }
