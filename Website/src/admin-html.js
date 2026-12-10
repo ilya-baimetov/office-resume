@@ -58,7 +58,7 @@ export function loginPage(message = "", destination = "/admin") {
   const link = destination === "/admin" ? "/admin/google" : `/admin/google?return=${encodeURIComponent(destination)}`;
   return adminPage("Office Resume dashboard", `
     ${message ? `<p class="notice" role="status">${message}</p>` : ""}
-    <p class="muted">Sign in to the Office Resume dashboard.</p>
+    <p class="muted">Use the Google account authorized for Office Resume administration.</p>
     <a class="button primary" href="${link}">Sign in with Google</a>`);
 }
 
