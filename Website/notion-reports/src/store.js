@@ -106,7 +106,7 @@ export function createNotionStore({ notion, api, env, fingerprint, mode, targetP
     const fingerprints = Object.fromEntries(Object.entries(fields).map(([name, type]) => [name, [type, hash(props, name, type)]]));
     const due = !grant && table === "accounts" && !row.complimentary_enabled
       ? (row.subscription_ends_at > when ? row.subscription_ends_at : row.trial_ends_at > when ? row.trial_ends_at : null) : null;
-    const next = { id, h: fingerprints, seq: (previous.seq ?? 0) + Number(Boolean(options.clear)), due,
+    const next = { v: 2, id, h: fingerprints, seq: (previous.seq ?? 0) + Number(Boolean(options.clear)), due,
       ...(grant && { version: row.complimentary_version, granted: Boolean(row.complimentary_enabled) }),
       ...(table === "incidents" && { seen: { resolved_at: row.resolved_at } }),
       ...(table === "accounts" && { seen: { email: row.email } }) };
@@ -152,9 +152,11 @@ export function createNotionStore({ notion, api, env, fingerprint, mode, targetP
       if (!id) continue;
       const action = page.properties?.[ACTION]?.select?.name;
       if (mode === "button" && action === "revoke_sessions") continue;
-      const changed = Object.entries(meta.h ?? {}).some(([name, [type, expected]]) => pageHash(page, name, type) !== expected) ||
-        (meta.id && content(page, ID) !== meta.id);
-      if (!action && (mode === "button" || !changed && !(meta.due && now() >= meta.due))) continue;
+      const recalibrate = meta.v !== 2;
+      const previousNote = content(page, ERROR);
+      const changed = !recalibrate && (Object.entries(meta.h ?? {}).some(([name, [type, expected]]) =>
+        pageHash(page, name, type) !== expected) || (meta.id && content(page, ID) !== meta.id));
+      if (!action && (mode === "button" || !recalibrate && !changed && !(meta.due && now() >= meta.due))) continue;
       const row = await current(table, id);
       if (!row || table === "accounts" && !accountVisible(row)) {
         await trashPage(table, page);
@@ -163,7 +165,10 @@ export function createNotionStore({ notion, api, env, fingerprint, mode, targetP
       } else if (action === "revoke_sessions" && table === "accounts") {
         operations.push(enqueue(page, table, "sessions.revoke_all", { account_id: id }, meta.seen ?? { email: row.email }, row));
       } else {
-        const note = action ? "This action is unavailable for this record." : changed ? "This field is managed by Office Resume." : undefined;
+        let note;
+        if (action) note = "This action is unavailable for this record.";
+        else if (changed) note = "This field is managed by Office Resume.";
+        else if (recalibrate && previousNote === "This field is managed by Office Resume.") note = "";
         await write(table, row, page, { note, clear: Boolean(action) });
       }
     }

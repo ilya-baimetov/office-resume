@@ -129,7 +129,8 @@ export function propertyValue(property, type) {
   if (type === "title" || type === "rich_text") {
     return JSON.stringify([plain(value), (value ?? []).map(run => run.text?.link?.url ?? run.href).filter(Boolean)]);
   }
-  if (type === "date") return value?.start ? Date.parse(value.start) : null;
+  // Notion round-trips database dates at minute precision.
+  if (type === "date") return value?.start ? Math.floor(Date.parse(value.start) / 60_000) : null;
   if (type === "select") return value?.name ?? null;
   return value ?? null;
 }

@@ -118,6 +118,9 @@ test("a read-only report edit and a trashed existing incident are repaired in pl
   const page = records[0];
   const firstPage = page.id;
   assert.equal(property(page, "ID"), "inc-1");
+  page.properties.Received.date.start = new Date(0).toISOString();
+  await (await makeStore()).pending();
+  assert.equal(property(page, "Sync error"), "");
   page.in_trash = true;
   await (await makeStore()).pending();
   assert.equal(page.in_trash, false);
