@@ -66,13 +66,8 @@ plist=/usr/libexec/PlistBuddy
 "$plist" -c 'Delete :CFBundleURLTypes' "$setup/Contents/Info.plist"
 "$plist" -c 'Delete :NSAppleEventsUsageDescription' "$setup/Contents/Info.plist"
 if [ "$mode" = release ]; then
-    for arch in arm64 x86_64; do
-        swiftc -O -target "$arch-apple-macosx13.0" Sources/OfficeResume/DownloadAttribution.swift Setup/Lifecycle.swift Setup/main.swift -o "$stage/setup-$arch"
-    done
-    lipo -create "$stage/setup-arm64" "$stage/setup-x86_64" -output "$setup/Contents/MacOS/OfficeResumeSetup"
-    for arch in arm64 x86_64; do
-        lipo -verify_arch "$arch" "$setup/Contents/MacOS/OfficeResumeSetup"
-    done
+    swiftc -O -target arm64-apple-macosx13.0 Sources/OfficeResume/DownloadAttribution.swift Setup/Lifecycle.swift Setup/main.swift \
+        -o "$setup/Contents/MacOS/OfficeResumeSetup"
 else
     MACOSX_DEPLOYMENT_TARGET=13.0 swiftc -O Sources/OfficeResume/DownloadAttribution.swift Setup/Lifecycle.swift Setup/main.swift -o "$setup/Contents/MacOS/OfficeResumeSetup"
 fi

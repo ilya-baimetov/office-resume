@@ -22,6 +22,8 @@ item = channel.find("item")
 build = int(metadata["CFBundleVersion"])
 if int(item.findtext(version)) != build:
     raise ValueError("The feed and application build numbers differ")
+if item.findtext(f"{{{sparkle}}}hardwareRequirements") != "arm64":
+    raise ValueError("The new Sparkle update must require Apple silicon")
 item.find("pubDate").text = format_datetime(release, usegmt=True)
 for archived in ET.parse(previous).findall("channel/item"):
     old_build = int(archived.findtext(version))

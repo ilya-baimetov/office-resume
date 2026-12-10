@@ -26,6 +26,7 @@ ORIGIN = "https://officeresume.com"
 FEED = "/updates/appcast.xml"
 DMG = "/downloads/Office-Resume.dmg"
 SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+LAST_UNIVERSAL_BUILD = 65
 WRANGLER = ["npx", "--yes", "wrangler@4.171.1"]
 FEED_SIGNATURE = re.compile(rb"<!-- sparkle-signatures:\s+edSignature: (\S+)\s+length: (\d+)\s+-->\s*$")
 D1_TABLES = {"accounts", "sessions", "challenges", "checkouts", "subscriptions", "limits",
@@ -163,6 +164,11 @@ def verify_manifest(feed, work, key):
     return items
 
 
+def verify_apple_silicon(executable):
+    architectures = run("lipo", "-archs", executable, capture=True).split()
+    require(architectures == [b"arm64"], f"{executable.name} must contain only Apple silicon code")
+
+
 def verify_dmg(dmg, metadata, work):
     run("codesign", "--verify", "--strict", dmg)
     run("xcrun", "stapler", "validate", dmg)
@@ -176,6 +182,8 @@ def verify_dmg(dmg, metadata, work):
         for bundle in (setup, payload):
             info = plistlib.loads((bundle / "Contents/Info.plist").read_bytes())
             require(info["CFBundleVersion"] == metadata["CFBundleVersion"], f"Wrong build in {bundle.name}")
+            if int(metadata["CFBundleVersion"]) > LAST_UNIVERSAL_BUILD:
+                verify_apple_silicon(bundle / "Contents/MacOS" / info["CFBundleExecutable"])
         run("codesign", "--verify", "--strict", payload)
         run("xcrun", "stapler", "validate", payload)
     finally:
@@ -194,9 +202,15 @@ def verify_assets(release, work):
     new = items[0]
     build = metadata["CFBundleVersion"]
     require(new.findtext(f"{SPARKLE}version") == build, "Appcast does not advertise the source build")
+    apple_silicon_only = int(build) > LAST_UNIVERSAL_BUILD
+    if apple_silicon_only:
+        require(new.findtext(f"{SPARKLE}hardwareRequirements") == "arm64",
+                "The newest Sparkle update must require Apple silicon")
+
     def item_keys(rows):
         return {int(item.findtext(f"{SPARKLE}version")): (
-            item.findtext("pubDate"), item.find("enclosure").attrib) for item in rows}
+            item.findtext("pubDate"), item.findtext(f"{SPARKLE}hardwareRequirements"),
+            item.find("enclosure").attrib) for item in rows}
 
     current_items = item_keys(items)
     require(all(current_items.get(number) == value for number, value in item_keys(previous).items()),
@@ -221,6 +235,12 @@ def verify_assets(release, work):
         if index == 0:
             with zipfile.ZipFile(archive) as update:
                 info = plistlib.loads(update.read("Office Resume.app/Contents/Info.plist"))
+                if apple_silicon_only:
+                    executable = work / "OfficeResume"
+                    with update.open("Office Resume.app/Contents/MacOS/" + info["CFBundleExecutable"]) as source:
+                        with executable.open("wb") as target:
+                            shutil.copyfileobj(source, target)
+                    verify_apple_silicon(executable)
             require(all(info.get(field) == metadata[field] for field in (
                 "CFBundleVersion", "CFBundleShortVersionString", "OfficeResumeReleaseDate")),
                 "Updater ZIP does not contain the source build")

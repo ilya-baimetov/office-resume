@@ -14,6 +14,11 @@ if [ "$mode" = test ]; then
     identity=-
     name='Office Resume Test'
 elif [ "$mode" = release ]; then
+    build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' App/Info.plist)
+    if [ "$build" -le 65 ]; then
+        echo 'Build 65 is the final universal release. Increase CFBundleVersion to build a new Apple silicon release.' >&2
+        exit 1
+    fi
     name='Office Resume'
     keychain=${OFFICE_RESUME_SIGNING_KEYCHAIN:-}
     identity=${OFFICE_RESUME_SIGNING_IDENTITY:-}
@@ -76,18 +81,11 @@ fi
 if [ "$mode" = release ]; then
     /usr/libexec/PlistBuddy -c 'Add :OfficeResumeRequiresSubscription bool true' "$bundle/Contents/Info.plist"
     /usr/libexec/PlistBuddy -c 'Merge App/Updates.plist' "$bundle/Contents/Info.plist"
-    for arch in arm64 x86_64; do
-        triple="$arch-apple-macosx13.0"
-        arch_scratch="$scratch/release-$arch"
-        swift build --disable-keychain --disable-netrc --scratch-path "$arch_scratch" -c release --triple "$triple" --product office-resume
-        products=$(swift build --disable-keychain --disable-netrc --scratch-path "$arch_scratch" -c release --triple "$triple" --show-bin-path)
-        lipo -verify_arch "$arch" "$products/office-resume"
-        cp "$products/office-resume" "$stage/$arch"
-    done
-    lipo -create "$stage/arm64" "$stage/x86_64" -output "$bundle/Contents/MacOS/OfficeResume"
-    for arch in arm64 x86_64; do
-        lipo -verify_arch "$arch" "$bundle/Contents/MacOS/OfficeResume"
-    done
+    triple=arm64-apple-macosx13.0
+    arch_scratch="$scratch/release-arm64"
+    swift build --disable-keychain --disable-netrc --scratch-path "$arch_scratch" -c release --triple "$triple" --product office-resume
+    products=$(swift build --disable-keychain --disable-netrc --scratch-path "$arch_scratch" -c release --triple "$triple" --show-bin-path)
+    cp "$products/office-resume" "$bundle/Contents/MacOS/OfficeResume"
 else
     arch_scratch="$scratch"
     swift build --disable-keychain --disable-netrc --scratch-path "$scratch" -c release --product office-resume
@@ -102,6 +100,15 @@ ditto "$sparkle_artifact/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framewor
 cp "$sparkle_artifact/LICENSE" "$bundle/Contents/Resources/Sparkle-LICENSE.txt"
 # The app runs unsandboxed and only needs Sparkle's transient installer and updater.
 rm -rf "$framework/XPCServices" "$framework/Versions/B/XPCServices"
+if [ "$mode" = release ]; then
+    # Thin the bundled Sparkle binaries before signing the nested bundles.
+    for executable in "$framework/Versions/B/Sparkle" "$framework/Versions/B/Autoupdate" \
+        "$framework/Versions/B/Updater.app/Contents/MacOS/Updater"; do
+        lipo -thin arm64 "$executable" -output "$stage/sparkle-arm64"
+        chmod 755 "$stage/sparkle-arm64"
+        mv "$stage/sparkle-arm64" "$executable"
+    done
+fi
 set -- --force --sign "$identity"
 if [ -n "${keychain:-}" ]; then
     set -- "$@" --keychain "$keychain"
