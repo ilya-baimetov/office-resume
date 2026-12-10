@@ -75,7 +75,7 @@ export default {
       return new Response("Not found.", { status: 404 });
     }
     if (backoffice || source || isAdmin || url.pathname === API_PREFIX || url.pathname.startsWith(`${API_PREFIX}/`)) {
-      const before = !backoffice || request.method === "POST" && url.pathname === BACKOFFICE_PREFIX + "/commands"
+      const before = !backoffice || request.method === "POST"
         ? await outboxStart(env) : null;
       const db = env.ENTITLEMENTS_DB;
       try {

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { applyMigrations, database, verifiedSession } from "../test-support/d1.js";
 import test from "node:test";
 import { createApp, D1EntitlementStore } from "../src/billing.js";
+import { serveBackoffice } from "../src/backoffice/api.js";
 import { downloadSource, serveDownload } from "../src/downloads.js";
 import { expireIncidentLogs, LOG_MAX_AGE, LOG_RETENTION_AFTER_RESOLUTION } from "../src/incidents.js";
 
@@ -74,11 +75,11 @@ test("diagnostic submission links only the verified account, retries safely, and
   assert.equal((await submit({ incidentID: signedOutID, report })).status, 201);
   assert.equal(sql.prepare("SELECT a.email AS account_email FROM incidents i LEFT JOIN accounts a ON a.id = i.account_id WHERE i.id = ?").get(signedOutID).account_email, null);
 
-  const detail = `${origin}/admin/incidents/${id}`;
-  const download = () => app(new Request(detail + "/log.txt", { headers: { cookie } }));
-  const unauthorized = await app(new Request(detail + "/log.txt"));
+  const detail = `${origin}/backoffice/v1/incidents/${id}`;
+  const backoffice = request => serveBackoffice(request, { ENTITLEMENTS_DB: db }, now);
+  const download = () => backoffice(new Request(detail + "/log.txt", { headers: { cookie } }));
+  const unauthorized = await backoffice(new Request(detail + "/log.txt"));
   assert.equal(unauthorized.status, 401);
-  assert.match(await unauthorized.text(), /\/admin\/google\?return=%2Fadmin%2Fincidents%2F/);
   const file = await download();
   assert.equal(file.status, 200);
   assert.match(file.headers.get("content-disposition"), /attachment; filename="OfficeResume-.+\.txt"/);
@@ -91,15 +92,18 @@ test("diagnostic submission links only the verified account, retries safely, and
   assert.match(text, /update · relaunch · succeeded · build 39 → 42/);
   assert.ok(!text.includes(email));
 
-  const resolve = headers => app(new Request(detail + "/resolve", { method: "POST", headers }));
+  const resolve = headers => backoffice(new Request(origin + "/backoffice/v1/commands", {
+    method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": "resolve-test", ...headers },
+    body: JSON.stringify({ commands: [{ type: "incidents.resolve", args: { id } }] }),
+  }));
   assert.equal((await resolve({ cookie })).status, 403);
-  assert.equal((await resolve({ cookie, Origin: origin })).status, 303);
+  assert.equal((await resolve({ cookie, Origin: origin })).status, 200);
   assert.equal((await download()).status, 200);
   time += LOG_RETENTION_AFTER_RESOLUTION;
   assert.equal((await download()).status, 404);
-  const expiredDetail = await app(new Request(detail, { headers: { cookie } }));
+  const expiredDetail = await backoffice(new Request(detail + "/details", { headers: { cookie } }));
   assert.equal(expiredDetail.status, 200);
-  assert.match(await expiredDetail.text(), /The diagnostic log has expired/);
+  assert.equal((await expiredDetail.json()).log_available, 0);
   await expireIncidentLogs(db, time);
   assert.equal(sql.prepare("SELECT log_json FROM incidents WHERE id = ?").get(id).log_json, null);
   assert.ok(sql.prepare("SELECT log_json FROM incidents WHERE id = ?").get(signedOutID).log_json);
@@ -150,7 +154,9 @@ test("Google callback uses Worker-compatible fetch and rejects redirects before 
   async function signIn() {
     requests.length = 0;
     const start = await app(new Request(origin + "/admin/google"));
-    const state = new URL(start.headers.get("location")).searchParams.get("state");
+    const authorization = new URL(start.headers.get("location"));
+    assert.equal(authorization.searchParams.get("redirect_uri"), origin + "/admin/google/callback");
+    const state = authorization.searchParams.get("state");
     const cookie = start.headers.get("set-cookie").split(";")[0];
     const params = new URLSearchParams({ state, code: "fixture-code" });
     return app(new Request(`${origin}/admin/google/callback?${params}`, { headers: { cookie } }));
@@ -168,12 +174,21 @@ test("Google callback uses Worker-compatible fetch and rejects redirects before 
   const signedIn = await signIn();
   assert.equal(signedIn.status, 303);
   const session = signedIn.headers.getSetCookie().find(value => value.startsWith("__Host-office-resume-admin="));
-  const dashboard = await app(new Request(origin + "/admin", { headers: { cookie: session.split(";")[0] } }));
-  assert.equal(dashboard.status, 200);
-  assert.match(await dashboard.text(), /<h2>Complimentary access<\/h2>/);
-  const versions = await app(new Request(origin + "/admin/installations", { headers: { cookie: session.split(";")[0] } }));
-  assert.equal(versions.status, 200);
-  assert.match(await versions.text(), /No matching installs/);
+  assert.equal(signedIn.headers.get("location"), "/backoffice/");
+  const cookie = session.split(";")[0];
+  const dashboard = await app(new Request(origin + "/admin", { headers: { cookie } }));
+  assert.equal(dashboard.status, 303);
+  assert.equal(dashboard.headers.get("location"), "/backoffice/");
+  const versions = await app(new Request(origin + "/admin/installations", { headers: { cookie } }));
+  assert.equal(versions.headers.get("location"), "/backoffice/#/installations");
+  const signOut = headers => app(new Request(origin + "/admin/sign-out", { method: "POST", headers: { cookie, ...headers } }));
+  assert.equal((await signOut({ Origin: "https://other.example.test" })).status, 403);
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM sessions").get().count, 1);
+  const signedOut = await signOut({ Origin: origin });
+  assert.equal(signedOut.status, 303);
+  assert.equal(signedOut.headers.get("location"), "/backoffice/sign-in");
+  assert.match(signedOut.headers.get("set-cookie"), /Max-Age=0/);
+  assert.equal(sql.prepare("SELECT count(*) AS count FROM sessions").get().count, 0);
 });
 
 test("version installs keep the verified account and trial, and deduplicate retries", async t => {

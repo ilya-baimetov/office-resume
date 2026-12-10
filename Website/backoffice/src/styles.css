@@ -226,3 +226,16 @@ h1, h2, p { margin: 0; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .001ms !important; transition-duration: .001ms !important; }
 }
+
+.tool-screen { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.tool-screen > .screen-heading { margin-bottom: 0; }
+.tool-back { width: fit-content; }
+.tool-section { padding: 20px; }
+.tool-section h2, .tool-section p, .tool-section dl, .tool-section ul { margin: 0; }
+.tool-section h2 { margin-bottom: 12px; }
+.tool-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 16px; }
+.tool-facts dt { font-size: .85rem; font-weight: 600; }
+.tool-facts dd { margin: 3px 0 0; overflow-wrap: anywhere; }
+.tool-items { padding-left: 18px; }
+.tool-copy { margin: 0; padding: 12px 20px; }
+.tool-copy p { margin: 0 0 8px; }

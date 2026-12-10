@@ -1,6 +1,9 @@
 import { readAdminSession } from "./admin-session.js";
+import { loginPage } from "./admin-html.js";
 
 export const PANEL_PREFIX = "/backoffice";
+export const PANEL_HOME = PANEL_PREFIX + "/";
+export const PANEL_SIGN_IN = PANEL_PREFIX + "/sign-in";
 export const panelOrigin = env => env.SITE_ORIGIN ?? "https://officeresume.com";
 
 const security = {
@@ -16,7 +19,13 @@ export async function servePanel(request, env, clock = Date.now) {
   if (!["GET", "HEAD"].includes(request.method)) return new Response(null, { status: 405, headers: { ...security, Allow: "GET, HEAD" } });
   if (!env.ENTITLEMENTS_DB) return new Response("Back office unavailable", { status: 503, headers: security });
   const session = await readAdminSession(request, env.ENTITLEMENTS_DB, clock());
-  if (!session) return new Response(null, { status: 303, headers: { ...security, Location: "/admin" } });
+  if (url.pathname === PANEL_SIGN_IN) {
+    if (session) return new Response(null, { status: 303, headers: { ...security, Location: PANEL_HOME } });
+    return new Response(request.method === "HEAD" ? null : loginPage(), {
+      headers: { ...security, "content-type": "text/html; charset=utf-8" },
+    });
+  }
+  if (!session) return new Response(null, { status: 303, headers: { ...security, Location: PANEL_SIGN_IN } });
   if (url.pathname === PANEL_PREFIX) return new Response(null, { status: 308, headers: { ...security, Location: PANEL_PREFIX + "/" } });
   const asset = url.pathname.startsWith(PANEL_PREFIX + "/assets/");
   if (!asset && url.pathname !== PANEL_PREFIX + "/") return new Response(null, { status: 404, headers: security });

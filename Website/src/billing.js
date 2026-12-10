@@ -1,7 +1,7 @@
 import { renderPricingPage, renderFailurePage, renderCheckoutReturnPage, billingRefreshURL } from "./billing-pages.js";
 import { timingSafeEqual, jsonResponse, htmlResponse, privateRedirect, parseRequestBody, parseBearerToken } from "./http.js";
 import { createStripeBillingPortalURL, handleStripeWebhook } from "./stripe.js";
-import { LaunchCheckouts, checkStripeBilling, launchCatalog, plans, stripeKeyFromEnvironment } from "./launch-checkouts.js";
+import { LaunchCheckouts, launchCatalog, plans, stripeKeyFromEnvironment } from "./launch-checkouts.js";
 import { createDeviceRoutes, DeviceLoginStore } from "./device-login.js";
 import { claimLimit, digest } from "./request-limits.js";
 import { isDownloadID, markDownloadInstalled, recordInstallations } from "./downloads.js";
@@ -237,10 +237,7 @@ export function createApp(store = null, options = {}) {
       adminRoutes ??= createAdminRoutes({
         db: resolvedStore.d1, origin: options.adminOrigin ?? settings.SITE_ORIGIN ?? "https://officeresume.com",
         clientID: settings.ADMIN_GOOGLE_CLIENT_ID, clientSecret: settings.ADMIN_GOOGLE_CLIENT_SECRET,
-        checkBilling: () => checkStripeBilling(resolvedOptions, settings.STRIPE_TEST_MODE_ONLY === "true"),
-        recheckLifetime: (accountID, checkoutID) => launch.recheckLifetime(accountID, checkoutID),
-        recheckSubscription: (accountID, checkoutID) => launch.recheckSubscription(accountID, checkoutID),
-        helpers: { nowMillis, fetchImpl, escapeHTML, normalize, parseRequestBody, randomToken, timingSafeEqual, digest },
+        helpers: { nowMillis, fetchImpl, normalize, randomToken, timingSafeEqual, digest },
       });
       return adminRoutes(request);
     }
