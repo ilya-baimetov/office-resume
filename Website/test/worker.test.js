@@ -19,13 +19,14 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   let disputeReadDenied = false;
   const root = new URL("../", import.meta.url);
   const sources = readdirSync(new URL("src/", root)).filter(name => name.endsWith(".js")).map(name => "src/" + name);
+  const backoffice = readdirSync(new URL("src/backoffice/", root)).filter(name => name.endsWith(".js")).map(name => "src/backoffice/" + name);
   let receivedChange;
   const changes = [];
   const signInChange = new Promise(resolve => { receivedChange = resolve; });
   const destination = "https://reporting.example.test/changes";
   const worker = new Miniflare(convertV4MiniflareOptions({
     rootPath: fileURLToPath(root),
-    modules: [config.main, ...sources, "notion-reports/src/notion-api.js"].map(name => ({
+    modules: [config.main, ...sources, ...backoffice].map(name => ({
       type: "ESModule", path: fileURLToPath(new URL(name, root)), contents: readFileSync(new URL(name, root), "utf8"),
     })),
     compatibilityDate: config.compatibility_date,
@@ -231,7 +232,9 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   const changesBeforeCleanup = changes.length;
   const scheduledNotifications = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 202 }));
   await officeWorker.scheduled(null, { ENTITLEMENTS_DB: db, REPORTING_WEBHOOK_URL: destination, REPORTING_WEBHOOK_TOKEN: "test" });
-  assert.equal(scheduledNotifications.mock.callCount(), 0);
+  // Outbox triggers also capture draft deletion. It is harmless to consumers
+  // and the webhook now carries a real checkouts change.
+  assert.equal(scheduledNotifications.mock.callCount(), 1);
   scheduledNotifications.mock.restore();
   assert.equal(await db.prepare("SELECT id FROM checkouts WHERE id = 'expired-test-draft'").first(), null);
   assert.equal(await db.prepare("SELECT key FROM limits WHERE key = 'expired-test-limit'").first(), null);

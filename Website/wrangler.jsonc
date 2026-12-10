@@ -27,6 +27,8 @@
     "run_worker_first": [
       "/api",
       "/api/*",
+      "/backoffice/v1",
+      "/backoffice/v1/*",
       "/admin",
       "/admin/*",
       "/downloads/Office-Resume.dmg",
@@ -40,8 +42,6 @@
     ]
   },
   "vars": {
-    "NOTION_FREE_USERS": "42fb73b9-298a-8147-a0fd-000be2b378da",
-    "NOTION_FREE_USERS_ACCEPT_AFTER": "2026-12-08T09:04:12Z",
     "RESEND_FROM_EMAIL": "Office Resume <no-reply@notify.officeresume.com>",
     "STRIPE_BILLING_RETURN_URL": "https://officeresume.com/",
     "STRIPE_LAUNCH_PRICE_MONTHLY": "price_1UkDljJJ8IKXbjFWk1S1GZrt",

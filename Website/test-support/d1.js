@@ -23,7 +23,10 @@ export function database(t, { baselineOnly = false } = {}) {
     };
     return {
       bind: (...values) => prepare(query, values),
-      first: async () => sql.prepare(query).get(...args) ?? null,
+      first: async column => {
+        const row = sql.prepare(query).get(...args) ?? null;
+        return row && column ? row[column] : row;
+      },
       all: async () => execute(),
       run: async () => execute(),
       execute,

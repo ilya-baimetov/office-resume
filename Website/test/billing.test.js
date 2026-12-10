@@ -435,9 +435,10 @@ test("stripe webhook rejects invalid signatures when secret is configured", asyn
 
 test("the D1 schema contains the application and operation tables and no rows", t => {
   const { sql } = database(t);
-  const tables = ["accounts", "admin_audit_log", "challenges", "checkouts", "downloads", "incidents", "installations", "limits", "sessions", "stripe_events", "subscriptions"];
+  const tables = ["accounts", "admin_audit_log", "challenges", "checkouts", "consumers", "downloads", "events", "guard",
+    "idempotency", "incidents", "installations", "limits", "outbox_state", "sessions", "stripe_events", "subscriptions", "tokens"];
   assert.deepEqual(sql.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(row => row.name), tables);
-  for (const table of tables) assert.equal(sql.prepare(`SELECT count(*) AS count FROM ${table}`).get().count, 0);
+  for (const table of tables) assert.equal(sql.prepare(`SELECT count(*) AS count FROM ${table}`).get().count, table === "outbox_state" ? 1 : 0);
   assert.deepEqual(sql.prepare("PRAGMA foreign_key_check").all(), []);
 });
 

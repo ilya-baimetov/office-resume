@@ -2,10 +2,10 @@ import { LaunchCheckouts, launchCatalog, stripeKeyFromEnvironment } from "./src/
 import { createApp } from "./src/billing.js";
 import { serveDownload, downloadSource } from "./src/downloads.js";
 import { REPORTING_PATH, serveReporting } from "./src/reporting.js";
-import { publishReportingChange, trackReportingWrites } from "./src/reporting-events.js";
+import { BACKOFFICE_PREFIX, serveBackoffice } from "./src/backoffice/api.js";
+import { lastEvent, purgeEvents, ring } from "./src/backoffice/feed.js";
 import { expireIncidentLogs } from "./src/incidents.js";
 import { logFailure } from "./src/operations.js";
-import { claimLimit } from "./src/request-limits.js";
 
 const API_PREFIX = "/api";
 
@@ -26,28 +26,26 @@ async function purgeExpired(db, now) {
   ]);
 }
 
-async function publishDownloadChange(env, tables) {
-  try {
-    if (await claimLimit(env.ENTITLEMENTS_DB, "job:download-reporting-push", Date.now(), 1, 60_000)) {
-      await publishReportingChange(env, tables);
-    }
-  } catch (error) {
-    logFailure("reporting.download_cooldown", error);
-  }
+async function outboxStart(env) {
+  if (!env.REPORTING_WEBHOOK_URL || !env.ENTITLEMENTS_DB) return null;
+  try { return await lastEvent(env.ENTITLEMENTS_DB); }
+  catch (error) { logFailure("reporting.outbox", error); return null; }
 }
 
 export default {
   async scheduled(_controller, env) {
     if (!env.ENTITLEMENTS_DB) return;
-    const changes = env.REPORTING_WEBHOOK_URL ? trackReportingWrites(env.ENTITLEMENTS_DB) : null;
-    const db = changes?.db ?? env.ENTITLEMENTS_DB;
+    const db = env.ENTITLEMENTS_DB;
+    const before = await outboxStart(env);
     const now = Date.now();
     const jobs = [
       ["temporary row cleanup", () => purgeExpired(env.ENTITLEMENTS_DB, now)],
       ["incident log expiration", () => expireIncidentLogs(db, now)],
+      ["back-office outbox retention", () => purgeEvents(db, now)],
     ];
     if (env.STAGING_DB) {
-      jobs.push(["staging temporary row cleanup", () => purgeExpired(env.STAGING_DB, now)]);
+      jobs.push(["staging temporary row cleanup", () => purgeExpired(env.STAGING_DB, now)],
+        ["staging back-office retention", () => purgeEvents(env.STAGING_DB, now)]);
     }
     const stripeSecretKey = stripeKeyFromEnvironment(env);
     if (stripeSecretKey) {
@@ -61,22 +59,24 @@ export default {
       try { await job(); }
       catch (error) { logFailure(name, error); }
     }));
-    if (changes) await publishReportingChange(env, changes.tables);
+    await ring(env, before);
   },
 
   async fetch(request, env, context) {
     const url = new URL(request.url);
     if (url.pathname === REPORTING_PATH) return serveReporting(request, env);
+    const backoffice = url.pathname === BACKOFFICE_PREFIX || url.pathname.startsWith(BACKOFFICE_PREFIX + "/");
     const source = downloadSource(url.pathname);
     const isAdmin = url.pathname === "/admin" || url.pathname.startsWith("/admin/");
     if (url.pathname === "/api/admin" || url.pathname.startsWith("/api/admin/")) {
       return new Response("Not found.", { status: 404 });
     }
-    if (source || isAdmin || url.pathname === API_PREFIX || url.pathname.startsWith(`${API_PREFIX}/`)) {
-      const changes = env.REPORTING_WEBHOOK_URL && env.ENTITLEMENTS_DB
-        ? trackReportingWrites(env.ENTITLEMENTS_DB) : null;
-      const db = changes?.db ?? env.ENTITLEMENTS_DB;
+    if (backoffice || source || isAdmin || url.pathname === API_PREFIX || url.pathname.startsWith(`${API_PREFIX}/`)) {
+      const before = !backoffice || request.method === "POST" && url.pathname === BACKOFFICE_PREFIX + "/commands"
+        ? await outboxStart(env) : null;
+      const db = env.ENTITLEMENTS_DB;
       try {
+        if (backoffice) return await serveBackoffice(request, env);
         if (source) return await serveDownload(request, env, source, db);
         if (!db) {
           return new Response("Account service unavailable.", { status: 503, headers: { "cache-control": "no-store" } });
@@ -87,9 +87,8 @@ export default {
         logFailure(isAdmin ? "admin.request" : "api.request", error);
         return new Response("Account service unavailable.", { status: 503, headers: { "cache-control": "no-store" } });
       } finally {
-        if (changes?.tables.size) {
-          const send = source || url.pathname === "/api/downloads/installed"
-            ? publishDownloadChange(env, changes.tables) : publishReportingChange(env, changes.tables);
+        if (before !== null) {
+          const send = ring(env, before);
           if (context?.waitUntil) context.waitUntil(send);
           else await send;
         }

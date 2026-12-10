@@ -1,0 +1,120 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { database } from "../test-support/d1.js";
+import { serveBackoffice } from "../src/backoffice/api.js";
+import { lastEvent, purgeEvents, ring } from "../src/backoffice/feed.js";
+import { createToken } from "../src/backoffice/tokens.js";
+
+const origin = "https://officeresume.test/backoffice/v1";
+const minute = 60_000;
+
+async function fixture(t) {
+  const { db, sql } = database(t);
+  let now = Date.now();
+  const env = { ENTITLEMENTS_DB: db, REPORTING_READ_TOKEN: "legacy" };
+  const { secret } = await createToken(db, "test", ["read", "write"], now);
+  const call = (path, { method = "GET", body, key, token = secret } = {}) =>
+    serveBackoffice(new Request(origin + path, {
+      method, headers: { Authorization: "Bearer " + token, ...(key && { "Idempotency-Key": key }),
+        ...(body && { "content-type": "application/json" }) },
+      ...(body && { body: JSON.stringify(body) }),
+    }), env, () => now);
+  const command = (key, ...commands) => call("/commands", { method: "POST", key, body: { commands } });
+  return { db, sql, call, command, advance: elapsed => { now += elapsed; } };
+}
+
+test("a failed expect guard rolls back earlier commands, outbox rows, audit and idempotency", async t => {
+  const { sql, command } = await fixture(t);
+  sql.prepare("INSERT INTO accounts (id,email,created_at) VALUES ('owner','owner@example.test',1)").run();
+  const head = sql.prepare("SELECT max(id) AS id FROM events").get().id;
+  const response = await command("atomic",
+    { type: "complimentary.grant", args: { email: "another@example.test" } },
+    { type: "complimentary.grant", args: { email: "owner@example.test" }, expect: { complimentary_version: 9 } });
+  assert.equal(response.status, 409);
+  assert.match(response.headers.get("content-type"), /^application\/problem\+json/);
+  assert.equal((await response.json()).current[0].record.complimentary_version, 0);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM accounts").get().n, 1);
+  assert.equal(sql.prepare("SELECT max(id) AS id FROM events").get().id, head);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM idempotency").get().n, 0);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM admin_audit_log").get().n, 0);
+});
+
+test("idempotent replay returns the original result and conflicting reuse returns 409", async t => {
+  const { sql, command } = await fixture(t);
+  const grant = { type: "complimentary.grant", args: { email: "reader@example.test" } };
+  const first = await command("once", grant);
+  assert.equal(first.status, 200);
+  const original = await first.json();
+  assert.ok(original.results[0].id);
+  assert.deepEqual(await (await command("once", grant)).json(), original);
+  assert.equal((await command("once", { ...grant, args: { email: "other@example.test" } })).status, 409);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM admin_audit_log WHERE actor = 'notion'").get().n, 1);
+});
+
+test("feed paginates a snapshot then delivers a composite-id delete and rejects a purged cursor", async t => {
+  const { db, sql, call } = await fixture(t);
+  const write = sql.prepare("INSERT INTO installations VALUES (?, ?, NULL, 1)");
+  write.run("first", 7);
+  write.run("second", 9);
+  const page = await (await call("/changes?tables=installations&limit=1")).json();
+  assert.equal(page.changes[0].id, "first/7");
+  const second = await (await call("/changes?tables=installations&limit=1&since=" + encodeURIComponent(page.next))).json();
+  assert.equal(second.changes[0].id, "second/9");
+  sql.prepare("DELETE FROM installations WHERE installation_id='first'").run();
+  let cursor = second.next;
+  let changes = [];
+  for (let i = 0; i < 4; i++) {
+    const result = await (await call("/changes?tables=installations&limit=1&since=" + encodeURIComponent(cursor))).json();
+    changes.push(...result.changes);
+    cursor = result.next;
+    if (!result.more) break;
+  }
+  assert.deepEqual(changes, [{ table: "installations", id: "first/7", op: "delete", record: null }]);
+  await purgeEvents(db, Date.now() + 31 * 86400_000);
+  assert.equal((await call("/changes?tables=installations&since=" + encodeURIComponent(second.next))).status, 410);
+});
+
+test("one consumer holds the lease, an expired holder cannot checkpoint, and legacy credentials only read", async t => {
+  const { call, advance } = await fixture(t);
+  const first = await (await call("/lease", { method: "POST" })).json();
+  assert.equal((await call("/lease", { method: "POST" })).status, 409);
+  advance(2 * minute + 1);
+  const second = await (await call("/lease", { method: "POST" })).json();
+  assert.notEqual(second.lease, first.lease);
+  const release = (lease, state) => call("/lease", { method: "DELETE", body: { lease, state } });
+  assert.equal((await release(first.lease, { cursor: "bad" })).status, 409);
+  assert.equal((await release(second.lease, { cursor: "valid" })).status, 204);
+  assert.equal((await (await call("/lease", { method: "POST" })).json()).state.cursor, "valid");
+  assert.equal((await call("/accounts", { token: "legacy" })).status, 200);
+  assert.equal((await call("/lease", { token: "legacy", method: "POST" })).status, 403);
+  assert.equal((await call("/commands", { token: "legacy", method: "POST", key: "legacy", body: {} })).status, 403);
+  assert.equal((await call("/admin/accounts", { token: "legacy" })).status, 404);
+});
+
+test("doorbell uses only committed outbox events and coalesces download-only traffic", async t => {
+  const { db } = await fixture(t);
+  const env = { ENTITLEMENTS_DB: db, REPORTING_WEBHOOK_URL: "https://notion.example.test/hook", REPORTING_WEBHOOK_TOKEN: "fixture" };
+  const deliveries = [];
+  const fetchImpl = async (url, options) => {
+    deliveries.push({ url: url.href, options, event: JSON.parse(options.body) });
+    return new Response(null, { status: 202 });
+  };
+  const now = Date.now();
+  let before = await lastEvent(db);
+  await assert.rejects(db.batch([
+    db.prepare("INSERT INTO downloads(id, downloaded_at) VALUES ('rolled-back', 1)"),
+    db.prepare("INSERT INTO installations VALUES ('bad', 1, 'unknown', 1)"),
+  ]));
+  await ring(env, before, { fetchImpl, now });
+  assert.equal(deliveries.length, 0);
+  for (const id of ["download-1", "download-2"]) {
+    before = await lastEvent(db);
+    await db.prepare("INSERT INTO downloads(id, downloaded_at) VALUES (?, 1)").bind(id).run();
+    await ring(env, before, { fetchImpl, now });
+  }
+  assert.equal(deliveries.length, 1);
+  assert.deepEqual(deliveries[0].event.tables, ["downloads"]);
+  assert.equal(deliveries[0].event.type, "records.changed");
+  assert.equal(deliveries[0].options.redirect, "manual");
+  assert.equal(deliveries[0].options.headers.Authorization, "Bearer fixture");
+});

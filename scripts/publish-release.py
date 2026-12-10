@@ -116,6 +116,8 @@ def check_database(binding, *, allow_pending=False):
     expected_tables = D1_TABLES
     if "0004_billing_and_audit.sql" in applied:
         expected_tables = expected_tables | {"stripe_events", "admin_audit_log"}
+    if "0006_backoffice.sql" in applied:
+        expected_tables = expected_tables | {"events", "outbox_state", "tokens", "consumers", "idempotency", "guard"}
     require({row["name"] for row in checks[1]["results"]} == expected_tables, f"Unexpected D1 tables for {name}")
     require(not checks[2]["results"], f"D1 foreign-key violations in {name}")
     print(f"Verified D1 schema and foreign keys for {name} at {applied[-1]}.", flush=True)
