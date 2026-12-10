@@ -120,8 +120,8 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   const post = (path, body) => call(path, {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
   });
-  assert.equal((await call("/backoffice/v1/summary")).status, 401);
-  assert.equal((await call("/backoffice/")).status, 303);
+  assert.equal((await call("/admin/v1/summary")).status, 401);
+  assert.equal((await call("/admin/")).status, 303);
   const verifier = "a".repeat(64);
   const challenge = createHash("sha256").update(verifier).digest("hex");
   assert.equal((await post("/api/auth/device/start", { email, challenge })).status, 202);
@@ -174,20 +174,31 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
     .bind("worker-admin@example.test", Date.now()).first();
   await db.prepare("INSERT INTO sessions (token_hash, account_id, kind, created_at, expires_at) VALUES (?, ?, 'admin', ?, ?)")
     .bind(createHash("sha256").update(adminToken).digest("hex"), admin.id, Date.now(), Date.now() + 300_000).run();
-  const adminCall = (path, body, headers = {}) => call("/backoffice/v1" + path, {
+  const adminCall = (path, body, headers = {}) => call("/admin/v1" + path, {
     ...body !== undefined && { method: "POST", body: JSON.stringify(body) },
     headers: { origin, cookie: "__Host-office-resume-admin=" + adminToken, "Content-Type": "application/json", ...headers },
   });
   const command = (type, args) => adminCall("/commands", { commands: [{ type, args }] }, { "Idempotency-Key": type });
   const account = "/accounts/" + buyer.id;
   assert.equal((await call("/admin/accounts/recheck", { method: "POST" })).status, 404);
-  assert.equal((await call("/backoffice/v1" + account + "/details")).status, 401);
-  assert.equal((await call("/backoffice/v1/billing-check", { method: "POST" })).status, 401);
+  assert.equal((await call("/admin/v1" + account + "/details")).status, 401);
+  assert.equal((await call("/admin/v1/billing-check", { method: "POST" })).status, 401);
   assert.equal((await adminCall("/billing-check", {}, { origin: "https://other.test" })).status, 403);
   const adminHome = await call("/admin");
   assert.equal(adminHome.status, 303);
-  assert.equal(adminHome.headers.get("Location"), "/backoffice/");
-  assert.equal((await call("/backoffice/sign-in")).status, 200);
+  assert.equal(adminHome.headers.get("Location"), "/admin/sign-in");
+  const authedAdminHome = await call("/admin", { headers: { cookie: "__Host-office-resume-admin=" + adminToken } });
+  assert.equal(authedAdminHome.status, 308);
+  assert.equal(authedAdminHome.headers.get("Location"), "/admin/");
+  assert.equal((await call("/admin/sign-in")).status, 200);
+  assert.equal((await worker.dispatchFetch("https://office-resume.ilya-baimetov.workers.dev/admin", { redirect: "manual" })).status, 404);
+  assert.equal((await worker.dispatchFetch("https://office-resume.ilya-baimetov.workers.dev/admin/v1/summary", { redirect: "manual" })).status, 404);
+  const fakeAssets = { fetch: async () => new Response("Not found.", { status: 404 }) };
+  assert.equal((await officeWorker.fetch(new Request(origin + "/backoffice/"), { ENTITLEMENTS_DB: db, SITE_ORIGIN: origin, ASSETS: fakeAssets })).status, 404);
+  assert.equal((await officeWorker.fetch(new Request(origin + "/control-panel"), { ENTITLEMENTS_DB: db, SITE_ORIGIN: origin, ASSETS: fakeAssets })).status, 404);
+  assert.equal((await officeWorker.fetch(new Request("https://staging.previews.officeresume.com/admin"), {
+    ENTITLEMENTS_DB: db, SITE_ORIGIN: "https://staging.previews.officeresume.com", ADMIN_DISABLED: "true", ASSETS: fakeAssets,
+  })).status, 404);
   assert.equal((await (await adminCall(account + "/details")).json()).access, "Lifetime");
   assert.equal((await (await adminCall(account + "/details")).json()).sessions.length, 1);
   const stripeCheck = await adminCall("/billing-check", {});
@@ -228,8 +239,7 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   const log = await adminCall(incidentPath + "/log.txt");
   assert.equal(log.status, 200);
   assert.match(log.headers.get("Content-Disposition"), /attachment/);
-  const savedLink = await call("/admin/incidents/" + incidentID);
-  assert.equal(savedLink.headers.get("Location"), "/backoffice/#" + incidentPath + "/show");
+  assert.equal((await call("/admin/incidents/" + incidentID)).status, 404);
   assert.equal((await command("incidents.resolve", { id: incidentID })).status, 200);
   assert.equal((await db.prepare("SELECT outcome FROM admin_audit_log WHERE operation = 'incidents.resolve'").first()).outcome, "applied");
   assert.equal((await command("complimentary.grant", { email })).status, 200);

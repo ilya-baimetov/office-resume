@@ -9,7 +9,7 @@ import { readSummary } from "../metrics.js";
 import { panelOrigin } from "../panel.js";
 import { logFailure } from "../operations.js";
 
-export const BACKOFFICE_PREFIX = "/backoffice/v1";
+export const BACKOFFICE_PREFIX = "/admin/v1";
 const headers = { "Cache-Control": "no-store" };
 const json = body => Response.json(body, { headers });
 
@@ -55,7 +55,8 @@ export async function serveBackoffice(request, env, clock = Date.now) {
     const tool = matchAdminTool(parts);
     const known = tool || (collection && ["openapi.json", "summary", "session", "changes", "commands"].includes(path)) ||
       (tables.includes(path) && parts.length <= 2 && (collection || id));
-    if (!known || url.origin !== panelOrigin(env)) throw new Problem(404, "not-found", "Endpoint not found");
+    const origin = panelOrigin(env);
+    if (!known || !origin || url.origin !== origin) throw new Problem(404, "not-found", "Endpoint not found");
     if (!db) throw new Problem(503, "unavailable", "Back office unavailable");
     const now = clock();
     const admin = await readAdminSession(request, db, now);

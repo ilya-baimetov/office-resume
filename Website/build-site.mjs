@@ -7,4 +7,4 @@ const build = spawnSync("npm", ["run", "build"], { cwd: directory("./backoffice/
 if (build.status !== 0) process.exit(build.status ?? 1);
 await rm(directory("./dist/"), { recursive: true, force: true });
 await cp(directory("./site/"), directory("./dist/"), { recursive: true });
-await cp(directory("./backoffice/dist/"), directory("./dist/backoffice/"), { recursive: true });
+await cp(directory("./backoffice/dist/"), directory("./dist/admin/"), { recursive: true });

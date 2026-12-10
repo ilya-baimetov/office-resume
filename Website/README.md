@@ -88,7 +88,7 @@ FROM downloads d LEFT JOIN accounts a ON a.id = d.account_id ORDER BY d.download
 
 See the [D1 design](D1-schema.md) for table keys, ownership, checkout eligibility and dashboard relationships. Complimentary access is perpetual until an administrator resets it.
 
-Open the [Office Resume back office](https://officeresume.com/backoffice/) and sign in with Google. The Overview shows downloads, installations, and activations. Use the sidebar to review records.
+Open the [Office Resume admin console](https://officeresume.com/admin) and sign in with Google. The Overview shows downloads, installations, and activations. Use the sidebar to review records.
 
 Use **Free Users** to grant or remove complimentary access. The recipient verifies their email through the app's regular sign-in. A complimentary grant leaves existing Stripe subscriptions in place. When a grant is removed, the app falls back to the account's trial or paid access when it next checks the server.
 
@@ -102,9 +102,9 @@ The installed app reports each observed build with a random installation ID and 
 
 ## Web back office
 
-The Worker serves the control panel at `/backoffice/` and redirects the previous admin dashboard there. Google sign-in still returns through `/admin/google/callback`. The panel reads metrics and records through the cookie-authenticated `/backoffice/v1` API. Complimentary access, account-wide app sign-out and incident resolution use named commands. The Checkouts and Subscriptions pages link to the read-only Stripe release check.
+The Worker serves the admin console only on production (`https://officeresume.com`) at `/admin/`, and disables it on staging and `*.workers.dev`. Google sign-in returns through `/admin/google/callback`. The console reads metrics and records through the cookie-authenticated `/admin/v1` API. Complimentary access, account-wide app sign-out and incident resolution use named commands. The Checkouts and Subscriptions pages link to the read-only Stripe release check.
 
-The API requires same-origin writes and an `Idempotency-Key` for each command request. D1 guards check expected values in the same transaction as the change, audit and replay result. The generated OpenAPI contract is at `/backoffice/v1/openapi.json` after admin sign-in.
+The API requires same-origin writes and an `Idempotency-Key` for each command request. D1 guards check expected values in the same transaction as the change, audit and replay result. The generated OpenAPI contract is at `/admin/v1/openapi.json` after admin sign-in.
 
 D1 triggers populate the change feed in the same transaction as each source change. An optional doorbell can use `BACKOFFICE_WEBHOOK_URL` and `BACKOFFICE_WEBHOOK_TOKEN`. Leave them unset for the web app.
 

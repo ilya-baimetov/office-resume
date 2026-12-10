@@ -14,7 +14,7 @@ describe("Office Resume data provider", () => {
     });
     expect(result).toMatchObject({ total: 2, data: [{ id: "b" }] });
     expect(fetcher.mock.calls.map(([path]) => path)).toEqual([
-      "/backoffice/v1/accounts?after=&limit=90", "/backoffice/v1/accounts?after=a&limit=90",
+      "/admin/v1/accounts?after=&limit=90", "/admin/v1/accounts?after=a&limit=90",
     ]);
   });
 
@@ -26,7 +26,7 @@ describe("Office Resume data provider", () => {
     const provider = createDataProvider(fetcher);
     const command = { type: "complimentary.revoke", args: { email: "reader@example.test" }, expect: { complimentary_version: 4 } };
     await expect(provider.command([command], "retry-key")).rejects.toMatchObject({ status: 409, body: detail });
-    expect(fetcher).toHaveBeenCalledWith("/backoffice/v1/commands", {
+    expect(fetcher).toHaveBeenCalledWith("/admin/v1/commands", {
       method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", "Idempotency-Key": "retry-key" },
       body: JSON.stringify({ commands: [command] }),
     });

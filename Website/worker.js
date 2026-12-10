@@ -1,6 +1,7 @@
 import { LaunchCheckouts, launchCatalog, stripeKeyFromEnvironment } from "./src/launch-checkouts.js";
 import { createApp } from "./src/billing.js";
 import { serveDownload, downloadSource } from "./src/downloads.js";
+import { isAdminPath } from "./src/admin.js";
 import { PANEL_PREFIX, servePanel } from "./src/panel.js";
 import { BACKOFFICE_PREFIX, serveBackoffice } from "./src/backoffice/api.js";
 import { lastEvent, purgeEvents, ring } from "./src/backoffice/feed.js";
@@ -65,16 +66,16 @@ export default {
   async fetch(request, env, context) {
     const url = new URL(request.url);
     const backoffice = url.pathname === BACKOFFICE_PREFIX || url.pathname.startsWith(BACKOFFICE_PREFIX + "/");
-    if (!backoffice && (url.pathname === PANEL_PREFIX || url.pathname.startsWith(PANEL_PREFIX + "/"))) {
+    const isAdminAuth = isAdminPath(url.pathname);
+    if (!backoffice && !isAdminAuth && (url.pathname === PANEL_PREFIX || url.pathname.startsWith(PANEL_PREFIX + "/"))) {
       try { return await servePanel(request, env); }
-      catch (error) { logFailure("backoffice.panel", error); return new Response("Back office unavailable", { status: 503 }); }
+      catch (error) { logFailure("backoffice.panel", error); return new Response("Admin console unavailable", { status: 503 }); }
     }
     const source = downloadSource(url.pathname);
-    const isAdmin = url.pathname === "/admin" || url.pathname.startsWith("/admin/");
     if (url.pathname === "/api/admin" || url.pathname.startsWith("/api/admin/")) {
       return new Response("Not found.", { status: 404 });
     }
-    if (backoffice || source || isAdmin || url.pathname === API_PREFIX || url.pathname.startsWith(`${API_PREFIX}/`)) {
+    if (backoffice || source || isAdminAuth || url.pathname === API_PREFIX || url.pathname.startsWith(`${API_PREFIX}/`)) {
       const before = !backoffice || request.method === "POST"
         ? await outboxStart(env) : null;
       const db = env.ENTITLEMENTS_DB;
@@ -85,9 +86,9 @@ export default {
           return new Response("Account service unavailable.", { status: 503, headers: { "cache-control": "no-store" } });
         }
         const app = createApp(null, { env, d1: db, apiBasePath: API_PREFIX });
-        return await app(isAdmin ? request : rewriteRequestForBackend(request), env, context);
+        return await app(isAdminAuth ? request : rewriteRequestForBackend(request), env, context);
       } catch (error) {
-        logFailure(isAdmin ? "admin.request" : "api.request", error);
+        logFailure(isAdminAuth ? "admin.request" : "api.request", error);
         return new Response("Account service unavailable.", { status: 503, headers: { "cache-control": "no-store" } });
       } finally {
         if (before !== null) {

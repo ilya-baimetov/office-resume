@@ -8,7 +8,7 @@ export class Problem extends Error {
 
   response() {
     return Response.json({
-      type: "/backoffice/v1/problems/" + this.code, title: this.message, status: this.status, ...this.details,
+      type: "/admin/v1/problems/" + this.code, title: this.message, status: this.status, ...this.details,
     }, { status: this.status, headers: { "Content-Type": "application/problem+json", "Cache-Control": "no-store" } });
   }
 }

@@ -12,19 +12,23 @@ def verify(origin):
     host = urlsplit(origin)
     if host.scheme != "https" or host.path or host.hostname not in {"officeresume.com", "staging.previews.officeresume.com"}:
         raise ValueError("Expected Office Resume production or staging")
-    for path, expected in (("/", 200), ("/api/billing/offers", 200), ("/updates/appcast.xml", 200),
-                           ("/admin", 303), ("/backoffice/", 303), ("/backoffice/sign-in", 200),
-                           ("/backoffice/v1/summary", 401), ("/backoffice/v1/billing-check", 401)):
+    checks = [("/", 200), ("/api/billing/offers", 200), ("/updates/appcast.xml", 200)]
+    if host.hostname == "officeresume.com":
+        checks += [("/admin", 303), ("/admin/", 303), ("/admin/sign-in", 200),
+                   ("/admin/v1/summary", 401), ("/admin/v1/billing-check", 401),
+                   ("/backoffice/", 404), ("/control-panel", 404)]
+    else:
+        checks += [("/admin", 404), ("/admin/", 404), ("/admin/sign-in", 404),
+                   ("/admin/v1/summary", 404), ("/backoffice/", 404)]
+    for path, expected in checks:
         with closing(http.client.HTTPSConnection(host.hostname, timeout=20)) as connection:
             connection.request("GET", path)
             reply = connection.getresponse()
             data = reply.read()
             if reply.status != expected:
                 raise RuntimeError(f"{path}: expected HTTP {expected}, got {reply.status}")
-            if path == "/admin" and reply.getheader("Location") != "/backoffice/":
-                raise RuntimeError("Retired admin dashboard does not redirect to the back office")
-            if path == "/backoffice/" and reply.getheader("Location") != "/backoffice/sign-in":
-                raise RuntimeError("Back-office redirect does not lead to admin sign-in")
+            if expected == 303 and reply.getheader("Location") != "/admin/sign-in":
+                raise RuntimeError(f"{path}: expected redirect to /admin/sign-in, got {reply.getheader('Location')}")
             if path == "/api/billing/offers" and set(json.loads(data)["offers"]) != {"monthly", "yearly", "lifetime"}:
                 raise RuntimeError("The billing catalog is missing launch plans")
 

@@ -20,7 +20,7 @@ export function openapi() {
   })) };
   return {
     openapi: "3.1.0", info: { title: "Office Resume Back Office", version: "1.0.0" },
-    servers: [{ url: "/backoffice/v1" }],
+    servers: [{ url: "/admin/v1" }],
     paths: {
       "/openapi.json": { get: secured("API contract", { responses: { "200": response("OpenAPI 3.1 document"), default: problem } }) },
       "/session": { get: secured("Signed-in administrator", { responses: { "200": response("Current administrator"), default: problem } }) },

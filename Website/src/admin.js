@@ -1,6 +1,5 @@
 import { loginPage } from "./admin-html.js";
 import { readAdminSession, requestCookie, SESSION_COOKIE } from "./admin-session.js";
-import { isDownloadID } from "./downloads.js";
 import { PANEL_HOME, PANEL_SIGN_IN } from "./panel.js";
 import { logAdminAction, logFailure } from "./operations.js";
 
@@ -12,18 +11,10 @@ const GOOGLE_TOKEN = "https://oauth2.googleapis.com/token";
 const GOOGLE_USERINFO = "https://openidconnect.googleapis.com/v1/userinfo";
 const GOOGLE_CALLBACK_PATH = "/admin/google/callback";
 const TOKEN = /^[a-f0-9]{64}$/;
-
-const legacyPages = new Map([
-  ["/admin", PANEL_HOME],
-  ["/admin/", PANEL_HOME],
-  ["/admin/accounts", PANEL_HOME + "#/accounts"],
-  ["/admin/installations", PANEL_HOME + "#/installations"],
-  ["/admin/incidents", PANEL_HOME + "#/incidents"],
-  ["/admin/billing-check", PANEL_HOME + "#/stripe-check"],
-]);
+const ADMIN_AUTH_PATHS = new Set(["/admin/google", GOOGLE_CALLBACK_PATH, "/admin/sign-out"]);
 
 export function isAdminPath(path) {
-  return path === "/admin" || path.startsWith("/admin/");
+  return ADMIN_AUTH_PATHS.has(path);
 }
 
 const HEADERS = {
@@ -80,7 +71,7 @@ async function googleEmail(fetchImpl, { code, clientID, clientSecret, callback, 
 
 export function createAdminRoutes({ db, origin, clientID, clientSecret, helpers }) {
   const { nowMillis, fetchImpl, normalize, randomToken, timingSafeEqual, digest } = helpers;
-  const callback = origin + GOOGLE_CALLBACK_PATH;
+  const callback = origin ? origin + GOOGLE_CALLBACK_PATH : "";
   const clearSignIn = cookie(SIGN_IN_COOKIE, "", 0);
 
   async function signIn() {
@@ -125,7 +116,7 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, helpers 
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method;
-    if (url.origin !== origin) return reply("Not found.", 404);
+    if (!origin || url.origin !== origin) return reply("Not found.", 404);
 
     try {
       if (method === "GET" && path === "/admin/google") return await signIn();
@@ -138,12 +129,6 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, helpers 
           await logAdminAction(db, "admin.sign_out", session.id, session.id, "applied");
         }
         return redirect(PANEL_SIGN_IN, [cookie(SESSION_COOKIE, "", 0)]);
-      }
-      if (method === "GET" || method === "HEAD") {
-        const destination = legacyPages.get(path);
-        if (destination) return redirect(destination);
-        const incident = /^\/admin\/incidents\/([^/]+)(?:\/log\.txt)?$/.exec(path);
-        if (incident && isDownloadID(incident[1])) return redirect(PANEL_HOME + "#/incidents/" + incident[1] + "/show");
       }
       return reply("Not found.", 404);
     } catch (error) {

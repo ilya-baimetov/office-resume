@@ -3,7 +3,7 @@ import { HttpError, type DataProvider, type GetListParams } from "ra-core";
 export const resources = ["accounts", "downloads", "installations", "incidents", "checkouts", "subscriptions"] as const;
 export type Resource = typeof resources[number];
 export type Row = { id: string; [key: string]: unknown };
-export const signInPath = "/backoffice/sign-in";
+export const signInPath = "/admin/sign-in";
 
 export type AdminAccount = {
   id: string; email: string; access: string; email_verified_at: number | null; trial_ends_at: number | null;
@@ -68,7 +68,7 @@ export function createDataProvider(fetchImpl: typeof fetch = (...args) => fetch(
   const inFlight = new Map<Resource, { rows: Promise<Row[]>; started: number }>();
 
   async function request<T>(path: string, init?: RequestInit): Promise<T> {
-    const result = await fetchImpl("/backoffice/v1" + path, { credentials: "same-origin", ...init });
+    const result = await fetchImpl("/admin/v1" + path, { credentials: "same-origin", ...init });
     const response = await result.json().catch(() => null);
     if (!result.ok) throw new HttpError(response?.detail || response?.errors?.[0]?.message || response?.title ||
       "Back office request failed", result.status, response);

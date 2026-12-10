@@ -75,7 +75,7 @@ test("diagnostic submission links only the verified account, retries safely, and
   assert.equal((await submit({ incidentID: signedOutID, report })).status, 201);
   assert.equal(sql.prepare("SELECT a.email AS account_email FROM incidents i LEFT JOIN accounts a ON a.id = i.account_id WHERE i.id = ?").get(signedOutID).account_email, null);
 
-  const detail = `${origin}/backoffice/v1/incidents/${id}`;
+  const detail = `${origin}/admin/v1/incidents/${id}`;
   const backoffice = request => serveBackoffice(request, { ENTITLEMENTS_DB: db }, now);
   const download = () => backoffice(new Request(detail + "/log.txt", { headers: { cookie } }));
   const unauthorized = await backoffice(new Request(detail + "/log.txt"));
@@ -92,7 +92,7 @@ test("diagnostic submission links only the verified account, retries safely, and
   assert.match(text, /update · relaunch · succeeded · build 39 → 42/);
   assert.ok(!text.includes(email));
 
-  const resolve = headers => backoffice(new Request(origin + "/backoffice/v1/commands", {
+  const resolve = headers => backoffice(new Request(origin + "/admin/v1/commands", {
     method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": "resolve-test", ...headers },
     body: JSON.stringify({ commands: [{ type: "incidents.resolve", args: { id } }] }),
   }));
@@ -174,19 +174,20 @@ test("Google callback uses Worker-compatible fetch and rejects redirects before 
   const signedIn = await signIn();
   assert.equal(signedIn.status, 303);
   const session = signedIn.headers.getSetCookie().find(value => value.startsWith("__Host-office-resume-admin="));
-  assert.equal(signedIn.headers.get("location"), "/backoffice/");
+  assert.equal(signedIn.headers.get("location"), "/admin/");
   const cookie = session.split(";")[0];
-  const dashboard = await app(new Request(origin + "/admin", { headers: { cookie } }));
-  assert.equal(dashboard.status, 303);
-  assert.equal(dashboard.headers.get("location"), "/backoffice/");
-  const versions = await app(new Request(origin + "/admin/installations", { headers: { cookie } }));
-  assert.equal(versions.headers.get("location"), "/backoffice/#/installations");
+  assert.equal((await app(new Request(origin + "/admin/installations", { headers: { cookie } }))).status, 404);
+  assert.equal((await app(new Request("https://office-resume.ilya-baimetov.workers.dev/admin/google"))).status, 404);
+  const disabledApp = createApp({ d1: db }, {
+    env: { ADMIN_GOOGLE_CLIENT_ID: "fixture-id", ADMIN_GOOGLE_CLIENT_SECRET: "fixture-secret", ADMIN_DISABLED: "true" },
+  });
+  assert.equal((await disabledApp(new Request(origin + "/admin/google"))).status, 404);
   const signOut = headers => app(new Request(origin + "/admin/sign-out", { method: "POST", headers: { cookie, ...headers } }));
   assert.equal((await signOut({ Origin: "https://other.example.test" })).status, 403);
   assert.equal(sql.prepare("SELECT count(*) AS count FROM sessions").get().count, 1);
   const signedOut = await signOut({ Origin: origin });
   assert.equal(signedOut.status, 303);
-  assert.equal(signedOut.headers.get("location"), "/backoffice/sign-in");
+  assert.equal(signedOut.headers.get("location"), "/admin/sign-in");
   assert.match(signedOut.headers.get("set-cookie"), /Max-Age=0/);
   assert.equal(sql.prepare("SELECT count(*) AS count FROM sessions").get().count, 0);
 });

@@ -7,7 +7,7 @@ import { digest } from "../src/request-limits.js";
 import { servePanel } from "../src/panel.js";
 
 const origin = "https://officeresume.test";
-const prefix = "/backoffice/v1";
+const prefix = "/admin/v1";
 const fixtureSession = "c".repeat(64);
 
 async function fixture(t) {
@@ -93,17 +93,21 @@ test("the panel API requires an admin cookie and rejects writes from other origi
   assert.equal((await call("/accounts")).status, 401);
 });
 
-test("the panel serves its assets only after admin authentication", async t => {
+test("the panel serves its assets only after admin authentication and stays disabled on staging or workers.dev", async t => {
   const { env } = await fixture(t);
   env.ASSETS = { fetch: async () => new Response("<div>Panel</div>", { headers: { "Content-Type": "text/html" } }) };
-  const url = origin + "/backoffice/";
+  const url = origin + "/admin/";
   const signedOut = await servePanel(new Request(url), env);
   assert.equal(signedOut.status, 303);
-  assert.equal(signedOut.headers.get("location"), "/backoffice/sign-in");
+  assert.equal(signedOut.headers.get("location"), "/admin/sign-in");
   const signedIn = await servePanel(new Request(url, { headers: { Cookie: "__Host-office-resume-admin=" + fixtureSession } }), env);
   assert.equal(signedIn.status, 200);
   assert.equal(signedIn.headers.get("cache-control"), "private, no-store");
   assert.match(signedIn.headers.get("content-security-policy"), /frame-ancestors 'none'/);
+  assert.equal((await servePanel(new Request("https://office-resume.ilya-baimetov.workers.dev/admin/"), env)).status, 404);
+  assert.equal((await servePanel(new Request(url), { ...env, ADMIN_DISABLED: "true" })).status, 404);
+  assert.equal((await serveBackoffice(new Request("https://office-resume.ilya-baimetov.workers.dev/admin/v1/summary"), env)).status, 404);
+  assert.equal((await serveBackoffice(new Request(origin + "/admin/v1/summary"), { ...env, ADMIN_DISABLED: "true" })).status, 404);
 });
 
 test("doorbell uses only committed outbox events and coalesces download-only traffic", async t => {

@@ -27,8 +27,6 @@
     "run_worker_first": [
       "/api",
       "/api/*",
-      "/backoffice",
-      "/backoffice/*",
       "/admin",
       "/admin/*",
       "/downloads/Office-Resume.dmg",
@@ -61,6 +59,7 @@
     ],
     "vars": {
       "SITE_ORIGIN": "https://staging.previews.officeresume.com",
+      "ADMIN_DISABLED": "true",
       "STRIPE_BILLING_RETURN_URL": "https://staging.previews.officeresume.com/",
       "RESEND_FROM_EMAIL": "Office Resume <no-reply@notify.officeresume.com>",
       "STAGING_OWNER_ONLY": "true",

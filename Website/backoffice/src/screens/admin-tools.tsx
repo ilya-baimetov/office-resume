@@ -128,7 +128,7 @@ export function IncidentDetails() {
   return <div className="screen tool-screen">
     <Link className="card-link tool-back" to="/incidents"><ArrowLeft size={15} /> Incidents</Link>
     <div className="screen-heading"><div><h1>Support incident</h1>{row && <p><code>{row.id}</code></p>}</div>
-      {row?.log_available === 1 && <a className={buttonVariants()} href={`/backoffice/v1/incidents/${encodeURIComponent(id)}/log.txt`}>
+      {row?.log_available === 1 && <a className={buttonVariants()} href={`/admin/v1/incidents/${encodeURIComponent(id)}/log.txt`}>
         <Download size={16} /> Download log.txt
       </a>}
     </div>

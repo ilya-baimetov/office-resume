@@ -6,6 +6,7 @@ import { createDeviceRoutes, DeviceLoginStore } from "./device-login.js";
 import { claimLimit, digest } from "./request-limits.js";
 import { isDownloadID, markDownloadInstalled, recordInstallations } from "./downloads.js";
 import { createAdminRoutes, isAdminPath } from "./admin.js";
+import { panelOrigin } from "./panel.js";
 import { randomToken } from "./accounts.js";
 import { D1EntitlementStore } from "./entitlements.js";
 import { receiveIncident } from "./incidents.js";
@@ -235,7 +236,7 @@ export function createApp(store = null, options = {}) {
     if (isAdminPath(path)) {
       const settings = options.env ?? env;
       adminRoutes ??= createAdminRoutes({
-        db: resolvedStore.d1, origin: options.adminOrigin ?? settings.SITE_ORIGIN ?? "https://officeresume.com",
+        db: resolvedStore.d1, origin: "adminOrigin" in options ? options.adminOrigin : panelOrigin(settings),
         clientID: settings.ADMIN_GOOGLE_CLIENT_ID, clientSecret: settings.ADMIN_GOOGLE_CLIENT_SECRET,
         helpers: { nowMillis, fetchImpl, normalize, randomToken, timingSafeEqual, digest },
       });
