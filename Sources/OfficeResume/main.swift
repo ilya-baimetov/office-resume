@@ -296,7 +296,7 @@ func restore(_ snapshot: Snapshot) async throws {
         try await beginNamedEditorCheckpoint(app, views: snapshot.apps[app.rawValue] ?? [])
     }) { app, result in
         switch result {
-        case .success: break
+        case .success(let count): skipped += count
         case .failure(let error as CancellationError): throw error
         case .failure(let error as RecoveryItemsSkipped): skipped += error.count
         case .failure(let error):

@@ -1494,12 +1494,13 @@ func restoreOutlookSession(from file: URL, authorizeOnLaunch: Bool = false,
                            onDraftSkip: @escaping (Int, Error) -> Void = { _, _ in }) async throws {
     let restore = try await beginOutlookRestore(from: file, authorizeOnLaunch: authorizeOnLaunch, metrics: metrics,
                                                 onDraftSkip: onDraftSkip)
-    if case .foreground(let finish) = restore { try await finish() }
+    let skipped = try await restore.finish()
+    if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
 }
 
 func beginOutlookRestore(from file: URL, authorizeOnLaunch: Bool = false,
                          metrics: RecoveryMetrics? = nil,
-                         onDraftSkip: @escaping (Int, Error) -> Void = { _, _ in }) async throws -> HostOperation<Void> {
+                         onDraftSkip: @escaping (Int, Error) -> Void = { _, _ in }) async throws -> HostOperation<Int> {
     let checkpoint = try Data(contentsOf: file)
     let entries = try checkpointEntries(checkpoint)
     if Office.outlook.running == nil {
@@ -1522,7 +1523,7 @@ func beginOutlookRestore(from file: URL, authorizeOnLaunch: Bool = false,
         result = try outlookScript("planned-restore", file: file)
     }
     let liveMainWindows = result["mainWindows"] as? [OutlookEntry]
-    func finish() throws {
+    func finish() throws -> Int {
         try finishOutlookRestore(from: file, process: process, checkpoint: checkpoint, entries: entries,
                                  skippedViews: result["skipped"] as? Int ?? 1, liveMainWindows: liveMainWindows,
                                  metrics: metrics, onDraftSkip: onDraftSkip)
@@ -1530,8 +1531,7 @@ func beginOutlookRestore(from file: URL, authorizeOnLaunch: Bool = false,
     if entries.contains(where: { $0["kind"] as? String == "draftText" }) {
         return .foreground { try finish() }
     }
-    try finish()
-    return .finished(())
+    return .finished(try finish())
 }
 
 // Publish each verified window immediately for interruption recovery, then
@@ -1584,7 +1584,7 @@ func restoreOutlookDrafts(_ entries: [OutlookEntry], progressURL: URL, hash: Str
 
 private func finishOutlookRestore(from file: URL, process: NSRunningApplication, checkpoint: Data,
                                   entries: [OutlookEntry], skippedViews: Int, liveMainWindows: [OutlookEntry]?,
-                                  metrics: RecoveryMetrics?, onDraftSkip: (Int, Error) -> Void) throws {
+                                  metrics: RecoveryMetrics?, onDraftSkip: (Int, Error) -> Void) throws -> Int {
     guard !process.isTerminated else { throw Failure("Outlook closed during recovery.") }
     let progressURL = file.appendingPathExtension("progress.json")
     let hash = Data(SHA256.hash(data: checkpoint)).base64EncodedString()
@@ -1605,5 +1605,5 @@ private func finishOutlookRestore(from file: URL, process: NSRunningApplication,
         catch is CancellationError { throw CancellationError() }
         catch { print("Outlook: skipped folder restore (\(error.localizedDescription))") }
     }
-    if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
+    return skipped
 }

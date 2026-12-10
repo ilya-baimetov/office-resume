@@ -148,7 +148,7 @@ private extension History {
 }
 
 func beginMonitoredRecovery(_ app: Office, history: History, outlookFile: URL,
-                            metrics: RecoveryMetrics? = nil) async throws -> HostOperation<Void> {
+                            metrics: RecoveryMetrics? = nil) async throws -> HostOperation<Int> {
     if app == .outlook {
         return try await beginOutlookRestore(from: outlookFile, authorizeOnLaunch: true, metrics: metrics)
     }
@@ -339,18 +339,16 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     let started = ContinuousClock.now
                     let metrics = supportLog.map { _ in RecoveryMetrics() }
                     do {
-                        let (restoredLaunch, skipped) = try await coordinator.recover {
+                        let receipt = try await coordinator.recover {
                             try await beginPreparedHostRecovery(app, entry: host.positioned(using: old, on: topology),
                                                                 process: process, root: sessionsRoot, metrics: metrics)
                         }
                         try await coordinator.updatePendingHost(app, generation: host.generation, root: sessionsRoot) {
-                            $0.resumedLaunch = restoredLaunch
-                            $0.skippedItems = skipped > 0 ? skipped : nil
-                            $0.quitIncomplete = nil
+                            receipt.record(in: &$0)
                         }
                         let timing = metrics?.snapshot
                         let layout = timing?.windows.flatMap { $0.layoutIncomplete ? Failure($0.layoutIssue) : nil }
-                        let error: (any Error)? = skipped > 0 ? RecoveryItemsSkipped(count: skipped) : layout
+                        let error: (any Error)? = receipt.incomplete.map { $0 as any Error } ?? layout
                         await supportLog?.record(.monitoring, .restore, error == nil ? .succeeded : .failed,
                                                  app: app, error: error, started: started, recovery: timing)
                     } catch is CancellationError {
@@ -372,16 +370,17 @@ func watch(_ directory: URL, wordRoot: URL = wordSessionRoot, setupLaunches: [Of
                     let started = ContinuousClock.now
                     let metrics = supportLog.map { _ in RecoveryMetrics() }
                     do {
-                        try await coordinator.recover {
+                        let skipped = try await coordinator.recover {
                             if app == .outlook, prior.outlook != nil, let replayOutlook {
-                                return .foreground { try await replayOutlook(recoveryFile) }
+                                return .foreground { try await replayOutlook(recoveryFile); return 0 }
                             }
                             if let restoreCheckpoint {
                                 try await restoreCheckpoint(state)
-                                return .finished(())
+                                return .finished(0)
                             }
                             return try await beginMonitoredRecovery(app, history: prior, outlookFile: recoveryFile, metrics: metrics)
                         }
+                        if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
                         try Task.checkCancellation()
                         let timing = metrics?.snapshot
                         let layout = timing?.windows.flatMap { $0.layoutIncomplete ? Failure($0.layoutIssue) : nil }

@@ -226,7 +226,8 @@ final class NamedWindowLayoutTests: XCTestCase {
             let metrics = RecoveryMetrics()
             for _ in 0..<2 {
                 let layout = try await beginNamedEditorCheckpoint(app, views: [first, second], metrics: metrics)
-                if case .foreground(let finish) = layout { try await finish() }
+                let skipped = try await layout.finish()
+                XCTAssertEqual(skipped, 0)
                 let process = try XCTUnwrap(app.running)
                 let landed = try windows(process).compactMap { view -> Window? in
                     let (frame, caption) = readEditorView(view)

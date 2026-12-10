@@ -456,18 +456,12 @@ final class OfficeMenuController: NSObject, NSApplicationDelegate, NSMenuDelegat
             do {
                 _ = quit ? try await quitPlannedOffice(supportLog: supportLog) : try await resumePlannedOffice(supportLog: supportLog)
                 await supportLog.record(command, .finish, .succeeded, started: started)
-            } catch let warning as QuitRecoveryWarning {
-                issue = ("Office closed. Check your recent work", warning.details)
-                await supportLog.record(command, .finish, .succeeded, error: warning, started: started)
+            } catch let notice as OfficeRecoveryNotice {
+                issue = notice.presentation
+                await supportLog.record(command, .finish, notice.outcome, error: notice, started: started)
             } catch {
-                if quit { issue = ("Quit Office was incomplete", error.localizedDescription) }
-                else if let layout = error as? ResumeLayoutIssue {
-                    if !layout.otherErrors.isEmpty {
-                        issue = ("Some Office windows could not be restored", layout.otherErrors.joined(separator: "\n"))
-                    }
-                } else {
-                    issue = ("Some Office windows could not be restored", error.localizedDescription)
-                }
+                let kind: OfficeRecoveryNotice.Kind = quit ? .incompleteQuit : .incompleteRestore
+                issue = OfficeRecoveryNotice(kind: kind, details: error.localizedDescription).presentation
                 await supportLog.record(command, .finish, .failed, error: error, started: started)
             }
             commandTask = nil

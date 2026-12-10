@@ -15,8 +15,7 @@ private struct EditorInstance: Codable, Equatable {
         guard let process = app.running, !process.isTerminated, let launch = process.launchDate else {
             throw Failure("Cannot identify the running editor")
         }
-        self.pid = process.processIdentifier
-        self.launch = launch
+        self.init(pid: process.processIdentifier, launch: launch)
     }
 }
 
@@ -953,11 +952,10 @@ func resolveEditorWindows(_ app: Office, observations: [(window: Window, caption
     return EditorWindowCapture(windows: entries, incomplete: incomplete)
 }
 
-func beginNamedEditorCheckpoint(_ app: Office, views: [Window], metrics: RecoveryMetrics? = nil) async throws -> HostOperation<Void> {
+func beginNamedEditorCheckpoint(_ app: Office, views: [Window], metrics: RecoveryMetrics? = nil) async throws -> HostOperation<Int> {
     let paths = Set(views.compactMap(\.file))
     guard !paths.isEmpty else {
-        if !views.isEmpty { throw RecoveryItemsSkipped(count: views.count) }
-        return .finished(())
+        return .finished(views.count)
     }
     let host = try EditorAdapter(app, retryInventory: false)
     let process = try await runningEditor(app)
@@ -971,7 +969,7 @@ func beginNamedEditorCheckpoint(_ app: Office, views: [Window], metrics: Recover
     if pending.count < restored.count { metrics?.addWindows(WindowRestoreCounts(placed: restored.count - pending.count)) }
     return try await beginNamedWindowLayout(app: app, savedWindows: pending,
                                        process: process, inventory: inventory, identity: identity, metrics: metrics) {
-        if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
+        skipped
     }
 }
 
@@ -1227,14 +1225,20 @@ func prepareEditorSession(_ app: Office, in directory: URL, checkpoint: [Window]
     return nil
 }
 
-func closeEditorDocuments(_ app: Office, in directory: URL) async throws {
-    let host = try EditorAdapter(app)
+func closeEditorDocuments(_ app: Office, in directory: URL, process captured: NSRunningApplication? = nil) async throws {
     var state = try EditorInventory.load(directory, app)
+    // Launch Services may briefly omit an editor while windows are closing.
+    // Keep the exact process captured by Quit Office for every exit check.
+    guard let process = captured ?? app.running, !process.isTerminated,
+          process.processIdentifier == state.instance.pid, process.launchDate == state.instance.launch else {
+        throw Failure("Editor relaunched before quit")
+    }
+    let host = try EditorAdapter(app)
     var issues: [String] = []
     var untitledIssue = false
     let initial = Dictionary(grouping: try host.list(), by: \.path)
+    guard !process.isTerminated else { throw Failure("Editor closed before quit verification") }
     if state.nativeQuit == true {
-        guard try EditorInstance(app) == state.instance else { throw Failure("Editor relaunched before quit") }
         let expected = Set(state.items.map(\.path))
         guard Set(initial.keys).isSubset(of: expected),
               initial.values.allSatisfy({ $0.count == 1 }) else {
@@ -1247,7 +1251,7 @@ func closeEditorDocuments(_ app: Office, in directory: URL) async throws {
     for i in state.items.indices where !state.items[i].closed {
         let item = state.items[i]
         do {
-            guard try EditorInstance(app) == state.instance else { throw Failure("Editor relaunched before close") }
+            guard !process.isTerminated else { throw Failure("Editor closed before document verification") }
             guard item.protected else { throw Failure("Document has no completed save") }
             let capture = item.captureURL(directory, host.ext)
             let path = item.path.isEmpty ? capture.path : item.path
@@ -1266,7 +1270,7 @@ func closeEditorDocuments(_ app: Office, in directory: URL) async throws {
     }
     if untitledIssue { issues.append("Some untitled documents could not be closed individually.") }
     try state.write(directory, durable: true)
-    guard try EditorInstance(app) == state.instance else { throw Failure("Editor relaunched before quit") }
+    guard !process.isTerminated else { throw Failure("Editor closed before quit verification") }
     if try !host.list().isEmpty { issues.append("Some documents could not be closed individually.") }
     if !issues.isEmpty { throw Failure(issues.joined(separator: "\n")) }
 }

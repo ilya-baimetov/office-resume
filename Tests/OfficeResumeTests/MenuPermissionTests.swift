@@ -3,6 +3,21 @@ import XCTest
 @testable import OfficeResume
 
 final class MenuPermissionTests: XCTestCase {
+    func testRecoveryNoticeShowsUnverifiedWorkAndKeepsLayoutDetailsInDiagnostics() {
+        let quit = OfficeRecoveryNotice(kind: .unverifiedQuit, details: "Outlook could not verify its draft.")
+        XCTAssertEqual(quit.outcome, .succeeded)
+        XCTAssertEqual(quit.presentation?.details, quit.details)
+
+        let layout = OfficeRecoveryNotice(kind: .layoutOnly, details: "One placement was not restored.")
+        XCTAssertNil(layout.presentation)
+        XCTAssertEqual(layout.localizedDescription, layout.details)
+
+        let restore = OfficeRecoveryNotice(kind: .incompleteRestore, details: "One document is missing.", layoutDetails: layout.details)
+        XCTAssertEqual(restore.outcome, .failed)
+        XCTAssertEqual(restore.presentation?.details, restore.details)
+        XCTAssertTrue(restore.localizedDescription.contains(layout.details))
+    }
+
     @MainActor
     func testAccessibilityRowShowsPermissionAndOpensSettingsInBothStates() throws {
         let controller = OfficeMenuController()

@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import OfficeResume
 
@@ -244,6 +245,26 @@ final class PlannedSessionTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: stage.path))
     }
 
+    func testCloseRejectsACheckpointFromAnotherProcessBeforeReadingDocuments() async throws {
+        let process = NSRunningApplication.current
+        let app = Office.word
+        let checkpoint: [String: Any] = [
+            "version": 1, "app": app.rawValue, "items": [], "nativeQuit": true,
+            "instance": ["pid": -1, "launch": 10] as [String: Any],
+        ]
+        let file = root.appendingPathComponent("editor.json")
+        let data = try JSONSerialization.data(withJSONObject: checkpoint)
+        try data.write(to: file)
+
+        do {
+            try await closeEditorDocuments(app, in: root, process: process)
+            XCTFail("A different process must not authorize closing current documents.")
+        } catch let error as Failure {
+            XCTAssertEqual(error.localizedDescription, "Editor relaunched before quit")
+        }
+        XCTAssertEqual(try Data(contentsOf: file), data)
+    }
+
     func testFailedSaveStillRequestsNormalQuitAndRetriesWithForceOnlyIfNeeded() async throws {
         var requests: [Bool] = []
         let warnings = try await finishPlannedQuit(prepareForExit: { throw Failure("Could not verify draft") }) { force in
@@ -279,6 +300,28 @@ final class PlannedSessionTests: XCTestCase {
         XCTAssertEqual(calls.count, 2)
         XCTAssertTrue(report.failures.isEmpty)
         XCTAssertEqual(try PlannedSession.read(root)?.hosts[Office.outlook.rawValue]?.generation, earlier.generation)
+    }
+
+    func testPartialRecoveryReceiptKeepsForegroundWorkDeferred() async throws {
+        let launch = Date()
+        var began = false
+        let result = try HostOperation<Int>.foreground {
+            began = true
+            return 2
+        }.map { HostRestoreReceipt(launch: launch, skipped: $0) }
+
+        XCTAssertFalse(began)
+        let receipt = try await result.finish()
+        XCTAssertTrue(began)
+        XCTAssertEqual(receipt.incomplete?.count, 2)
+        var entry = PlannedHost(generation: UUID(), launch: launch, pid: 42, windows: [], quitIncomplete: true)
+        receipt.record(in: &entry)
+        XCTAssertEqual(entry.resumedLaunch, launch)
+        XCTAssertEqual(entry.skippedItems, 2)
+        XCTAssertNil(entry.quitIncomplete)
+
+        HostRestoreReceipt(launch: launch, skipped: 0).record(in: &entry)
+        XCTAssertNil(entry.skippedItems)
     }
 
     func testBackgroundWorkOverlapsAndForegroundWaitsForCompletions() async throws {

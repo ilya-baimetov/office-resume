@@ -177,10 +177,19 @@ private func runningHost(_ app: Office) throws -> (NSRunningApplication, Date) {
 private struct OfficeHostAdapter {
     let prepareNew: (_ folder: URL, _ stagedURL: URL, _ entry: PlannedHost, _ history: History?) async throws -> HostOperation<PlannedHost>
     let prepareExisting: (_ folder: URL) async throws -> Void
-    let closeBeforeQuit: (_ folder: URL) async throws -> (() throws -> Void)?
-    let resume: (_ process: NSRunningApplication, _ launch: Date, _ folder: URL,
-                 _ entry: PlannedHost, _ launchingWithoutWindows: Bool,
-                 _ outstandingOutlook: [PlannedHost], _ metrics: RecoveryMetrics?) async throws -> HostOperation<(Date, Int)>
+    let closeBeforeQuit: (_ folder: URL, _ process: NSRunningApplication) async throws -> (() throws -> Void)?
+    let restore: (_ process: NSRunningApplication, _ folder: URL, _ entry: PlannedHost,
+                  _ launchingWithoutWindows: Bool, _ waitsForOlderDrafts: Bool,
+                  _ metrics: RecoveryMetrics?) async throws -> HostOperation<Int>
+
+    func resume(_ process: NSRunningApplication, _ launch: Date, _ folder: URL,
+                _ entry: PlannedHost, _ launchingWithoutWindows: Bool,
+                _ waitsForOlderDrafts: Bool, _ metrics: RecoveryMetrics?) async throws -> HostOperation<HostRestoreReceipt> {
+        try await restore(process, folder, entry, launchingWithoutWindows, waitsForOlderDrafts, metrics).map { skipped in
+            guard !process.isTerminated else { throw Failure("The application closed during recovery.") }
+            return HostRestoreReceipt(launch: launch, skipped: skipped)
+        }
+    }
 
     static func forApp(_ app: Office) -> OfficeHostAdapter {
         switch app {
@@ -210,37 +219,16 @@ private struct OfficeHostAdapter {
                     }
                 },
                 prepareExisting: { _ in },
-                closeBeforeQuit: { folder in
+                closeBeforeQuit: { folder, _ in
                     try validateOutlookBeforeQuit(at: folder.appendingPathComponent("outlook.json"))
                 },
-                resume: { process, launch, folder, _, _, outstandingOutlook, metrics in
+                restore: { _, folder, _, _, waitsForOlderDrafts, metrics in
                     let file = folder.appendingPathComponent("outlook.json")
-                    func completed(_ skipped: Int) throws -> (Date, Int) {
-                        guard !process.isTerminated else { throw Failure("The application closed during recovery.") }
-                        return (launch, skipped)
+                    if waitsForOlderDrafts {
+                        // Older drafts and the current session share Outlook's selection.
+                        return .foreground { try await beginOutlookRestore(from: file, metrics: metrics).finish() }
                     }
-                    // Recovery generations share Outlook windows and Drafts selection.
-                    // Finish older generations before restoring the latest Outlook state.
-                    if !outstandingOutlook.isEmpty {
-                        return .foreground {
-                            do { try await restoreOutlookSession(from: file, metrics: metrics) }
-                            catch let partial as RecoveryItemsSkipped { return try completed(partial.count) }
-                            return try completed(0)
-                        }
-                    }
-                    do {
-                        switch try await beginOutlookRestore(from: file, metrics: metrics) {
-                        case .finished: return .finished(try completed(0))
-                        case .foreground(let finish):
-                            return .foreground {
-                                do { try await finish() }
-                                catch let partial as RecoveryItemsSkipped { return try completed(partial.count) }
-                                return try completed(0)
-                            }
-                        }
-                    } catch let partial as RecoveryItemsSkipped {
-                        return .finished(try completed(partial.count))
-                    }
+                    return try await beginOutlookRestore(from: file, metrics: metrics)
                 }
             )
         case .word, .excel, .powerpoint:
@@ -256,20 +244,13 @@ private struct OfficeHostAdapter {
                 prepareExisting: { folder in
                     try await prepareEditorSession(app, in: folder)
                 },
-                closeBeforeQuit: { folder in
-                    try await closeEditorDocuments(app, in: folder)
+                closeBeforeQuit: { folder, process in
+                    try await closeEditorDocuments(app, in: folder, process: process)
                     return nil
                 },
-                resume: { process, launch, folder, entry, launchingWithoutWindows, _, metrics in
-                    func completed(_ skipped: Int) throws -> (Date, Int) {
-                        guard !process.isTerminated else { throw Failure("The application closed during recovery.") }
-                        return (launch, skipped)
-                    }
-                    switch try await beginEditorSessionRestore(app, from: folder, process: process, savedWindows: entry.windows,
-                                                               capturedWithoutWindows: launchingWithoutWindows, metrics: metrics) {
-                    case .finished(let skipped): return .finished(try completed(skipped))
-                    case .foreground(let finish): return .foreground { try completed(await finish()) }
-                    }
+                restore: { process, folder, entry, launchingWithoutWindows, _, metrics in
+                    try await beginEditorSessionRestore(app, from: folder, process: process, savedWindows: entry.windows,
+                                                        capturedWithoutWindows: launchingWithoutWindows, metrics: metrics)
                 }
             )
         }
@@ -295,7 +276,7 @@ private func quitCapturedHost(_ app: Office, entry: PlannedHost?, root: URL,
 
     return try await finishPlannedQuit(prepareForExit: {
         if let entry, !process.isTerminated {
-            let verify = try await OfficeHostAdapter.forApp(app).closeBeforeQuit(entry.directory(app, in: root))
+            let verify = try await OfficeHostAdapter.forApp(app).closeBeforeQuit(entry.directory(app, in: root), process)
             try verify?()
         }
     }, requestExit: { force in
@@ -327,6 +308,32 @@ func finishPlannedQuit(prepareForExit: () async throws -> Void,
 enum HostOperation<T> {
     case finished(T)
     case foreground(() async throws -> T)
+
+    func map<U>(_ transform: @escaping (T) throws -> U) throws -> HostOperation<U> {
+        switch self {
+        case .finished(let value): return .finished(try transform(value))
+        case .foreground(let finish): return .foreground { try await transform(finish()) }
+        }
+    }
+
+    func finish() async throws -> T {
+        switch self {
+        case .finished(let value): return value
+        case .foreground(let finish): return try await finish()
+        }
+    }
+}
+
+struct HostRestoreReceipt {
+    let launch: Date
+    let skipped: Int
+    var incomplete: RecoveryItemsSkipped? { skipped > 0 ? RecoveryItemsSkipped(count: skipped) : nil }
+
+    func record(in entry: inout PlannedHost) {
+        entry.resumedLaunch = launch
+        entry.skippedItems = incomplete?.count
+        entry.quitIncomplete = nil
+    }
 }
 
 /// Workers own different host journals. Only the completion consumer changes the shared ledger.
@@ -427,7 +434,7 @@ private func prepareHost(_ app: Office, process: NSRunningApplication, previous:
 }
 
 func beginPreparedHostRecovery(_ app: Office, entry: PlannedHost, process: NSRunningApplication,
-                               root: URL, metrics: RecoveryMetrics? = nil) async throws -> HostOperation<(Date, Int)> {
+                               root: URL, metrics: RecoveryMetrics? = nil) async throws -> HostOperation<HostRestoreReceipt> {
     guard let launch = process.launchDate else { throw Failure("The application launch is unidentified.") }
     let folder = entry.directory(app, in: root)
     _ = try profileDestination(folder.path)
@@ -438,12 +445,29 @@ func beginPreparedHostRecovery(_ app: Office, entry: PlannedHost, process: NSRun
     }
     // Older Outlook generations belong to separate sessions. The explicit
     // Resume operation reconciles those in their original order.
-    return try await OfficeHostAdapter.forApp(app).resume(process, launch, folder, entry, false, [], metrics)
+    return try await OfficeHostAdapter.forApp(app).resume(process, launch, folder, entry, false, false, metrics)
 }
 
-struct QuitRecoveryWarning: LocalizedError {
+struct OfficeRecoveryNotice: LocalizedError {
+    enum Kind { case unverifiedQuit, incompleteQuit, incompleteRestore, layoutOnly }
+
+    let kind: Kind
     let details: String
-    var errorDescription: String? { details }
+    var layoutDetails: String? = nil
+
+    var errorDescription: String? { [details, layoutDetails].compactMap { $0 }.joined(separator: "\n") }
+    var outcome: SupportOutcome { kind == .unverifiedQuit ? .succeeded : .failed }
+
+    var presentation: (title: String, details: String)? {
+        let title: String
+        switch kind {
+        case .unverifiedQuit: title = "Office closed. Check your recent work"
+        case .incompleteQuit: title = "Quit Office was incomplete"
+        case .incompleteRestore: title = "Some Office windows could not be restored"
+        case .layoutOnly: return nil
+        }
+        return (title, details)
+    }
 }
 
 struct OfficeQuitReport {
@@ -540,8 +564,8 @@ func quitPlannedOffice(root: URL = plannedSessionRoot, apps: [Office] = Office.a
         return try await quitCapturedHost(app, entry: entry, root: root, process: process)
     }
     let warnings = preparationWarnings + report.warnings
-    if !report.failures.isEmpty { throw Failure((report.failures + warnings).joined(separator: "\n")) }
-    if !warnings.isEmpty { throw QuitRecoveryWarning(details: warnings.joined(separator: "\n")) }
+    if !report.failures.isEmpty { throw OfficeRecoveryNotice(kind: .incompleteQuit, details: (report.failures + warnings).joined(separator: "\n")) }
+    if !warnings.isEmpty { throw OfficeRecoveryNotice(kind: .unverifiedQuit, details: warnings.joined(separator: "\n")) }
     return "Office session saved and closed"
 }
 
@@ -585,7 +609,7 @@ func publishAndQuit(_ session: PlannedSession, apps: [Office], prepared: Set<Off
                let replacement = checkpoint?.hosts[app.rawValue] {
                 retireSupersededEditorInventory(app, previous: older, replacement: replacement, root: root)
             }
-            let warning = notes.isEmpty ? nil : QuitRecoveryWarning(details: notes.joined(separator: "\n"))
+            let warning = notes.isEmpty ? nil : OfficeRecoveryNotice(kind: .unverifiedQuit, details: notes.joined(separator: "\n"))
             await supportLog?.record(.quitOffice, .close, .succeeded, app: app, error: warning, started: closeStarted)
             report.warnings += notes.map { "\(app.displayName): \($0)" }
         case .failure(let error):
@@ -601,12 +625,6 @@ func publishAndQuit(_ session: PlannedSession, apps: [Office], prepared: Set<Off
         }
     }
     return report
-}
-
-struct ResumeLayoutIssue: LocalizedError {
-    let details: String
-    let otherErrors: [String]
-    var errorDescription: String? { ([details] + otherErrors).joined(separator: "\n") }
 }
 
 func checkpointForResume(_ current: PlannedHost, _ staged: PlannedHost) -> PlannedHost {
@@ -667,7 +685,7 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
     let restoreStarted = ContinuousClock.now
     let metrics = Dictionary(uniqueKeysWithValues: apps.map { ($0, RecoveryMetrics()) })
     let topology = await MainActor.run { EditorDisplayTopology.current() }
-    try await runHostOperations(apps, perform: { app -> HostOperation<(Date, Int)?> in
+    try await runHostOperations(apps, perform: { app -> HostOperation<HostRestoreReceipt?> in
         if app == .word && shouldResumeLegacyWord {
             return .foreground {
                 guard let wordLock = try WordCommandLock(wordSessionRoot) else { throw Failure("Word recovery is in progress.") }
@@ -687,9 +705,9 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
                     return nil
                 }
             }
-            switch try await beginMonitoredRecovery(app, history: history, outlookFile: recoveryFile, metrics: metrics[app]) {
-            case .finished: return .finished(nil)
-            case .foreground(let finish): return .foreground { try await finish(); return nil }
+            return try await beginMonitoredRecovery(app, history: history, outlookFile: recoveryFile, metrics: metrics[app]).map { skipped in
+                if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
+                return nil
             }
         }
         if sources[app] == nil { return .finished(nil) }
@@ -708,13 +726,10 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
         if let expectedPID, process.processIdentifier != expectedPID {
             throw Failure("The editor relaunched before recovery.")
         }
-        switch try await OfficeHostAdapter.forApp(app).resume(
+        return try await OfficeHostAdapter.forApp(app).resume(
             process, launch, folder, entry.positioned(using: monitored[app], on: topology),
-            launchingWithoutWindows, outstandingOutlook, metrics[app]
-        ) {
-        case .finished(let result): return .finished(result)
-        case .foreground(let finish): return .foreground { try await finish() }
-        }
+            launchingWithoutWindows, !outstandingOutlook.isEmpty, metrics[app]
+        ).map { Optional($0) }
     }, beforeForeground: {
         for prior in outstandingOutlook {
             do {
@@ -733,17 +748,15 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
         let layoutFailure = timing?.windows.flatMap { $0.layoutIncomplete ? Failure($0.layoutIssue) : nil }
         if let layoutFailure { layoutIssues.append("\(app):\n\(layoutFailure.localizedDescription)") }
         do {
-            if let (launch, skipped) = try result.get(), var entry = hosts[app.rawValue] {
-                entry.resumedLaunch = launch
-                entry.skippedItems = skipped > 0 ? skipped : nil
-                entry.quitIncomplete = nil
+            if let receipt = try result.get(), var entry = hosts[app.rawValue] {
+                receipt.record(in: &entry)
                 var candidate = saved
                 candidate.hosts[app.rawValue] = entry
                 try saved.publish(candidate, to: root)
                 if interrupted[app.rawValue]?.generation == entry.generation {
                     try FileManager.default.removeItem(at: preparingFile(app, in: root))
                 }
-                if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
+                if let incomplete = receipt.incomplete { throw incomplete }
             }
             await supportLog?.record(.resumeOffice, .restore, layoutFailure == nil ? .succeeded : .failed,
                                      app: app, error: layoutFailure, started: restoreStarted, recovery: timing)
@@ -759,7 +772,10 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
             } catch { errors.append("\(app): \(error.localizedDescription)") }
         }
     }
-    if !layoutIssues.isEmpty { throw ResumeLayoutIssue(details: layoutIssues.joined(separator: "\n\n"), otherErrors: errors) }
-    if !errors.isEmpty { throw Failure(errors.joined(separator: "\n")) }
+    if !errors.isEmpty {
+        throw OfficeRecoveryNotice(kind: .incompleteRestore, details: errors.joined(separator: "\n"),
+                                   layoutDetails: layoutIssues.isEmpty ? nil : layoutIssues.joined(separator: "\n\n"))
+    }
+    if !layoutIssues.isEmpty { throw OfficeRecoveryNotice(kind: .layoutOnly, details: layoutIssues.joined(separator: "\n\n")) }
     return "Saved Office session restored"
 }
