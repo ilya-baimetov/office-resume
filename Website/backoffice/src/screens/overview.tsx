@@ -26,7 +26,10 @@ export function Overview() {
       <div><h1>Overview</h1><p>Downloads, access, and purchases at a glance.</p></div>
       <div className="screen-actions">
         {data && <span className="updated">Updated {updated.format(data.generatedAt)}</span>}
-        <Button variant="outline" onClick={() => void refetch()} disabled={isFetching}><RefreshCw className={isFetching ? "is-spinning" : ""} /> Refresh</Button>
+        <Button variant="outline" onClick={() => void refetch()} disabled={isFetching} aria-busy={isFetching}>
+          <RefreshCw aria-hidden="true" className={isFetching ? "is-spinning" : ""} />
+          {isFetching ? "Refreshing…" : "Refresh metrics"}
+        </Button>
       </div>
     </div>
     {error && <p className="feedback error" role="alert">{error.message}</p>}
