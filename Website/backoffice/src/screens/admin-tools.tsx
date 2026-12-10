@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
 import { ArrowLeft, Download } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Confirm } from "@/components/admin/confirm";
 import { office, signInPath, type DeletionPreview } from "@/lib/dataProvider";
 
@@ -128,9 +128,9 @@ export function IncidentDetails() {
   return <div className="screen tool-screen">
     <Link className="card-link tool-back" to="/incidents"><ArrowLeft size={15} /> Incidents</Link>
     <div className="screen-heading"><div><h1>Support incident</h1>{row && <p><code>{row.id}</code></p>}</div>
-      {row?.log_available === 1 && <Button nativeButton={false} render={<a href={`/backoffice/v1/incidents/${encodeURIComponent(id)}/log.txt`} />}>
+      {row?.log_available === 1 && <a className={buttonVariants()} href={`/backoffice/v1/incidents/${encodeURIComponent(id)}/log.txt`}>
         <Download size={16} /> Download log.txt
-      </Button>}
+      </a>}
     </div>
     {incident.error && <LoadError error={incident.error} />}
     {incident.isPending && <p role="status">Loading incident…</p>}

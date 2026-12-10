@@ -9,7 +9,7 @@ export const panelOrigin = env => env.SITE_ORIGIN ?? "https://officeresume.com";
 const security = {
   "cache-control": "private, no-store",
   "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
-  "referrer-policy": "no-referrer",
+  "referrer-policy": "same-origin",
   "x-content-type-options": "nosniff",
 };
 

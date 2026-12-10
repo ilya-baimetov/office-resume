@@ -2,7 +2,7 @@ import { useState, type FormEvent, type ReactNode } from "react";
 import { useGetList, useRefresh, type HttpError } from "ra-core";
 import { Link } from "react-router-dom";
 import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Search, UserPlus } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Confirm } from "@/components/admin/confirm";
 import { office, signInPath, type Command, type Resource, type Row } from "@/lib/dataProvider";
@@ -138,7 +138,7 @@ export function Records({ name }: { name: string }) {
 
   return <div className="screen">
     <div className="screen-heading"><div><h1>{view.title}</h1><p>{view.description}</p></div>
-      {name === "checkouts" || name === "subscriptions" ? <Button variant="outline" nativeButton={false} render={<Link to="/stripe-check" />}>Stripe release check</Button> : null}
+      {name === "checkouts" || name === "subscriptions" ? <Link className={buttonVariants({ variant: "outline" })} to="/stripe-check">Stripe release check</Link> : null}
     </div>
     {name === "free" && <form className="surface grant-form" onSubmit={grant}>
       <div><h2>Grant access</h2><p>Complimentary access stays active until revoked.</p></div>
