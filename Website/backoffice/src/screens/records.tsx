@@ -136,13 +136,13 @@ export function Records({ name }: { name: string }) {
 
   return <div className="screen">
     <div className="screen-heading"><div><h1>{view.title}</h1><p>{view.description}</p></div>
-      {name === "checkouts" || name === "subscriptions" ? <Button variant="outline" render={<a href="/admin/billing-check" />}>Stripe release check <ExternalLink size={15} /></Button> : null}
+      {name === "checkouts" || name === "subscriptions" ? <Button variant="outline" nativeButton={false} render={<a href="/admin/billing-check" />}>Stripe release check <ExternalLink size={15} /></Button> : null}
     </div>
     {name === "free" && <form className="surface grant-form" onSubmit={grant}>
       <div><h2>Grant access</h2><p>Complimentary access stays active until revoked.</p></div>
       <div className="grant-controls"><label className="sr-only" htmlFor="recipient">Account email</label>
         <Input id="recipient" type="email" placeholder="name@example.com" value={recipient} onChange={event => setRecipient(event.target.value)} required maxLength={254} />
-        <Button disabled={busy || !recipient.trim()}><UserPlus size={17} /> Grant access</Button>
+        <Button type="submit" disabled={busy || !recipient.trim()}><UserPlus size={17} /> Grant access</Button>
       </div>
     </form>}
     {notice && <p className={`feedback ${notice.error ? "error" : "success"}`} role={notice.error ? "alert" : "status"}>{notice.text}</p>}
