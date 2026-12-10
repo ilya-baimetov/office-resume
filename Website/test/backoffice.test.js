@@ -99,7 +99,7 @@ test("the panel serves its assets only after admin authentication", async t => {
   const url = origin + "/backoffice/";
   const signedOut = await servePanel(new Request(url), env);
   assert.equal(signedOut.status, 303);
-  assert.equal(signedOut.headers.get("location"), "/admin");
+  assert.equal(signedOut.headers.get("location"), "/backoffice/sign-in");
   const signedIn = await servePanel(new Request(url, { headers: { Cookie: "__Host-office-resume-admin=" + fixtureSession } }), env);
   assert.equal(signedIn.status, 200);
   assert.equal(signedIn.headers.get("cache-control"), "private, no-store");

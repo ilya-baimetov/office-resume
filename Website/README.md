@@ -84,25 +84,25 @@ SELECT d.id, datetime(d.downloaded_at / 1000, 'unixepoch') AS downloaded_utc,
 FROM downloads d LEFT JOIN accounts a ON a.id = d.account_id ORDER BY d.downloaded_at DESC;
 ```
 
-## Dashboard
+## Back-office operations
 
 See the [D1 design](D1-schema.md) for table keys, ownership, checkout eligibility and dashboard relationships. Complimentary access is perpetual until an administrator resets it.
 
-Open [officeresume.com/admin](https://officeresume.com/admin) and sign in with Google. The dashboard shows downloads, installations, and activations. Filter by milestone or search for an email or download ID.
+Open the [Office Resume back office](https://officeresume.com/backoffice/) and sign in with Google. The Overview shows downloads, installations, and activations. Use the sidebar to review records.
 
-Use **Complimentary access** to grant or remove free product access. The recipient verifies their email through the app's regular sign-in. A complimentary grant leaves existing Stripe subscriptions in place. When a grant is removed, the app falls back to the account's trial or paid access when it next checks the server.
+Use **Free Users** to grant or remove complimentary access. The recipient verifies their email through the app's regular sign-in. A complimentary grant leaves existing Stripe subscriptions in place. When a grant is removed, the app falls back to the account's trial or paid access when it next checks the server.
 
 `accounts.is_admin` grants dashboard eligibility. Google sign-in issues an admin session. The Google OAuth client uses `https://officeresume.com/admin/google/callback` and requests the `openid email` scopes. Add authorized dashboard administrators to Google Auth Platform's test audience while the project is in testing mode.
 
-Use **Account lookup** to inspect access and active app sessions by email or revoke all app sessions for an account. **Recheck in Stripe** re-reads a lifetime checkout, its successful charge and disputes. Use it when a refund or dispute event was missed or a D1 restore rolled back a bound checkout or receipt. Stripe API keys used for billing need read access to PaymentIntents, charges and disputes.
+Search by email in **Accounts**, then open **Details** to inspect access, app sessions, and Stripe receipts. The Accounts list can revoke all app sessions for an account. **Recheck in Stripe** re-reads a subscription or a lifetime checkout, including the successful charge and disputes for a lifetime payment. Use it when a refund or dispute event was missed or a D1 restore rolled back a bound checkout or receipt. Stripe API keys used for billing need read access to PaymentIntents, charges and disputes.
 
-For an account-deletion request, verify the requester's identity and open **Preview account deletion** in Account lookup. Use the inventory to plan session revocation, diagnostic log removal, and detachment of analytics and support data. For paid accounts, review active subscriptions, open Checkout Sessions, and lifetime entitlements before touching the account. Keep the billing history and check Stripe for billing records that lack a current D1 link. The preview is read-only.
+For an account-deletion request, verify the requester's identity and open **Preview account deletion** from the account’s details. Use the inventory to plan session revocation, diagnostic log removal, and detachment of analytics and support data. For paid accounts, review active subscriptions, open Checkout Sessions, and lifetime entitlements before touching the account. Keep the billing history and check Stripe for billing records that lack a current D1 link. The preview is read-only.
 
 The installed app reports each observed build with a random installation ID and its existing account session. Each installation and build pair counts once and belongs to the verified email on its first report. A returning customer can link a fresh DMG download or in-app update to the same verified account after installation. A release before 0.4.4 can download an update that counts in **Downloads**, though the older app does not carry its download ID across the relaunch.
 
 ## Web back office
 
-Open `/backoffice/` on the Website Worker and sign in through the existing admin page. The dashboard reads metrics, the weekly funnel and record lists through the cookie-authenticated `/backoffice/v1` API. Complimentary access, account-wide app sign-out and incident resolution use named commands. Stripe rechecks and account deletion stay in the Website admin.
+The Worker serves the control panel at `/backoffice/` and redirects the previous admin dashboard there. Google sign-in still returns through `/admin/google/callback`. The panel reads metrics and records through the cookie-authenticated `/backoffice/v1` API. Complimentary access, account-wide app sign-out and incident resolution use named commands. The Checkouts and Subscriptions pages link to the read-only Stripe release check.
 
 The API requires same-origin writes and an `Idempotency-Key` for each command request. D1 guards check expected values in the same transaction as the change, audit and replay result. The generated OpenAPI contract is at `/backoffice/v1/openapi.json` after admin sign-in.
 
@@ -116,7 +116,7 @@ For a backend-only release, `python3 scripts/publish-release.py --prepare-live` 
 
 **Send Report** submits a bounded, structured version of the preview to `/api/support/incidents`. The incident row holds the log and, for a valid signed-in session, the verified account ID. Signed-out submissions are allowed and rate-limited. The same incident ID is reused on retry.
 
-The back office **Incidents** list displays incident status and opens details in the authenticated support dashboard. The dashboard provides the text export. The Worker removes expired log contents. The exported text leaves out the account email.
+The back office **Incidents** list displays status and opens an incident’s details. The detail screen provides the text export while the diagnostic log is available. The Worker removes expired log contents. The exported text leaves out the account email.
 
 ### D1 backup export
 

@@ -3,6 +3,30 @@ import { HttpError, type DataProvider, type GetListParams } from "ra-core";
 export const resources = ["accounts", "downloads", "installations", "incidents", "checkouts", "subscriptions"] as const;
 export type Resource = typeof resources[number];
 export type Row = { id: string; [key: string]: unknown };
+export const signInPath = "/backoffice/sign-in";
+
+export type AdminAccount = {
+  id: string; email: string; access: string; email_verified_at: number | null; trial_ends_at: number | null;
+  plan: string | null; status: string | null; period_ends_at: number | null; stripe_synced_at: number | null; updates_until: number | null;
+  sessions: { created_at: number; expires_at: number }[];
+  checkouts: {
+    id: string; plan: string | null; state: string; paid_at: number | null; updates_until: number | null;
+    refunded_cents: number; dispute_status: string | null; license_revoked_at: number | null; subscription_status: string | null;
+  }[];
+};
+
+export type DeletionPreview = {
+  email: string; is_admin: 0 | 1; sessions: number; challenges: number; receipts: number; pending_checkouts: number;
+  unused_checkouts: number; subscriptions: number; downloads: number; installations: number; incidents: number; incident_logs: number;
+};
+
+export type AdminIncident = {
+  id: string; account_email: string | null; received_at: number; app_version: string; build: number | null;
+  resolved_at: number | null; log_expires_at: number | null; log_available: 0 | 1;
+};
+
+export type StripeCheck = { name: string; ok: boolean; detail: string };
+
 export type Command = {
   type: string;
   args: Record<string, unknown>;
@@ -77,10 +101,13 @@ export function createDataProvider(fetchImpl: typeof fetch = (...args) => fetch(
 
   async function list(resourceText: string, params: GetListParams) {
     const resource = table(resourceText);
-    const { q, ...filters } = params.filter ?? {};
+    const { q, milestone, ...filters } = params.filter ?? {};
     const search = String(q ?? "").trim().toLowerCase();
     const filtered = (await all(resource)).filter(row =>
       (!search || fields[resource].some(key => String(row[key] ?? "").toLowerCase().includes(search))) &&
+      (milestone !== "downloaded" || row.installed_at == null) &&
+      (milestone !== "installed" || row.installed_at != null) &&
+      (milestone !== "activated" || row.activated_at != null) &&
       Object.entries(filters).every(([key, value]) => value === "" || value == null || row[key] === value));
     const { field, order } = params.sort ?? { field: "id", order: "ASC" };
     const { page, perPage } = params.pagination ?? { page: 1, perPage: 20 };
@@ -100,6 +127,17 @@ export function createDataProvider(fetchImpl: typeof fetch = (...args) => fetch(
     summary: () => request<Summary>("/summary"),
     session: () => request<{ email: string }>("/session"),
     accountByEmail: async (email: string) => (await request<{ records: Row[] }>("/accounts?" + new URLSearchParams({ email }))).records[0],
+    accountDetails: (id: string) => request<AdminAccount>(`/accounts/${encodeURIComponent(id)}/details`),
+    deletionPreview: (id: string) => request<DeletionPreview>(`/accounts/${encodeURIComponent(id)}/deletion-preview`),
+    incidentDetails: (id: string) => request<AdminIncident>(`/incidents/${encodeURIComponent(id)}/details`),
+    stripeChecks: () => request<{ checks: StripeCheck[] }>("/billing-check", { method: "POST" }),
+    async recheckStripe(id: string, checkout: string) {
+      const result = await request<{ checked: boolean }>(`/accounts/${encodeURIComponent(id)}/stripe-recheck`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ checkout_id: checkout }),
+      });
+      inFlight.clear();
+      return result;
+    },
     invalidate: () => inFlight.clear(),
     async command(commands: Command[], key: string = crypto.randomUUID()) {
       const response = await request<{ results: { id: string | null; ok: boolean; outcome: string }[] }>("/commands", {

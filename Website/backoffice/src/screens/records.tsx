@@ -1,10 +1,11 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { useGetList, useRefresh, type HttpError } from "ra-core";
-import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, ExternalLink, Search, UserPlus } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Link } from "react-router-dom";
+import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Search, UserPlus } from "lucide-react";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Confirm } from "@/components/admin/confirm";
-import { office, type Command, type Resource, type Row } from "@/lib/dataProvider";
+import { office, signInPath, type Command, type Resource, type Row } from "@/lib/dataProvider";
 
 const dateFormat = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric" });
 const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
@@ -68,6 +69,7 @@ export function Records({ name }: { name: string }) {
   const view = views[name];
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("");
+  const [milestone, setMilestone] = useState("");
   const [sort, setSort] = useState<{ field: string; order: "ASC" | "DESC" }>({ field: view.sort, order: view.descending ? "DESC" : "ASC" });
   const [page, setPage] = useState(1);
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
@@ -78,7 +80,7 @@ export function Records({ name }: { name: string }) {
   const choice = view.filter?.options.find(option => String(option.value) === filter);
   const { data = [], total = 0, isPending, error } = useGetList<Row, HttpError>(view.resource, {
     pagination: { page, perPage }, sort, filter: { q: query, ...(name === "free" && { complimentary_enabled: 1 }),
-      ...(view.filter && choice && { [view.filter.key]: choice.value }) },
+      ...(view.filter && choice && { [view.filter.key]: choice.value }), ...(name === "downloads" && { milestone }) },
   });
   const queryError = error?.message;
   const actionColumn = ["accounts", "free", "incidents"].includes(name);
@@ -136,7 +138,7 @@ export function Records({ name }: { name: string }) {
 
   return <div className="screen">
     <div className="screen-heading"><div><h1>{view.title}</h1><p>{view.description}</p></div>
-      {name === "checkouts" || name === "subscriptions" ? <Button variant="outline" nativeButton={false} render={<a href="/admin/billing-check" />}>Stripe release check <ExternalLink size={15} /></Button> : null}
+      {name === "checkouts" || name === "subscriptions" ? <Link className={buttonVariants({ variant: "outline" })} to="/stripe-check">Stripe release check</Link> : null}
     </div>
     {name === "free" && <form className="surface grant-form" onSubmit={grant}>
       <div><h2>Grant access</h2><p>Complimentary access stays active until revoked.</p></div>
@@ -146,13 +148,19 @@ export function Records({ name }: { name: string }) {
       </div>
     </form>}
     {notice && <p className={`feedback ${notice.error ? "error" : "success"}`} role={notice.error ? "alert" : "status"}>{notice.text}</p>}
-    {queryError && <p className="feedback error" role="alert">{queryError} {(error as HttpError | null)?.status === 401 && <a href="/admin">Sign in again</a>}</p>}
+    {queryError && <p className="feedback error" role="alert">{queryError} {(error as HttpError | null)?.status === 401 && <a href={signInPath}>Sign in again</a>}</p>}
     <section className="surface list-card" aria-label={view.title}>
       <div className="list-toolbar"><div className="search-field"><Search size={17} /><Input aria-label={`Search ${view.title.toLowerCase()}`}
         placeholder="Search records" value={query} onChange={event => { setQuery(event.target.value); setPage(1); }} /></div>
         {view.filter && <label className="view-filter"><span>{view.filter.label}</span><select value={filter} onChange={event => { setFilter(event.target.value); setPage(1); }}>
           <option value="">All</option>{view.filter.options.map(option => <option key={option.value} value={String(option.value)}>{option.label}</option>)}
-        </select></label>}<span className="record-count">{total} {total === 1 ? "record" : "records"}</span></div>
+        </select></label>}
+        {name === "downloads" && <label className="view-filter"><span>Milestone</span>
+          <select value={milestone} onChange={event => { setMilestone(event.target.value); setPage(1); }}>
+            <option value="">All</option><option value="downloaded">Download only</option>
+            <option value="installed">Installed</option><option value="activated">Activated</option>
+          </select>
+        </label>}<span className="record-count">{total} {total === 1 ? "record" : "records"}</span></div>
       <div className="table-scroll"><table className="report-table records-table">
         <thead><tr>{view.columns.map(column => <th key={column.key} scope="col"
           aria-sort={sort.field === column.key ? sort.order === "ASC" ? "ascending" : "descending" : undefined}>
@@ -163,13 +171,14 @@ export function Records({ name }: { name: string }) {
         <tbody>{data.map(row => <tr key={row.id}>
           {view.columns.map(column => <td key={column.key}>{column.show(row)}</td>)}
           {actionColumn && <td className="row-actions">
-            {name === "incidents" && <a href={`/admin/incidents/${encodeURIComponent(row.id)}`}>Details <ExternalLink size={12} /></a>}
+            {(name === "accounts" || name === "incidents") &&
+              <Link to={`/${name}/${encodeURIComponent(row.id)}/show`}>Details</Link>}
             {(name !== "incidents" || !row.resolved_at) && <Button size="sm" variant="outline" onClick={() => open(row)}>
               {name === "free" ? "Revoke" : name === "incidents" ? "Resolve" : "Sign out"}
             </Button>}
           </td>}
         </tr>)}{!data.length && <tr><td className="empty-state" colSpan={view.columns.length + Number(actionColumn)}>
-          {isPending ? "Loading records…" : queryError ? "Records unavailable." : query || filter ? "No matching records." : "No records yet."}
+          {isPending ? "Loading records…" : queryError ? "Records unavailable." : query || filter || milestone ? "No matching records." : "No records yet."}
         </td></tr>}</tbody>
       </table></div>
       {pages > 1 && <div className="pagination-bar"><span>Page {page} of {pages}</span>

@@ -1,3 +1,4 @@
+import { adminToolRoutes } from "./admin-tools.js";
 import { commandDefinitions, maxCommands } from "./commands.js";
 import { tables } from "./records.js";
 
@@ -33,6 +34,15 @@ export function openapi() {
         requestBody: body(object({ commands: { type: "array", minItems: 1, maxItems: maxCommands, items: command } })),
         responses: { "200": response("Command results"), "409": problem, "422": problem, default: problem },
       }) },
+      ...Object.fromEntries(adminToolRoutes.map(({ parts, method, summary }) => {
+        const operation = parts.at(-1);
+        return ["/" + parts.join("/"), { [method.toLowerCase()]: secured(summary, {
+          ...(parts.includes("{id}") && { parameters: [parameter("id", { ...string, maxLength: 128 }, "path", true)] }),
+          ...(operation === "stripe-recheck" && { requestBody: body(object({ checkout_id: { ...string, minLength: 1, maxLength: 128 } })) }),
+          responses: { "200": operation === "log.txt" ? { description: "Diagnostic log attachment",
+            content: { "text/plain": { schema: string } } } : response(summary), default: problem },
+        }) }];
+      })),
       ...Object.fromEntries(tables.flatMap(table => [
         ["/" + table, { get: secured("List " + table, {
           parameters: [parameter("after", string), parameter("limit", limit), ...(table === "accounts" ? [parameter("email", { ...string, format: "email" })] : [])], responses: { "200": response("Record page"), default: problem },

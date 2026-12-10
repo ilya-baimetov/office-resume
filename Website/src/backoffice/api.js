@@ -1,3 +1,4 @@
+import { matchAdminTool, serveAdminTool } from "./admin-tools.js";
 import { executeCommands } from "./commands.js";
 import { changes } from "./feed.js";
 import { openapi } from "./openapi.js";
@@ -51,7 +52,8 @@ export async function serveBackoffice(request, env, clock = Date.now) {
     catch { throw invalid("path", "Invalid URL encoding."); }
     const [path, id] = parts;
     const collection = parts.length === 1;
-    const known = (collection && ["openapi.json", "summary", "session", "changes", "commands"].includes(path)) ||
+    const tool = matchAdminTool(parts);
+    const known = tool || (collection && ["openapi.json", "summary", "session", "changes", "commands"].includes(path)) ||
       (tables.includes(path) && parts.length <= 2 && (collection || id));
     if (!known || url.origin !== panelOrigin(env)) throw new Problem(404, "not-found", "Endpoint not found");
     if (!db) throw new Problem(503, "unavailable", "Back office unavailable");
@@ -65,6 +67,10 @@ export async function serveBackoffice(request, env, clock = Date.now) {
     }
     if (!["GET", "HEAD"].includes(method) && request.headers.get("Origin") !== url.origin) {
       throw new Problem(403, "origin", "Open the back office to perform this action");
+    }
+    if (tool) {
+      if (method !== tool.method) throw new Problem(405, "method", "Method not allowed");
+      return await serveAdminTool(parts, { db, env, clock, admin, now, readBody: () => readJson(request, 4096) });
     }
     if (path === "commands" && method === "POST") {
       const key = request.headers.get("Idempotency-Key");

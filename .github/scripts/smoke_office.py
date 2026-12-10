@@ -13,14 +13,17 @@ def verify(origin):
     if host.scheme != "https" or host.path or host.hostname not in {"officeresume.com", "staging.previews.officeresume.com"}:
         raise ValueError("Expected Office Resume production or staging")
     for path, expected in (("/", 200), ("/api/billing/offers", 200), ("/updates/appcast.xml", 200),
-                           ("/admin", 200), ("/backoffice/", 303), ("/backoffice/v1/summary", 401)):
+                           ("/admin", 303), ("/backoffice/", 303), ("/backoffice/sign-in", 200),
+                           ("/backoffice/v1/summary", 401), ("/backoffice/v1/billing-check", 401)):
         with closing(http.client.HTTPSConnection(host.hostname, timeout=20)) as connection:
             connection.request("GET", path)
             reply = connection.getresponse()
             data = reply.read()
             if reply.status != expected:
                 raise RuntimeError(f"{path}: expected HTTP {expected}, got {reply.status}")
-            if path == "/backoffice/" and reply.getheader("Location") != "/admin":
+            if path == "/admin" and reply.getheader("Location") != "/backoffice/":
+                raise RuntimeError("Retired admin dashboard does not redirect to the back office")
+            if path == "/backoffice/" and reply.getheader("Location") != "/backoffice/sign-in":
                 raise RuntimeError("Back-office redirect does not lead to admin sign-in")
             if path == "/api/billing/offers" and set(json.loads(data)["offers"]) != {"monthly", "yearly", "lifetime"}:
                 raise RuntimeError("The billing catalog is missing launch plans")

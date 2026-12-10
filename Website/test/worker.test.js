@@ -174,36 +174,46 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
     .bind("worker-admin@example.test", Date.now()).first();
   await db.prepare("INSERT INTO sessions (token_hash, account_id, kind, created_at, expires_at) VALUES (?, ?, 'admin', ?, ?)")
     .bind(createHash("sha256").update(adminToken).digest("hex"), admin.id, Date.now(), Date.now() + 300_000).run();
-  const adminCall = (path, body, headers = {}) => call(path, {
-    method: "POST", body: new URLSearchParams(body),
-    headers: { origin, cookie: "__Host-office-resume-admin=" + adminToken, ...headers },
+  const adminCall = (path, body, headers = {}) => call("/backoffice/v1" + path, {
+    ...body !== undefined && { method: "POST", body: JSON.stringify(body) },
+    headers: { origin, cookie: "__Host-office-resume-admin=" + adminToken, "Content-Type": "application/json", ...headers },
   });
-  assert.equal((await call("/admin/accounts")).status, 401);
-  assert.equal((await call("/admin/billing-check")).status, 401);
-  assert.equal((await adminCall("/admin/accounts", { email }, { origin: "https://other.test" })).status, 403);
-  assert.match(await (await adminCall("/admin/accounts", { email })).text(), /Current access<\/dt><dd>Lifetime/);
-  const stripeCheck = await adminCall("/admin/billing-check", {});
+  const command = (type, args) => adminCall("/commands", { commands: [{ type, args }] }, { "Idempotency-Key": type });
+  const account = "/accounts/" + buyer.id;
+  assert.equal((await call("/admin/accounts/recheck", { method: "POST" })).status, 404);
+  assert.equal((await call("/backoffice/v1" + account + "/details")).status, 401);
+  assert.equal((await call("/backoffice/v1/billing-check", { method: "POST" })).status, 401);
+  assert.equal((await adminCall("/billing-check", {}, { origin: "https://other.test" })).status, 403);
+  const adminHome = await call("/admin");
+  assert.equal(adminHome.status, 303);
+  assert.equal(adminHome.headers.get("Location"), "/backoffice/");
+  assert.equal((await call("/backoffice/sign-in")).status, 200);
+  assert.equal((await (await adminCall(account + "/details")).json()).access, "Lifetime");
+  assert.equal((await (await adminCall(account + "/details")).json()).sessions.length, 1);
+  const stripeCheck = await adminCall("/billing-check", {});
   assert.equal(stripeCheck.status, 200);
-  assert.match(await stripeCheck.text(), /Promotion unavailable/);
+  assert.ok((await stripeCheck.json()).checks.some(check => check.detail === "Promotion unavailable"));
   disputeReadDenied = true;
-  const blocked = await adminCall("/admin/billing-check", {});
-  assert.equal(blocked.status, 503);
-  const checks = await blocked.text();
-  assert.match(checks, /Payment Disputes<\/td>\s*<td>Fail<\/td><td>Stripe HTTP 403/);
-  assert.doesNotMatch(checks, /provider-only detail/);
-  const deletion = await adminCall("/admin/accounts/deletion-preview", { account: buyer.id });
+  const blocked = await adminCall("/billing-check", {});
+  assert.equal(blocked.status, 200);
+  const checks = await blocked.json();
+  assert.deepEqual(checks.checks.find(check => check.name === "Payment Disputes"),
+    { name: "Payment Disputes", ok: false, detail: "Stripe HTTP 403" });
+  assert.doesNotMatch(JSON.stringify(checks), /provider-only detail/);
+  const deletion = await adminCall(account + "/deletion-preview");
   assert.equal(deletion.status, 200);
-  assert.match(await deletion.text(), /Paid checkout receipts<\/td><td>1<\/td>/);
+  assert.equal((await deletion.json()).receipts, 1);
   assert.equal((await (await call("/api/entitlements/current", auth)).json()).plan, "lifetime");
   charge.amount_refunded = charge.amount_captured;
-  const repair = await adminCall("/admin/accounts/recheck", { account: buyer.id, checkout: checkout.metadata.office_resume_checkout });
+  const recheckPath = account + "/stripe-recheck";
+  const receipt = { checkout_id: checkout.metadata.office_resume_checkout };
+  assert.equal((await adminCall(recheckPath, receipt, { origin: "https://other.test" })).status, 403);
+  const repair = await adminCall(recheckPath, receipt);
   assert.equal(repair.status, 200);
-  assert.match(await repair.text(), /Lifetime payment checked against Stripe/);
+  assert.deepEqual(await repair.json(), { checked: true });
   assert.equal((await (await call("/api/entitlements/current", auth)).json()).plan, "trial");
-  assert.equal((await adminCall("/admin/accounts/sign-out", { account: buyer.id })).status, 400);
-  assert.equal((await adminCall("/admin/accounts/sign-out", { account: buyer.id, confirm: "yes" })).status, 200);
+  assert.equal((await command("sessions.revoke_all", { account_id: buyer.id })).status, 200);
   assert.equal((await call("/api/entitlements/current", auth)).status, 401);
-  assert.equal((await adminCall("/admin/accounts", { email })).status, 200);
 
   const incidentID = "b4765840-b1df-4a83-8bbe-e1fa17f18141";
   assert.equal((await post("/api/support/incidents", { incidentID,
@@ -211,12 +221,20 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   })).status, 201);
   const incident = await db.prepare("SELECT received_at, log_expires_at FROM incidents WHERE id = ?").bind(incidentID).first();
   assert.equal(incident.log_expires_at - incident.received_at, 30 * 86400_000);
-  const resolved = await adminCall("/admin/incidents/" + incidentID + "/resolve", {});
-  assert.equal(resolved.status, 303);
+  const incidentPath = "/incidents/" + incidentID;
+  const detail = await adminCall(incidentPath + "/details");
+  assert.equal(detail.status, 200);
+  assert.equal((await detail.json()).log_available, 1);
+  const log = await adminCall(incidentPath + "/log.txt");
+  assert.equal(log.status, 200);
+  assert.match(log.headers.get("Content-Disposition"), /attachment/);
+  const savedLink = await call("/admin/incidents/" + incidentID);
+  assert.equal(savedLink.headers.get("Location"), "/backoffice/#" + incidentPath + "/show");
+  assert.equal((await command("incidents.resolve", { id: incidentID })).status, 200);
   assert.equal((await db.prepare("SELECT outcome FROM admin_audit_log WHERE operation = 'incidents.resolve'").first()).outcome, "applied");
-  assert.equal((await adminCall("/admin/complimentary", { email, action: "grant" })).status, 303);
+  assert.equal((await command("complimentary.grant", { email })).status, 200);
   assert.equal((await db.prepare("SELECT complimentary_enabled FROM accounts WHERE id = ?").bind(buyer.id).first()).complimentary_enabled, 1);
-  assert.equal((await adminCall("/admin/complimentary", { email, action: "remove" })).status, 303);
+  assert.equal((await command("complimentary.revoke", { email })).status, 200);
   assert.equal((await db.prepare("SELECT complimentary_enabled FROM accounts WHERE id = ?").bind(buyer.id).first()).complimentary_enabled, 0);
 
   const downloadID = crypto.randomUUID();
