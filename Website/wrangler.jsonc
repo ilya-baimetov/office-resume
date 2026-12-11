@@ -2,6 +2,7 @@
   "name": "office-resume",
   "main": "./worker.js",
   "compatibility_date": "2026-03-18",
+  "workers_dev": false,
   "preview_urls": false,
   "observability": {
     "enabled": true,
