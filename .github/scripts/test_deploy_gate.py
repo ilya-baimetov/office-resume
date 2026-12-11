@@ -8,10 +8,13 @@ class DeploymentGate(unittest.TestCase):
         self.assertEqual(classify(["Website/backoffice/src/screens/accounts.tsx", "Website/src/backoffice/records.js"]), "auto")
 
     def test_migration_or_access_change_wins_over_safe_change(self):
-        panel = "Website/backoffice/src/main.tsx"
+        panel = "Website/backoffice/src/screens/overview.tsx"
         for path in ("Website/migrations/0007.sql", "Website/src/backoffice/api.js", "Website/src/backoffice/commands.js",
-                     "Website/src/billing.js", "Website/src/device-login.js", "Website/src/entitlements.js", "Website/worker.js",
-                     "Website/wrangler.jsonc", ".github/workflows/deploy-office.yml", "Website/src/new-runtime.js"):
+                     "Website/src/admin.js", "Website/src/admin-session.js", "Website/src/billing.js", "Website/src/stripe.js",
+                     "Website/src/launch-checkouts.js", "Website/src/device-login.js", "Website/src/entitlements.js", "Website/worker.js",
+                     "Website/wrangler.jsonc", ".github/workflows/deploy-office.yml", "Website/src/new-runtime.js",
+                     "Website/backoffice/src/main.tsx", "Website/backoffice/src/screens/admin-tools.tsx",
+                     "Website/backoffice/src/lib/dataProvider.ts", "Website/backoffice/src/screens/records.tsx"):
             with self.subTest(path=path):
                 self.assertEqual(classify([panel, path]), "manual")
 

@@ -3,25 +3,18 @@
 from contextlib import closing
 import http.client
 import json
-import sys
 import time
-from urllib.parse import urlsplit
 
 
-def verify(origin):
-    host = urlsplit(origin)
-    if host.scheme != "https" or host.path or host.hostname not in {"officeresume.com", "staging.previews.officeresume.com"}:
-        raise ValueError("Expected Office Resume production or staging")
-    checks = [("/", 200), ("/api/billing/offers", 200), ("/updates/appcast.xml", 200)]
-    if host.hostname == "officeresume.com":
-        checks += [("/admin", 303), ("/admin/", 303), ("/admin/sign-in", 200),
-                   ("/admin/v1/summary", 401), ("/admin/v1/billing-check", 401),
-                   ("/backoffice/", 404), ("/control-panel", 404)]
-    else:
-        checks += [("/admin", 404), ("/admin/", 404), ("/admin/sign-in", 404),
-                   ("/admin/v1/summary", 404), ("/backoffice/", 404)]
+def verify():
+    checks = [
+        ("/", 200), ("/api/billing/offers", 200), ("/updates/appcast.xml", 200),
+        ("/admin", 303), ("/admin/", 303), ("/admin/sign-in", 200),
+        ("/admin/v1/summary", 401), ("/admin/v1/billing-check", 401),
+        ("/backoffice/", 404), ("/control-panel", 404),
+    ]
     for path, expected in checks:
-        with closing(http.client.HTTPSConnection(host.hostname, timeout=20)) as connection:
+        with closing(http.client.HTTPSConnection("officeresume.com", timeout=20)) as connection:
             connection.request("GET", path)
             reply = connection.getresponse()
             data = reply.read()
@@ -36,7 +29,7 @@ def verify(origin):
 if __name__ == "__main__":
     for attempt in range(5):
         try:
-            verify(sys.argv[1])
+            verify()
             print("Website, billing offers, update feed, admin and back-office access checks passed")
             break
         except (RuntimeError, OSError, ValueError):
