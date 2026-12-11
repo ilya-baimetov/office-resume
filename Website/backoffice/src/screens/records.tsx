@@ -1,10 +1,11 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { useGetList, useRefresh, type HttpError } from "ra-core";
 import { Link } from "react-router-dom";
-import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Search, UserPlus } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, RefreshCw, Search, UserPlus } from "lucide-react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Confirm } from "@/components/admin/confirm";
+import { PageHeader, Pill } from "@/screens/ui";
 import { office, signInPath, type Command, type Resource, type Row } from "@/lib/dataProvider";
 
 const dateFormat = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", year: "numeric" });
@@ -14,12 +15,12 @@ const label = (value: unknown) => typeof value === "string" && value ? value.rep
 const short = (value: unknown) => typeof value === "string" ? <code title={value}>{value.length > 18 ? value.slice(0, 15) + "…" : value}</code> : "—";
 const email = (row: Row) => typeof row.email === "string" ? row.email : row.account_id ? short(row.account_id) : "—";
 
-function status(value: string, tone = "") { return <span className={`status-pill ${tone}`}><i />{value}</span>; }
+function status(value: string, tone?: "ink" | "soft" | "crimson" | "muted") { return <Pill tone={tone}>{value}</Pill>; }
 
 function access(row: Row) {
-  if (row.complimentary_enabled === 1) return status("Complimentary", "accent");
-  if (row.subscription_plan) return status(label(row.subscription_plan), "good");
-  if (row.updates_until) return status("Lifetime", "good");
+  if (row.complimentary_enabled === 1) return status("Complimentary", "soft");
+  if (row.subscription_plan) return status(label(row.subscription_plan), "ink");
+  if (row.updates_until) return status("Lifetime", "ink");
   if (typeof row.trial_ends_at === "number" && row.trial_ends_at > Date.now()) return status("Trial");
   return status(row.email_verified_at ? "Inactive" : "Unverified", "muted");
 }
@@ -49,15 +50,15 @@ const views: Record<string, View> = {
   incidents: { resource: "incidents", title: "Incidents", description: "Review diagnostics and resolve support incidents.", sort: "received_at", descending: true,
     columns: [col("id", "Incident", row => short(row.id)), col("email", "Verified email", email),
       col("app_version", "App version", row => `${row.app_version ?? "—"}${row.build ? ` · ${row.build}` : ""}`),
-      dateColumn("received_at", "Received"), col("resolved", "Status", row => row.resolved_at ? status("Resolved", "good") : status("Open", "accent"))],
+      dateColumn("received_at", "Received"), col("resolved", "Status", row => row.resolved_at ? status("Resolved", "ink") : status("Open", "crimson"))],
     filter: { key: "resolved", label: "Status", options: [{ label: "Open", value: 0 }, { label: "Resolved", value: 1 }] } },
   checkouts: { resource: "checkouts", title: "Checkouts", description: "Review purchases, receipts, and open checkout sessions.", sort: "created_at", descending: true,
-    columns: [col("email", "Account", email), col("plan", "Plan"), col("state", "Status", row => status(label(row.state), row.state === "paid" ? "good" : "muted")),
+    columns: [col("email", "Account", email), col("plan", "Plan"), col("state", "Status", row => status(label(row.state), row.state === "paid" ? "ink" : "muted")),
       col("total_cents", "Amount", row => Number.isFinite(row.total_cents) ? money.format(Number(row.total_cents) / 100) : "—"),
       dateColumn("created_at", "Created"), dateColumn("paid_at", "Paid")],
     filter: { key: "state", label: "Status", options: ["draft", "reserved", "payment_pending", "paid", "expired", "canceled"].map(value => ({ label: label(value), value })) } },
   subscriptions: { resource: "subscriptions", title: "Subscriptions", description: "Review recurring plans and their current status.", sort: "period_ends_at", descending: true,
-    columns: [col("email", "Account", email), col("plan", "Plan"), col("status", "Status", row => status(label(row.status), row.status === "active" ? "good" : "muted")),
+    columns: [col("email", "Account", email), col("plan", "Plan"), col("status", "Status", row => status(label(row.status), row.status === "active" ? "ink" : "muted")),
       dateColumn("period_ends_at", "Current period ends"), col("id", "Stripe subscription", row => short(row.id))],
     filter: { key: "status", label: "Status", options: ["active", "trialing", "past_due", "unpaid", "paused", "canceled"].map(value => ({ label: label(value), value })) } },
 };
@@ -83,6 +84,8 @@ export function Records({ name }: { name: string }) {
       ...(view.filter && choice && { [view.filter.key]: choice.value }), ...(name === "downloads" && { milestone }) },
   });
   const queryError = error?.message;
+  const billing = name === "checkouts" || name === "subscriptions";
+  const people = name === "accounts" || name === "free";
   const actionColumn = ["accounts", "free", "incidents"].includes(name);
   const pages = Math.max(1, Math.ceil(total / perPage));
 
@@ -94,7 +97,7 @@ export function Records({ name }: { name: string }) {
       setAction(null);
       setNotice({ text: success });
       refresh();
-      return true;
+      if (command.type === "complimentary.grant") setRecipient("");
     } catch (error) {
       const issue = error as { status?: number; message?: string };
       if (issue.status === 409) {
@@ -104,22 +107,23 @@ export function Records({ name }: { name: string }) {
       }
       setNotice({ error: true, text: issue.status === 409 ? "This record changed. Review the updated data before trying again."
         : issue.message ?? "The action failed." });
-      return false;
     } finally { setBusy(false); }
   }
 
   async function grant(event: FormEvent) {
     event.preventDefault();
     setBusy(true);
+    setNotice(null);
     const address = recipient.trim().toLowerCase();
     try {
       const row = await office.accountByEmail(address);
       const expect = row && { complimentary_version: row.complimentary_version, complimentary_enabled: row.complimentary_enabled };
-      if (await apply({ type: "complimentary.grant", args: { email: address }, expect }, `Complimentary access granted to ${address}.`)) setRecipient("");
+      setAction({ key: crypto.randomUUID(), command: { type: "complimentary.grant", args: { email: address }, expect },
+        title: "Grant complimentary access?", detail: `${address} will receive complimentary access until you revoke it.`,
+        confirm: "Grant access", success: `Complimentary access granted to ${address}.` });
     } catch (error) {
       setNotice({ error: true, text: (error as Error).message });
-      setBusy(false);
-    }
+    } finally { setBusy(false); }
   }
 
   function open(row: Row) {
@@ -137,11 +141,12 @@ export function Records({ name }: { name: string }) {
   }
 
   return <div className="screen">
-    <div className="screen-heading"><div><h1>{view.title}</h1><p>{view.description}</p></div>
-      {name === "checkouts" || name === "subscriptions" ? <Link className={buttonVariants({ variant: "outline" })} to="/stripe-check">Stripe release check</Link> : null}
-    </div>
+    <PageHeader kicker={people ? "People" : billing ? "Billing" : "Activity"} title={view.title} meta={view.description} actions={<>
+      {billing && <Link className={buttonVariants({ variant: "outline" })} to="/stripe-check">Stripe release check</Link>}
+      <Button variant="ghost" size="icon" aria-label="Refresh records" onClick={() => { office.invalidate(); refresh(); }}><RefreshCw /></Button>
+    </>} />
     {name === "free" && <form className="surface grant-form" onSubmit={grant}>
-      <div><h2>Grant access</h2><p>Complimentary access stays active until revoked.</p></div>
+      <div><div className="vl-kicker">Complimentary access</div><h2>Grant access</h2><p>Complimentary access stays active until revoked.</p></div>
       <div className="grant-controls"><label className="sr-only" htmlFor="recipient">Account email</label>
         <Input id="recipient" type="email" placeholder="name@example.com" value={recipient} onChange={event => setRecipient(event.target.value)} required maxLength={254} />
         <Button type="submit" disabled={busy || !recipient.trim()}><UserPlus size={17} /> Grant access</Button>
@@ -187,7 +192,7 @@ export function Records({ name }: { name: string }) {
       </div>}
     </section>
     <Confirm isOpen={Boolean(action)} title={action?.title ?? ""} content={action?.detail ?? ""} confirm={action?.confirm}
-      confirmColor="warning" loading={busy} onClose={() => { if (!busy) setAction(null); }}
+      confirmColor={action?.command.type === "complimentary.grant" ? "primary" : "warning"} loading={busy} onClose={() => { if (!busy) setAction(null); }}
       onConfirm={() => { if (action && !busy) void apply(action.command, action.success, action.key); }} />
   </div>;
 }

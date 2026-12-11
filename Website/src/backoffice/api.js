@@ -4,7 +4,7 @@ import { invalid, Problem } from "./problems.js";
 import { list, record, recordQuery, tables } from "./records.js";
 import { readAdminSession } from "../admin-session.js";
 import { readSummary } from "../metrics.js";
-import { panelOrigin } from "../panel.js";
+import { panelOrigin, withAdminHeaders } from "../panel.js";
 import { logFailure } from "../operations.js";
 
 export const BACKOFFICE_PREFIX = "/admin/v1";
@@ -40,6 +40,10 @@ async function readJson(request, limit = 80_000) {
 }
 
 export async function serveBackoffice(request, env, clock = Date.now) {
+  return withAdminHeaders(await handleBackoffice(request, env, clock));
+}
+
+async function handleBackoffice(request, env, clock) {
   const db = env.ENTITLEMENTS_DB;
   const url = new URL(request.url);
   const method = request.method;

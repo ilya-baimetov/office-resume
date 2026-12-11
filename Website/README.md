@@ -134,6 +134,8 @@ The Worker serves the sole admin console on production (`https://officeresume.co
 
 The API requires same-origin writes and an `Idempotency-Key` for each command request. D1 guards check expected values in the same transaction as the change, audit and replay result.
 
+The [shared admin console standard](../docs/admin-console-standard.md) governs the layout and tokens. The local shadcn button maps primary and destructive states to the brand palette.
+
 Install dependencies in `Website/` and `Website/backoffice/`. Run `npm test --prefix Website`, `npm test --prefix Website/backoffice`, and `npm run build --prefix Website`. The build combines the public site with the panel in `Website/dist/`.
 
 The deployment workflow classifies changes against the last verified production commit. Read projections and safe panel changes can deploy directly after CI. Authentication, billing, entitlements, D1 migrations, and deployment configuration require a manual run on a green current `main`. The workflow reuses and verifies the signed Mac assets, smoke-tests production, and updates the live tag after verification. Keep the scoped Cloudflare credential in the GitHub `office-resume-production` environment.

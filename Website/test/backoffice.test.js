@@ -57,7 +57,11 @@ test("idempotent replay returns the original result and conflicting reuse return
 
 test("the panel API requires an admin cookie and rejects writes from other origins", async t => {
   const { sql, call, advance } = await fixture(t);
-  assert.equal((await call("/accounts", { cookie: null })).status, 401);
+  const signedOut = await call("/accounts", { cookie: null });
+  assert.equal(signedOut.status, 401);
+  assert.equal(signedOut.headers.get("x-frame-options"), "DENY");
+  assert.match(signedOut.headers.get("content-security-policy"), /frame-ancestors 'none'/);
+  assert.deepEqual(await (await call("/session")).json(), { email: "owner@example.test" });
   assert.equal((await call("/accounts", { cookie: null, authorization: "Bearer fixture" })).status, 401);
   const response = await call("/commands", { method: "POST", source: "https://external.test", key: "foreign",
     body: { commands: [{ type: "complimentary.grant", args: { email: "blocked@example.test" } }] } });
@@ -71,14 +75,29 @@ test("the panel API requires an admin cookie and rejects writes from other origi
   assert.equal((await call("/accounts")).status, 401);
 });
 
-test("the panel serves its assets only on production after admin authentication", async t => {
+test("the admin origin serves the sign-in page and guards the panel, assets and theme script", async t => {
   const { db, env } = await fixture(t);
   env.ASSETS = { fetch: async () => new Response("<div>Panel</div>", { headers: { "Content-Type": "text/html" } }) };
   const url = origin + "/admin/";
   const signedOut = await servePanel(new Request(url), env);
   assert.equal(signedOut.status, 303);
   assert.equal(signedOut.headers.get("location"), "/admin/sign-in");
-  const signedIn = await servePanel(new Request(url, { headers: { Cookie: "__Host-office-resume-admin=" + fixtureSession } }), env);
+  const loginPath = origin + "/admin/sign-in";
+  const login = await servePanel(new Request(loginPath), env);
+  assert.equal(login.status, 200);
+  assert.match(await login.text(), /Oswald[\s\S]*href="\/admin\/google">Sign in with Google/);
+  assert.equal(login.headers.get("x-frame-options"), "DENY");
+  const headers = { Cookie: "__Host-office-resume-admin=" + fixtureSession };
+  const signedInLogin = await servePanel(new Request(loginPath, { headers }), env);
+  assert.equal(signedInLogin.status, 303);
+  assert.equal(signedInLogin.headers.get("location"), "/admin/");
+  const signedIn = await servePanel(new Request(url, { headers }), env);
+  const themePath = origin + "/admin/theme.js";
+  assert.equal((await servePanel(new Request(themePath), env)).status, 303);
+  assert.equal((await servePanel(new Request(themePath, { headers }), env)).headers.get("cache-control"), "private, no-store");
+  const assetPath = origin + "/admin/assets/index-CxMKQ02d.js";
+  assert.equal((await servePanel(new Request(assetPath), env)).status, 303);
+  assert.equal((await servePanel(new Request(assetPath, { headers }), env)).headers.get("cache-control"), "private, max-age=31536000, immutable");
   assert.equal(signedIn.status, 200);
   assert.equal(signedIn.headers.get("cache-control"), "private, no-store");
   assert.match(signedIn.headers.get("content-security-policy"), /frame-ancestors 'none'/);

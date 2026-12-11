@@ -8,6 +8,10 @@ This repository is an independent project and holds its own BMad skill installat
 - `.claude/skills/<skill-name>` links Claude to the corresponding directory under `.agents/skills/`.
 - `skills-lock.json` records upstream sources, revisions, paths, and hashes. Check the entry for the skill you are updating.
 
+## Shared admin console
+
+- Update `docs/admin-console-standard.md` and the decisions logs in both Office Resume and VibeLoom CRM in the same round when a change alters the shared contract.
+
 ## Editing Conventions
 
 Keep skill names in lowercase kebab case and preserve the `SKILL.md` filename and YAML front matter. Make shared edits under `.agents/skills/` so both environments use the same content. When refreshing an upstream skill, keep its installed files, lock entry, and Claude link in sync. Include any referenced templates or scripts needed to run the workflow.

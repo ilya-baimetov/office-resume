@@ -10,8 +10,8 @@ def verify():
     checks = [
         ("/", 200), ("/api/billing/offers", 200), ("/updates/appcast.xml", 200),
         ("/admin", 303), ("/admin/", 303), ("/admin/sign-in", 200),
-        ("/admin/v1/summary", 401), ("/admin/v1/billing-check", 401),
-        ("/backoffice/", 404), ("/control-panel", 404),
+        ("/admin/theme.js", 303), ("/admin/v1/summary", 401), ("/admin/v1/billing-check", 401),
+        ("/backoffice/", 404), ("/control-panel", 404), ("/api/admin", 404),
     ]
     for path, expected in checks:
         with closing(http.client.HTTPSConnection("officeresume.com", timeout=20)) as connection:
