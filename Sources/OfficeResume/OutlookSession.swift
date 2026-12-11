@@ -1663,43 +1663,141 @@ private func reopenMailboxDraft(_ entry: OutlookEntry, navigation: DraftNavigati
     return identity
 }
 
-func restoreOutlookSession(from file: URL, authorizeOnLaunch: Bool = false,
-                           metrics: RecoveryMetrics? = nil,
+struct OutlookWindowRecovery {
+    let skipped: Int
+    let folders: [OutlookEntry]
+}
+
+func planOutlookWindowRecovery(_ entries: [OutlookEntry],
+                               waitForWindow: () throws -> Void,
+                               automation: () async throws -> AutomationAccess,
+                               scripted: () throws -> OutlookWindowRecovery,
+                               accessibility: () throws -> OutlookWindowRecovery) async throws -> OutlookWindowRecovery {
+    try Task.checkCancellation()
+    if !entries.isEmpty { try waitForWindow() }
+    guard entries.contains(where: { $0["kind"] as? String != "draftText" }) else {
+        return OutlookWindowRecovery(skipped: 0, folders: [])
+    }
+    let access = try await automation()
+    try Task.checkCancellation()
+    if access == .closed { throw Failure("Outlook closed during recovery.") }
+    if access == .allowed { return try scripted() }
+    // Outlook's AX compose and sidebar are independent of Apple Events. A
+    // silent probe can remain blocked even while those windows are responsive.
+    let recovery = try accessibility()
+    if recovery.skipped > 0 {
+        print("Outlook: some windows require Automation (\(access.label)).")
+    }
+    return recovery
+}
+
+func matchAccessibleOutlookWindows<View>(saved: [OutlookEntry], windows: [View],
+                                         key: (View) -> OutlookWindowKey?) -> [(index: Int, window: View, live: OutlookWindowKey)] {
+    let requested = saved.enumerated().compactMap { index, entry -> (Int, OutlookWindowKey)? in
+        guard entry["kind"] as? String == "mainWindow", let identity = OutlookWindowKey(entry) else { return nil }
+        return (index, identity)
+    }
+    let available = windows.enumerated().compactMap { index, window in key(window).map { (index, window, $0) } }
+    var used = Set<Int>()
+    var restored = Set<Int>()
+    var matches: [(Int, View, OutlookWindowKey)] = []
+    for (index, identity) in requested {
+        if let (offset, window, live) = available.first(where: { !used.contains($0.0) && $0.2 == identity }) {
+            used.insert(offset)
+            restored.insert(index)
+            matches.append((index, window, live))
+        }
+    }
+    let pending = requested.filter { !restored.contains($0.0) }
+    for (index, identity) in pending {
+        // A unique title can recover a moved mail window. The caller also
+        // checks its sidebar before changing the frame.
+        guard saved[index]["view"] as? String == "mail view",
+              pending.filter({ $0.1.title == identity.title }).count == 1,
+              let (offset, window, live) = available.filter({ !used.contains($0.0) && $0.2.title == identity.title }).only
+        else { continue }
+        used.insert(offset)
+        matches.append((index, window, live))
+    }
+    return matches
+}
+
+private func recoverAccessibleOutlookWindows(_ entries: [OutlookEntry], process: NSRunningApplication) throws -> OutlookWindowRecovery {
+    let requested = entries.filter { $0["kind"] as? String != "draftText" }.count
+    let views: [AXUIElement]
+    do { views = try retryTransient { try windows(process) } }
+    catch is CancellationError { throw CancellationError() }
+    catch { return OutlookWindowRecovery(skipped: requested, folders: []) }
+    let matches = matchAccessibleOutlookWindows(saved: entries, windows: views, key: OutlookWindowKey.init)
+    var recovered = 0
+    var folders: [OutlookEntry] = []
+    for (index, window, original) in matches {
+        try Task.checkCancellation()
+        guard let saved = OutlookWindowKey(entries[index]) else { continue }
+        var current = original
+        if saved != original {
+            guard !process.isTerminated, (try? folderOutline(in: window)) != nil,
+                  OutlookWindowKey(window) == original else { continue }
+            do {
+                try place(window, Window(position: .init(x: saved.x, y: saved.y),
+                                         size: .init(width: saved.width, height: saved.height)))
+            } catch is CancellationError { throw CancellationError() }
+            catch { continue }
+            guard let placed = OutlookWindowKey(window), placed == saved else { continue }
+            current = placed
+        }
+        recovered += 1
+        if entries[index]["folderPath"] is [String] {
+            folders.append(["index": index, "title": current.title,
+                            "bounds": ["x": current.x, "y": current.y, "width": current.width, "height": current.height]])
+        }
+    }
+    return OutlookWindowRecovery(skipped: requested - recovered, folders: folders)
+}
+
+func restoreOutlookSession(from file: URL, metrics: RecoveryMetrics? = nil,
                            onDraftSkip: @escaping (Int, Error) -> Void = { _, _ in }) async throws {
-    let restore = try await beginOutlookRestore(from: file, authorizeOnLaunch: authorizeOnLaunch, metrics: metrics,
-                                                onDraftSkip: onDraftSkip)
+    let restore = try await beginOutlookRestore(from: file, metrics: metrics, onDraftSkip: onDraftSkip)
     let skipped = try await restore.finish()
     if skipped > 0 { throw RecoveryItemsSkipped(count: skipped) }
 }
 
-func beginOutlookRestore(from file: URL, authorizeOnLaunch: Bool = false,
+func beginOutlookRestore(from file: URL, capturedProcess: NSRunningApplication? = nil,
                          metrics: RecoveryMetrics? = nil,
                          onDraftSkip: @escaping (Int, Error) -> Void = { _, _ in }) async throws -> HostOperation<Int> {
     let checkpoint = try Data(contentsOf: file)
     let entries = try checkpointEntries(checkpoint)
-    if Office.outlook.running == nil {
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Office.outlook.rawValue)
-        else { throw Failure("Outlook is not installed.") }
-        _ = try await NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+    let setup = await MainActor.run { AutomationSetup() }
+    let pid: pid_t
+    if let capturedProcess, capturedProcess.isFinishedLaunching, capturedProcess.launchDate != nil {
+        pid = capturedProcess.processIdentifier
+    } else {
+        pid = try await setup.prepareRunningHost(.outlook, capturedPID: capturedProcess?.processIdentifier)
     }
     let process = try requireOutlook()
-    if authorizeOnLaunch { try await AutomationSetup().requireForCommand(.outlook, capturedPID: process.processIdentifier) }
-    if !entries.isEmpty {
+    guard process.processIdentifier == pid else { throw Failure("Outlook relaunched before recovery.") }
+    if entries.isEmpty { return .finished(0) }
+    let recovery = try await planOutlookWindowRecovery(entries, waitForWindow: {
         let _: Bool = try waitForOutlook(15) {
             guard let views = try? windows(process), !views.isEmpty else { return nil }
             return true
         }
-    }
-    let result: [String: Any]
-    do {
+    }, automation: {
+        let access = await setup.probe(pid, false)
+        guard !process.isTerminated else { return .closed }
+        return access
+    }, scripted: {
         let started = ContinuousClock.now
         defer { metrics?.add(\.dispatch, since: started) }
-        result = try outlookScript("planned-restore", file: file)
-    }
-    let folderBindings = result["folders"] as? [OutlookEntry] ?? []
+        let result = try outlookScript("planned-restore", file: file)
+        return OutlookWindowRecovery(skipped: result["skipped"] as? Int ?? 1, folders: result["folders"] as? [OutlookEntry] ?? [])
+    }, accessibility: {
+        guard !process.isTerminated else { throw Failure("Outlook closed during recovery.") }
+        return try recoverAccessibleOutlookWindows(entries, process: process)
+    })
     func finish() throws -> Int {
         try finishOutlookRestore(from: file, process: process, checkpoint: checkpoint, entries: entries,
-                                 skippedViews: result["skipped"] as? Int ?? 1, folderBindings: folderBindings,
+                                 skippedViews: recovery.skipped, folderBindings: recovery.folders,
                                  metrics: metrics, onDraftSkip: onDraftSkip)
     }
     if entries.contains(where: { $0["kind"] as? String == "draftText" }) {

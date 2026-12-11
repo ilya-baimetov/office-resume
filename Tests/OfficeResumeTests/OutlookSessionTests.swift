@@ -4,6 +4,78 @@ import XCTest
 @testable import OfficeResume
 
 final class OutlookSessionTests: XCTestCase {
+    func testOutlookRestoreWaitsForWindowBeforeAutomationAndStillRestoresDraftAfterTimeout() async throws {
+        let entries: [OutlookEntry] = [["kind": "mainWindow"], ["kind": "draftText"]]
+        var events: [String] = []
+        let windows = try await planOutlookWindowRecovery(entries, waitForWindow: {
+            events.append("window ready")
+        }, automation: {
+            events.append("permission")
+            return .unavailable("Automation permission check timed out.")
+        }, scripted: {
+            XCTFail("A timeout must not dispatch a script")
+            return OutlookWindowRecovery(skipped: 0, folders: [])
+        }, accessibility: {
+            events.append("Accessibility")
+            return OutlookWindowRecovery(skipped: 1, folders: [])
+        })
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let skippedDrafts = try restoreOutlookDrafts(entries, progressURL: directory.appendingPathComponent("progress.json"),
+                                                     hash: "saved", restore: { index, _, _, _ in
+            XCTAssertEqual(index, 1)
+            events.append("draft")
+            return LiveWindow(launch: 1000, number: 1)
+        }, onDraftSkip: { _, _ in XCTFail("The draft should still be attempted") })
+        XCTAssertEqual(events, ["window ready", "permission", "Accessibility", "draft"])
+        XCTAssertEqual(windows.skipped + skippedDrafts, 1)
+    }
+
+    func testOutlookRestoreUsesAutomationOnlyForScriptableEntries() async throws {
+        var waits = 0
+        var probes = 0
+        var scripts = 0
+        for entries: [OutlookEntry] in [[], [["kind": "draftText"]], [["kind": "mainWindow"]]] {
+            let recovered = try await planOutlookWindowRecovery(entries, waitForWindow: { waits += 1 }, automation: {
+                probes += 1
+                return .allowed
+            }, scripted: {
+                scripts += 1
+                return OutlookWindowRecovery(skipped: 0, folders: [])
+            }, accessibility: {
+                XCTFail("Allowed access should use the scripted restore")
+                return OutlookWindowRecovery(skipped: 1, folders: [])
+            })
+            XCTAssertEqual(recovered.skipped, 0)
+        }
+        XCTAssertEqual(waits, 2)
+        XCTAssertEqual(probes, 1)
+        XCTAssertEqual(scripts, 1)
+    }
+
+    func testOutlookAccessibilityFallbackMatchesExistingWindowsWithoutGuessing() throws {
+        func window(_ title: String, _ x: Double, view: String = "mail view") -> OutlookEntry {
+            ["kind": "mainWindow", "view": view, "title": title, "bounds": ["x": x, "y": 20, "width": 700, "height": 600]]
+        }
+        let saved = [
+            window("Inbox", 10), window("Calendar", 20, view: "calendar view"),
+            window("Archive", 30), window("Drafts", 40), window("Sent", 50), window("Inbox", 60),
+        ]
+        let live = [
+            window("Inbox", 60), window("Inbox", 10), window("Calendar", 20, view: "calendar view"),
+            window("Archive", 90), window("Drafts", 91), window("Drafts", 92),
+        ]
+        var reads = 0
+        let matches = matchAccessibleOutlookWindows(saved: saved, windows: Array(live.indices)) { index in
+            reads += 1
+            return OutlookWindowKey(live[index])
+        }
+        XCTAssertEqual(reads, live.count)
+        XCTAssertEqual(matches.map(\.index), [0, 1, 5, 2])
+        XCTAssertEqual(matches.map(\.window), [1, 2, 0, 3])
+    }
+
     func testScriptableDraftRequiresDraftsMembershipAndAnEditableWindow() throws {
         let script = try XCTUnwrap(Bundle.module.url(forResource: "outlook", withExtension: "js"))
         let js = try XCTUnwrap(JSContext())

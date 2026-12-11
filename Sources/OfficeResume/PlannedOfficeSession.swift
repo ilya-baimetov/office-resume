@@ -222,13 +222,13 @@ private struct OfficeHostAdapter {
                 closeBeforeQuit: { folder, _ in
                     try validateOutlookBeforeQuit(at: folder.appendingPathComponent("outlook.json"))
                 },
-                restore: { _, folder, _, _, waitsForOlderDrafts, metrics in
+                restore: { process, folder, _, _, waitsForOlderDrafts, metrics in
                     let file = folder.appendingPathComponent("outlook.json")
                     if waitsForOlderDrafts {
                         // Older drafts and the current session share Outlook's selection.
-                        return .foreground { try await beginOutlookRestore(from: file, metrics: metrics).finish() }
+                        return .foreground { try await beginOutlookRestore(from: file, capturedProcess: process, metrics: metrics).finish() }
                     }
-                    return try await beginOutlookRestore(from: file, metrics: metrics)
+                    return try await beginOutlookRestore(from: file, capturedProcess: process, metrics: metrics)
                 }
             )
         case .word, .excel, .powerpoint:
@@ -438,9 +438,7 @@ func beginPreparedHostRecovery(_ app: Office, entry: PlannedHost, process: NSRun
     guard let launch = process.launchDate else { throw Failure("The application launch is unidentified.") }
     let folder = entry.directory(app, in: root)
     _ = try profileDestination(folder.path)
-    if app == .outlook {
-        try await AutomationSetup().requireForCommand(app, capturedPID: process.processIdentifier)
-    } else {
+    if app != .outlook {
         _ = try await AutomationSetup().prepareRunningHost(app, capturedPID: process.processIdentifier)
     }
     // Older Outlook generations belong to separate sessions. The explicit
@@ -701,7 +699,7 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
             if let outlook = history.outlook { try persist(outlook, to: recoveryFile) }
             if app == .outlook, !outstandingOutlook.isEmpty {
                 return .foreground {
-                    try await restoreOutlookSession(from: recoveryFile, authorizeOnLaunch: true, metrics: metrics[app])
+                    try await restoreOutlookSession(from: recoveryFile, metrics: metrics[app])
                     return nil
                 }
             }
@@ -716,7 +714,7 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
         _ = try profileDestination(folder.path)
         let launchingWithoutWindows = entry.windows.isEmpty && app.running == nil
         let expectedPID: pid_t?
-        if app == .outlook || customAuthorization != nil {
+        if customAuthorization != nil {
             try await authorize(app)
             expectedPID = nil
         } else {
@@ -724,7 +722,7 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
         }
         let (process, launch) = try runningHost(app)
         if let expectedPID, process.processIdentifier != expectedPID {
-            throw Failure("The editor relaunched before recovery.")
+            throw Failure("\(app.displayName) relaunched before recovery.")
         }
         return try await OfficeHostAdapter.forApp(app).resume(
             process, launch, folder, entry.positioned(using: monitored[app], on: topology),
@@ -735,7 +733,7 @@ func resumePlannedOffice(root: URL = plannedSessionRoot,
             do {
                 let folder = prior.directory(.outlook, in: root)
                 _ = try profileDestination(folder.path)
-                try await authorize(.outlook)
+                if let customAuthorization { try await customAuthorization(.outlook) }
                 do { try await restoreOutlookSession(from: folder.appendingPathComponent("outlook.json"), metrics: metrics[.outlook]) }
                 catch let partial as RecoveryItemsSkipped { errors.append("Outlook: " + partial.localizedDescription) }
                 var candidate = saved

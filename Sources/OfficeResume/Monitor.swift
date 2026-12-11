@@ -150,7 +150,7 @@ private extension History {
 func beginMonitoredRecovery(_ app: Office, history: History, outlookFile: URL,
                             metrics: RecoveryMetrics? = nil) async throws -> HostOperation<Int> {
     if app == .outlook {
-        return try await beginOutlookRestore(from: outlookFile, authorizeOnLaunch: true, metrics: metrics)
+        return try await beginOutlookRestore(from: outlookFile, metrics: metrics)
     }
     let topology = await MainActor.run { EditorDisplayTopology.current() }
     let views = history.displayLayouts?.preferredWindows(history.windows, on: topology) ?? history.windows
