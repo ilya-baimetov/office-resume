@@ -17,6 +17,7 @@ Website/src/launch-checkouts.js
 Website/src/panel.js
 Website/build-site.mjs
 Website/package*.json
-Website/site/*
+Website/site/_headers
+Website/site/launch-offers.js
 scripts/publish-release.py
 .github/*

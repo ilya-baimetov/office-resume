@@ -1,3 +1,4 @@
 Website/backoffice/*
+Website/site/*
 Website/src/backoffice/records.js
 Website/src/metrics.js

@@ -7,6 +7,13 @@ class DeploymentGate(unittest.TestCase):
     def test_panel_and_read_projections_can_deploy(self):
         self.assertEqual(classify(["Website/backoffice/src/screens/accounts.tsx", "Website/src/backoffice/records.js"]), "auto")
 
+    def test_public_site_changes_deploy_after_ci(self):
+        site = ["Website/site/index.html", "Website/site/style.css", "Website/site/theme.js", "Website/site/icons/office-resume.png"]
+        self.assertEqual(classify(site), "auto")
+        for protected in ("Website/site/_headers", "Website/site/launch-offers.js", ".github/office-auto-deploy-paths.txt"):
+            with self.subTest(path=protected):
+                self.assertEqual(classify([*site, protected]), "manual")
+
     def test_migration_or_access_change_wins_over_safe_change(self):
         panel = "Website/backoffice/src/screens/overview.tsx"
         for path in ("Website/migrations/0007.sql", "Website/src/backoffice/api.js", "Website/src/backoffice/commands.js",

@@ -138,7 +138,7 @@ The [shared admin console standard](../docs/admin-console-standard.md) governs t
 
 Install dependencies in `Website/` and `Website/backoffice/`. Run `npm test --prefix Website`, `npm test --prefix Website/backoffice`, and `npm run build --prefix Website`. The build combines the public site with the panel in `Website/dist/`.
 
-The deployment workflow classifies changes against the last verified production commit. Read projections and safe panel changes can deploy directly after CI. Authentication, billing, entitlements, D1 migrations, and deployment configuration require a manual run on a green current `main`. The workflow reuses and verifies the signed Mac assets, smoke-tests production, and updates the live tag after verification. Keep the scoped Cloudflare credential in the GitHub `office-resume-production` environment.
+The deployment workflow classifies changes against the last verified production commit. Public site pages and assets, read projections, and safe panel changes deploy automatically after CI passes on `main`. Changes to the public site's response headers or launch-offer script, authentication, billing, entitlements, D1 migrations, and deployment configuration require a manual run on a green current `main`. The workflow reuses and verifies the signed Mac assets, smoke-tests production, and updates the live tag after verification. Keep the scoped Cloudflare credential in the GitHub `office-resume-production` environment.
 
 ## Support incidents
 
