@@ -206,7 +206,7 @@ export function createApp(store = null, options = {}) {
   let deviceStore;
   let adminRoutes;
   const hasComplimentary = email => resolvedStore.complimentary(email);
-  const canSignIn = async email => options.env?.STAGING_OWNER_ONLY !== "true" ||
+  const canSignIn = async email => options.env?.STRIPE_TEST_MODE_ONLY !== "true" ||
     Boolean(await resolvedStore.d1.prepare("SELECT 1 FROM accounts WHERE email = ? AND is_admin = 1").bind(email).first());
 
   async function ensureSession(request) {

@@ -82,9 +82,10 @@ test("the panel serves its assets only on production after admin authentication"
   assert.equal(signedIn.status, 200);
   assert.equal(signedIn.headers.get("cache-control"), "private, no-store");
   assert.match(signedIn.headers.get("content-security-policy"), /frame-ancestors 'none'/);
-  const stagingEnv = { ENTITLEMENTS_DB: db, SITE_ORIGIN: "https://staging.previews.officeresume.com", ASSETS: env.ASSETS };
-  assert.equal((await servePanel(new Request("https://staging.previews.officeresume.com/admin/"), stagingEnv)).status, 404);
-  assert.equal((await serveBackoffice(new Request("https://staging.previews.officeresume.com/admin/v1/summary"), stagingEnv)).status, 404);
+  const preview = "https://stripe-e2e-test.previews.officeresume.com";
+  const testEnv = { ENTITLEMENTS_DB: db, ADMIN_ORIGIN: preview, STRIPE_TEST_MODE_ONLY: "true", ASSETS: env.ASSETS };
+  assert.equal((await servePanel(new Request(preview + "/admin/"), testEnv)).status, 404);
+  assert.equal((await serveBackoffice(new Request(preview + "/admin/v1/summary"), testEnv)).status, 404);
   assert.equal((await servePanel(new Request("https://office-resume.ilya-baimetov.workers.dev/admin/"), { ENTITLEMENTS_DB: db, ASSETS: env.ASSETS })).status, 404);
   assert.equal((await serveBackoffice(new Request("https://office-resume.ilya-baimetov.workers.dev/admin/v1/summary"), { ENTITLEMENTS_DB: db })).status, 404);
 });

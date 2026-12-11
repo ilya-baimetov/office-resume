@@ -16,7 +16,6 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parents[1]
 DATABASES = {
     "production": "office-resume-entitlements-v2",
-    "staging": "office-resume-entitlements-staging",
 }
 
 

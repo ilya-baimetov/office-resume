@@ -15,11 +15,6 @@
       "binding": "ENTITLEMENTS_DB",
       "database_name": "office-resume-entitlements-v2",
       "database_id": "6032189e-e013-40f8-ad28-f3fb94772dc7"
-    },
-    {
-      "binding": "STAGING_DB",
-      "database_name": "office-resume-entitlements-staging",
-      "database_id": "28fa46fc-8ab0-4cdc-a5c9-c8dbe19749bd"
     }
   ],
   "assets": {
@@ -59,10 +54,7 @@
       }
     ],
     "vars": {
-      "SITE_ORIGIN": "https://staging.previews.officeresume.com",
-      "STRIPE_BILLING_RETURN_URL": "https://staging.previews.officeresume.com/",
       "RESEND_FROM_EMAIL": "Office Resume <no-reply@notify.officeresume.com>",
-      "STAGING_OWNER_ONLY": "true",
       "STRIPE_TEST_MODE_ONLY": "true",
       "STRIPE_LAUNCH_PRICE_MONTHLY": "price_1UkIanJNFy30U0rKiMVUbes3",
       "STRIPE_LAUNCH_COUPON_MONTHLY": "or-staging-launch-monthly",

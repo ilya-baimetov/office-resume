@@ -18,7 +18,7 @@ The Cloudflare Worker serves the existing website and its `/api` routes. The mac
 
 ### Production D1
 
-The production `ENTITLEMENTS_DB` binding points to `office-resume-entitlements-v2`. The `staging` Preview binds `ENTITLEMENTS_DB` to `office-resume-entitlements-staging`. The production cron uses its `STAGING_DB` binding to clear expired staging challenges, sessions, limits, and draft checkouts.
+The production `ENTITLEMENTS_DB` binding points to `office-resume-entitlements-v2`. Temporary Stripe test Previews bind `ENTITLEMENTS_DB` to the separate `office-resume-entitlements-staging` test database. Production has no connection to the test database.
 
 When provisioning a replacement database, set the new binding name and UUID first. Apply the baseline with `npx wrangler d1 migrations apply office-resume-entitlements-v2 --remote --config Website/wrangler.jsonc`, substituting the new database name. It creates nine empty application tables. Seed the verified owner email with the existing perpetual complimentary grant.
 
@@ -29,7 +29,7 @@ VALUES (lower(trim('OWNER_EMAIL')), unixepoch() * 1000, 1, 1, 1);
 
 After seeding, verify that `accounts` contains only the owner with empty trial timestamps and that the other application tables are empty. Sign in again after cutover to create fresh sessions. D1 is the only app storage binding.
 
-Run `python3 scripts/publish-release.py --migrate-d1 staging` and verify the staging Worker before running the same command with `production`. The command checks the migration history and foreign keys, records a Time Travel bookmark before applying pending SQL, and checks the result. `--check-d1` checks both databases without writing. Practice restoration on a disposable D1 database with representative data before relying on a production bookmark. [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/)
+Production migrations use the manual GitHub deployment workflow. It checks migration history and foreign keys, records a Time Travel bookmark before applying pending SQL, and checks the result. `python3 scripts/publish-release.py --check-d1` checks production without writing. Practice restoration on a disposable D1 database with representative data before relying on a production bookmark. [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/)
 
 ### Stripe webhook
 
@@ -41,7 +41,7 @@ Keep the existing prices, coupons, and webhook signing secret. The existing snap
 
 The last group records payment adjustments and revokes online lifetime access after a full refund or lost dispute. Customer Portal plan switching is optional. If enabled, allow the supported recurring prices. [Stripe webhook setup](https://docs.stripe.com/webhooks), [Stripe Customer Portal](https://docs.stripe.com/customer-management/configure-portal)
 
-The production cron also refreshes active subscriptions from Stripe at their recorded renewal boundary. If Stripe has yet to advance the billing period, D1 schedules another lookup. Staging receives Stripe test webhooks and temporary-record cleanup.
+The production cron also refreshes active subscriptions from Stripe at their recorded renewal boundary. If Stripe has yet to advance the billing period, D1 schedules another lookup.
 
 ### Operational logs
 
@@ -55,9 +55,37 @@ The Mac app signs out locally and sends `POST /api/auth/sign-out` with the sessi
 
 Verify `notify.officeresume.com` for sending in Resend and leave click tracking off for sign-in links. Add the required sending records to the subdomain and its return path. [Resend domain verification](https://resend.com/docs/dashboard/domains/introduction)
 
-Run `npm test --prefix Website` to test the Worker. Deploy the named Preview with `npx wrangler preview --config Website/wrangler.jsonc --name staging --ignore-base-config`. Use its separate Stripe sandbox and D1 database to verify sign-in, Checkout, and the resulting entitlement. The Preview has its own Resend and Stripe secrets.
+Run `npm test --prefix Website` for the Worker tests. Run **Stripe release check** from the production admin console after a billing release or Stripe key rotation to verify catalog and read permissions.
 
-Run **Stripe release check** from the admin dashboard before promoting a Worker from staging and again after updating production or rotating its Stripe key. It uses the deployed credential to read the catalog and probe Checkout Sessions, subscriptions, PaymentIntents with latest-charge expansion, and disputes. The staging purchase smoke test verifies operations that write to Stripe.
+### End-to-end Stripe tests
+
+Use a temporary Cloudflare Preview when you need to verify the full checkout, webhook, and entitlement flow. Choose the name and URL before registering the webhook.
+
+```sh
+preview="stripe-e2e-$(date -u +%Y%m%d%H%M%S)"
+origin="https://$preview.previews.officeresume.com"
+```
+
+In the Stripe sandbox, register `$origin/api/webhooks/stripe` for the events you are testing. Store `STRIPE_SECRET_KEY` (a test key), the endpoint's `STRIPE_WEBHOOK_SECRET`, and the send-only `RESEND_API_KEY` in a private secrets file outside the repository. Set `office_stripe_preview_secrets` to that file's path.
+
+```sh
+npm ci --prefix Website
+npm ci --prefix Website/backoffice
+npm run build --prefix Website
+python3 scripts/publish-release.py --migrate-d1 stripe-test
+
+./Website/node_modules/.bin/wrangler preview --config Website/wrangler.jsonc \
+  --name "$preview" --ignore-base-config --secrets-file "$office_stripe_preview_secrets" \
+  --var "SITE_ORIGIN:$origin" --var "STRIPE_BILLING_RETURN_URL:$origin/"
+```
+
+Sign in through the app email flow with the owner account in the test database. Complete a test Checkout and verify the signed webhook and resulting app access. The preview accepts only test-mode Stripe keys and events, and has no admin console. Remove the sandbox webhook and the temporary Preview when done.
+
+```sh
+./Website/node_modules/.bin/wrangler preview delete --config Website/wrangler.jsonc --name "$preview"
+```
+
+Keep the test database and sandbox catalog for later runs. [Cloudflare Previews](https://developers.cloudflare.com/workers/previews/get-started/) · [Stripe testing](https://docs.stripe.com/testing)
 
 Run `python3 scripts/publish-release.py --build --deploy` from a release checkout with the signing credentials configured. Omit `--build` to use an existing signed package, or pass its directory with `--artifacts`. The command checks the D1 binding, verifies the notarized DMG and Sparkle signatures, preserves earlier public archives even in a fresh checkout, deploys the Worker and assets together, and compares the live files byte for byte. Run without flags for preflight or with `--verify-live` to check an already published release. The command uses macOS signing tools and OpenSSL with Ed25519 support. [Cloudflare deployments](https://developers.cloudflare.com/workers/versions-and-deployments/)
 
@@ -102,13 +130,13 @@ The installed app reports each observed build with a random installation ID and 
 
 ## Web back office
 
-The Worker serves the admin console only on production (`https://officeresume.com`) at `/admin/`, and omits it on staging and `*.workers.dev`. Google sign-in returns through `/admin/google/callback`. The console reads metrics and records through the cookie-authenticated `/admin/v1` API. Complimentary access, account-wide app sign-out and incident resolution use named commands. The Checkouts and Subscriptions pages link to the read-only Stripe release check.
+The Worker serves the sole admin console on production (`https://officeresume.com/admin/`). Google sign-in returns through `/admin/google/callback`. The console reads metrics and records through the cookie-authenticated `/admin/v1` API. Complimentary access, account-wide app sign-out and incident resolution use named commands. The Checkouts and Subscriptions pages link to the read-only Stripe release check.
 
 The API requires same-origin writes and an `Idempotency-Key` for each command request. D1 guards check expected values in the same transaction as the change, audit and replay result.
 
 Install dependencies in `Website/` and `Website/backoffice/`. Run `npm test --prefix Website`, `npm test --prefix Website/backoffice`, and `npm run build --prefix Website`. The build combines the public site with the panel in `Website/dist/`.
 
-For a backend-only release, `python3 scripts/publish-release.py --prepare-live` verifies and stages the currently published Mac assets. Deploy the named staging Preview and run `python3 .github/scripts/smoke_office.py https://staging.previews.officeresume.com`. The deployment workflow classifies changes against the last deployed commit. Read projections and panel changes can deploy automatically after CI. Migrations, authentication, entitlements, Stripe, cron, and deployment configuration require the manual workflow on a green current `main`. Store the scoped Cloudflare credential in the GitHub `office-resume-production` environment. Both deployment paths verify staging first.
+The deployment workflow classifies changes against the last verified production commit. Read projections and safe panel changes can deploy directly after CI. Authentication, billing, entitlements, D1 migrations, and deployment configuration require a manual run on a green current `main`. The workflow reuses and verifies the signed Mac assets, smoke-tests production, and updates the live tag after verification. Keep the scoped Cloudflare credential in the GitHub `office-resume-production` environment.
 
 ## Support incidents
 
@@ -118,6 +146,6 @@ The back office **Incidents** list displays status and opens an incident’s det
 
 ### D1 backup export
 
-Run `python3 scripts/backup-d1.py production --directory <private-backup-directory>` with the project dependencies installed and Wrangler authenticated for D1 Write. Staging is also supported. The script stores a compressed daily export in a directory accessible only to your user. If the connected Cloudflare API supplies the export URL, pass it through standard input with `--download-url-stdin`. Keep presigned export URLs out of logs.
+Run `python3 scripts/backup-d1.py production --directory <private-backup-directory>` with the project dependencies installed and Wrangler authenticated for D1 Write. The script stores a compressed daily export in a directory accessible only to your user. If the connected Cloudflare API supplies the export URL, pass it through standard input with `--download-url-stdin`. Keep presigned export URLs out of logs.
 
 For a restore drill, decompress into a temporary local database and run SQLite integrity and foreign-key checks. Cloudflare retains point-in-time recovery separately. [D1 export API](https://developers.cloudflare.com/api/d1/methods/export/) · [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/)

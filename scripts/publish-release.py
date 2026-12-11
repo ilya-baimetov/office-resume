@@ -70,31 +70,36 @@ def verify_signature(work, key, signature, asset):
         "-inkey", key_path, "-sigfile", sig_path, "-in", asset, capture=True)
 
 
-def database_bindings():
+def database_binding(environment):
     config = json.loads(CONFIG.read_text())
     require(config["name"] == "office-resume", "Unexpected production Worker")
-    production = {item["binding"]: item for item in config["d1_databases"]}
-    staging = next(item for item in config["previews"]["d1_databases"] if item["binding"] == "ENTITLEMENTS_DB")
-    require(production["STAGING_DB"]["database_id"] == staging["database_id"]
-            and production["STAGING_DB"]["database_name"] == staging["database_name"],
-            "Production cleanup and the staging Preview point to different databases")
-    require(production["ENTITLEMENTS_DB"]["database_id"] != staging["database_id"],
-            "Production and staging must use separate D1 databases")
-    return production, staging
+    production, = config["d1_databases"]
+    require(production["binding"] == "ENTITLEMENTS_DB", "Unexpected production D1 binding")
+    if environment == "production":
+        return production
+    preview = config["previews"]
+    test, = preview["d1_databases"]
+    require(test["binding"] == "ENTITLEMENTS_DB"
+            and test["database_id"] != production["database_id"]
+            and preview["vars"].get("STRIPE_TEST_MODE_ONLY") == "true",
+            "Stripe test Previews must use a separate D1 database and test mode")
+    return test
 
 
-def verify_version_binding(version, expected):
+def verify_version_binding(version, expected, *, exact=True):
     details = json.loads(run(*WRANGLER, "versions", "view", version, "--config", CONFIG, "--json", capture=True))
     actual = {item["name"]: item["id"] for item in details["resources"]["bindings"] if item["type"] == "d1"}
+    if not exact:
+        actual = {name: database_id for name, database_id in actual.items() if name in expected}
     require(actual == {name: item["database_id"] for name, item in expected.items()},
-            "Worker version has unexpected production or staging D1 bindings")
+            "Worker version has unexpected D1 bindings")
 
 
-def verify_binding():
-    expected, _ = database_bindings()
+def verify_binding(*, exact=True):
+    expected = {"ENTITLEMENTS_DB": database_binding("production")}
     current = json.loads(run(*WRANGLER, "deployments", "status", "--config", CONFIG, "--json", capture=True))
     for version in current["versions"]:
-        verify_version_binding(version["version_id"], expected)
+        verify_version_binding(version["version_id"], expected, exact=exact)
     offers = json.loads(run("curl", "--fail", "--silent", "--show-error", "--max-time", "20",
                             ORIGIN + "/api/billing/offers", capture=True))["offers"]
     require(set(offers) == {"monthly", "yearly", "lifetime"}, "Production D1-backed offers are unavailable")
@@ -102,10 +107,10 @@ def verify_binding():
     return expected
 
 
-def check_database(binding, *, allow_pending=False):
+def check_database(binding, *, config=CONFIG, allow_pending=False):
     name = binding["database_name"]
     migrations = sorted(path.name for path in MIGRATIONS.glob("*.sql"))
-    checks = json.loads(run(*WRANGLER, "d1", "execute", name, "--config", CONFIG, "--remote", "--json",
+    checks = json.loads(run(*WRANGLER, "d1", "execute", name, "--config", config, "--remote", "--json",
                             "--command", "SELECT name FROM d1_migrations ORDER BY id;"
                             " SELECT name FROM sqlite_schema WHERE type = 'table'"
                             " AND substr(name, 1, 7) != 'sqlite_' AND substr(name, 1, 4) != '_cf_'"
@@ -127,28 +132,31 @@ def check_database(binding, *, allow_pending=False):
     return migrations[len(applied):]
 
 
-def check_databases():
-    production, staging = database_bindings()
-    check_database(staging)
-    check_database(production["ENTITLEMENTS_DB"])
-
-
 def migrate_database(environment):
-    production, staging = database_bindings()
+    binding = database_binding(environment)
     if environment == "production":
-        verify_binding()
-        check_database(staging)
-    binding = staging if environment == "staging" else production["ENTITLEMENTS_DB"]
-    if not check_database(binding, allow_pending=True):
+        verify_binding(exact=False)
+        apply_migrations(binding, CONFIG)
+        return
+
+    # Wrangler's D1 commands require a top-level binding, even for a Preview database.
+    with TemporaryDirectory(prefix="office-resume-stripe-d1.") as directory:
+        config = Path(directory) / "wrangler.json"
+        config.write_text(json.dumps({"d1_databases": [{**binding, "migrations_dir": str(MIGRATIONS)}]}))
+        apply_migrations(binding, config)
+
+
+def apply_migrations(binding, config):
+    if not check_database(binding, config=config, allow_pending=True):
         return
     name = binding["database_name"]
     restore_point = json.loads(run(*WRANGLER, "d1", "time-travel", "info", name,
-                                   "--config", CONFIG, "--json", capture=True))
+                                   "--config", config, "--json", capture=True))
     bookmark = restore_point.get("bookmark")
     require(isinstance(bookmark, str) and bookmark, f"Unable to record a pre-migration bookmark for {name}")
     print(f"D1 bookmark before migrating {name} ({binding['database_id']}): {bookmark}", flush=True)
-    run(*WRANGLER, "d1", "migrations", "apply", name, "--config", CONFIG, "--remote")
-    check_database(binding)
+    run(*WRANGLER, "d1", "migrations", "apply", name, "--config", config, "--remote")
+    check_database(binding, config=config)
 
 
 def verify_manifest(feed, work, key):
@@ -307,17 +315,16 @@ def main():
     parser.add_argument("--build", action="store_true", help="build, sign and notarize before publishing")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--deploy", action="store_true")
-    modes.add_argument("--prepare-live", action="store_true", help="prepare staging assets from the signed live Mac release")
     modes.add_argument("--verify-live", action="store_true")
     modes.add_argument("--check-tests", action="store_true", help="run the headless release regression tests only")
-    modes.add_argument("--check-d1", action="store_true", help="verify both remote D1 schemas and foreign keys")
-    modes.add_argument("--migrate-d1", choices=("staging", "production"), help="bookmark and apply pending D1 migrations")
+    modes.add_argument("--check-d1", action="store_true", help="verify the production D1 schema and foreign keys")
+    modes.add_argument("--migrate-d1", choices=("stripe-test", "production"), help="bookmark and apply pending D1 migrations")
     args = parser.parse_args()
     if args.reuse_live and (not args.deploy or args.build):
         parser.error("--reuse-live requires a deployment without --build")
     if args.expected_main and not args.deploy:
         parser.error("--expected-main requires --deploy")
-    if args.build and (args.verify_live or args.prepare_live or args.check_tests or args.check_d1 or args.migrate_d1
+    if args.build and (args.verify_live or args.check_tests or args.check_d1 or args.migrate_d1
                        or args.artifacts.resolve() != ROOT / ".build/distribution/release"):
         parser.error("--build uses the default output directory and cannot run a check-only mode")
     if args.reuse_live:
@@ -327,23 +334,22 @@ def main():
     if args.check_tests:
         return
     if args.check_d1:
-        check_databases()
+        check_database(database_binding("production"))
         return
     if args.migrate_d1:
         migrate_database(args.migrate_d1)
         return
-    expected = verify_binding() if not args.prepare_live else None
+    # The serving version can have additional bindings that the new version removes.
+    expected = verify_binding(exact=not args.deploy)
     if args.deploy:
-        check_databases()
+        check_database(expected["ENTITLEMENTS_DB"])
     if args.build:
         run(ROOT / "scripts/build-package.sh")
     with TemporaryDirectory(prefix="office-resume-publish.") as folder:
         work = Path(folder)
-        release = get_live_release(work) if args.reuse_live or args.prepare_live else args.artifacts.resolve()
+        release = get_live_release(work) if args.reuse_live else args.artifacts.resolve()
         assets = verify_assets(release, work)
-        if args.prepare_live:
-            stage_assets(assets)
-        elif args.deploy:
+        if args.deploy:
             run("npm", "ci", "--prefix", "Website/backoffice", "--no-audit", "--no-fund")
             stage_assets(assets)
             require_main(args.expected_main)
@@ -357,7 +363,7 @@ def main():
             run(*WRANGLER, "versions", "deploy", version_id + "@100", "--config", CONFIG, "--yes")
             verify_live(assets, work, attempts=5)
             verify_binding()
-            check_databases()
+            check_database(expected["ENTITLEMENTS_DB"])
         elif args.verify_live:
             verify_live(assets, work)
 

@@ -47,10 +47,6 @@ export default {
       ["incident log expiration", () => expireIncidentLogs(db, now)],
       ["back-office outbox retention", () => purgeEvents(db, now)],
     ];
-    if (env.STAGING_DB) {
-      jobs.push(["staging temporary row cleanup", () => purgeExpired(env.STAGING_DB, now)],
-        ["staging back-office retention", () => purgeEvents(env.STAGING_DB, now)]);
-    }
     const stripeSecretKey = stripeKeyFromEnvironment(env);
     if (stripeSecretKey) {
       const checkouts = new LaunchCheckouts(db, { nowMillis: Date.now, fetchImpl: fetch.bind(globalThis),
