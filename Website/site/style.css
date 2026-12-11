@@ -459,10 +459,11 @@ footer :where(a, button, summary, [tabindex]):focus-visible {
 
 .btn-note {
   color: #ff5468;
+  font-size: 0.82em;
   font-weight: 800;
-  font-variant-caps: small-caps;
-  letter-spacing: 0.03em;
-  margin-left: 0.2em;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-left: 0.25em;
   transition: color 0.16s ease;
 }
 

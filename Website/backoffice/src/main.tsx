@@ -4,8 +4,7 @@ import "./styles.css";
 import { useEffect, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { useQuery } from "@tanstack/react-query";
-import { Admin } from "@/components/admin/admin";
-import { CustomRoutes, Resource } from "ra-core";
+import { CoreAdminContext, CoreAdminUI, CustomRoutes, Resource, localStorageStore } from "ra-core";
 import { NavLink, Route, useLocation } from "react-router-dom";
 import {
   LayoutDashboard, UsersRound, Gift, Download, Laptop, LifeBuoy, CreditCard, Repeat2,
@@ -13,6 +12,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { dataProvider, office, resources, signInPath } from "@/lib/dataProvider";
+import { i18nProvider } from "@/lib/i18nProvider";
 import { Records } from "@/screens/records";
 import { Overview } from "@/screens/overview";
 import { AccountDetails, IncidentDetails, StripeReleaseCheck } from "@/screens/admin-tools";
@@ -33,8 +33,6 @@ function Shell({ children }: { children: ReactNode }) {
     return choice ? choice === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
   });
   const { data, error } = useQuery({ queryKey: ["office-session"], queryFn: office.session, retry: false });
-  const host = location.hostname;
-  const environment = host === "officeresume.com" ? "Production" : host.endsWith(".previews.officeresume.com") ? "Staging" : "Local preview";
   const current = navigation.flatMap(group => group.items).find(item => item.path === pathname || item.path !== "/" && pathname.startsWith(item.path + "/"))?.title
     ?? (pathname === "/stripe-check" ? "Stripe release check" : "Back office");
   useEffect(() => {
@@ -65,7 +63,7 @@ function Shell({ children }: { children: ReactNode }) {
           aria-label={expanded ? "Close menu" : "Open menu"} onClick={() => setExpanded(!expanded)}>{expanded ? <X /> : <Menu />}</Button>
         <div className="breadcrumb"><span>Back office</span><i>/</i><strong>{current}</strong></div>
         <div className="topbar-right">
-          <span className={`environment ${environment === "Production" ? "production" : ""}`}><i />{environment}</span>
+          <span className="environment production"><i />Production</span>
           <Button size="icon" variant="ghost" aria-label={dark ? "Use light theme" : "Use dark theme"}
             onClick={() => setDark(!dark)}>{dark ? <Sun /> : <Moon />}</Button>
           {data?.email && <span className="avatar" aria-label={`Admin session for ${data.email}`} title={data.email}>
@@ -81,14 +79,17 @@ function Shell({ children }: { children: ReactNode }) {
 }
 
 const pages = Object.fromEntries(resources.map(name => [name, function Page() { return <Records key={name} name={name} />; }]));
+const store = localStorageStore();
 
 createRoot(document.getElementById("root")!).render(
-  <Admin dataProvider={dataProvider} layout={Shell} dashboard={Overview} loginPage={false} disableTelemetry>
-    {resources.map(name => <Resource name={name} key={name} list={pages[name]}
-      show={name === "accounts" ? AccountDetails : name === "incidents" ? IncidentDetails : undefined} />)}
-    <CustomRoutes>
-      <Route path="/free" element={<Records key="free" name="free" />} />
-      <Route path="/stripe-check" element={<StripeReleaseCheck />} />
-    </CustomRoutes>
-  </Admin>,
+  <CoreAdminContext dataProvider={dataProvider} i18nProvider={i18nProvider} store={store}>
+    <CoreAdminUI layout={Shell} dashboard={Overview} loginPage={false} disableTelemetry>
+      {resources.map(name => <Resource name={name} key={name} list={pages[name]}
+        show={name === "accounts" ? AccountDetails : name === "incidents" ? IncidentDetails : undefined} />)}
+      <CustomRoutes>
+        <Route path="/free" element={<Records key="free" name="free" />} />
+        <Route path="/stripe-check" element={<StripeReleaseCheck />} />
+      </CustomRoutes>
+    </CoreAdminUI>
+  </CoreAdminContext>,
 );

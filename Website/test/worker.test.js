@@ -20,10 +20,6 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   const root = new URL("../", import.meta.url);
   const sources = readdirSync(new URL("src/", root)).filter(name => name.endsWith(".js")).map(name => "src/" + name);
   const backoffice = readdirSync(new URL("src/backoffice/", root)).filter(name => name.endsWith(".js")).map(name => "src/backoffice/" + name);
-  let receivedChange;
-  const changes = [];
-  const signInChange = new Promise(resolve => { receivedChange = resolve; });
-  const destination = "https://reporting.example.test/changes";
   const worker = new Miniflare(convertV4MiniflareOptions({
     rootPath: fileURLToPath(root),
     modules: [config.main, ...sources, ...backoffice].map(name => ({
@@ -34,8 +30,7 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
     d1Databases: { ENTITLEMENTS_DB: "worker-smoke" },
     bindings: {
       SITE_ORIGIN: origin,
-      BACKOFFICE_WEBHOOK_URL: destination,
-      BACKOFFICE_WEBHOOK_TOKEN: "mock-notification",
+      ADMIN_ORIGIN: origin,
       RESEND_API_KEY: "mock-resend",
       RESEND_FROM_EMAIL: "sign-in@example.test",
       STRIPE_SECRET_KEY: "sk_test_worker_smoke",
@@ -50,16 +45,6 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
     },
     async outboundService(request) {
       const url = new URL(request.url);
-      if (url.href === destination) {
-        assert.equal(request.headers.get("Authorization"), "Bearer mock-notification");
-        const event = await request.json();
-        changes.push(event);
-        assert.equal(event.type, "records.changed");
-        assert.equal(event.version, 1);
-        assert.ok(!JSON.stringify(event).includes(email));
-        if (event.tables.includes("accounts")) receivedChange(event);
-        return new Response(null, { status: 202 });
-      }
       if (url.href === "https://api.resend.com/emails") {
         const message = await request.json();
         assert.deepEqual(message.to, [email]);
@@ -136,12 +121,6 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   const auth = { headers: { authorization: "Bearer " + sessionToken } };
   assert.equal((await (await call("/api/entitlements/current", auth)).json()).plan, "trial");
 
-  const event = await Promise.race([
-    signInChange,
-    new Promise((_, reject) => AbortSignal.timeout(5000).addEventListener("abort", () => reject(new Error("No reporting webhook")), { once: true })),
-  ]);
-  assert.ok(event.tables.includes("accounts"));
-
   const handoff = await call("/api/billing/entry", auth);
   assert.equal(handoff.status, 200);
   const entry = new URL((await handoff.json()).url).searchParams.get("entry");
@@ -197,7 +176,7 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   assert.equal((await officeWorker.fetch(new Request(origin + "/backoffice/"), { ENTITLEMENTS_DB: db, SITE_ORIGIN: origin, ASSETS: fakeAssets })).status, 404);
   assert.equal((await officeWorker.fetch(new Request(origin + "/control-panel"), { ENTITLEMENTS_DB: db, SITE_ORIGIN: origin, ASSETS: fakeAssets })).status, 404);
   assert.equal((await officeWorker.fetch(new Request("https://staging.previews.officeresume.com/admin"), {
-    ENTITLEMENTS_DB: db, SITE_ORIGIN: "https://staging.previews.officeresume.com", ADMIN_DISABLED: "true", ASSETS: fakeAssets,
+    ENTITLEMENTS_DB: db, SITE_ORIGIN: "https://staging.previews.officeresume.com", ASSETS: fakeAssets,
   })).status, 404);
   assert.equal((await (await adminCall(account + "/details")).json()).access, "Lifetime");
   assert.equal((await (await adminCall(account + "/details")).json()).sessions.length, 1);
@@ -254,16 +233,9 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   await db.prepare(`INSERT INTO checkouts (id, account_id, created_at, handoff_expires_at)
     VALUES ('expired-test-draft', ?, 0, 1)`).bind(buyer.id).run();
   await db.prepare("INSERT INTO limits (key, window_started_at, request_count, expires_at) VALUES ('expired-test-limit', 0, 1, 1)").run();
-  const changesBeforeCleanup = changes.length;
-  const scheduledNotifications = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 202 }));
-  await officeWorker.scheduled(null, { ENTITLEMENTS_DB: db, BACKOFFICE_WEBHOOK_URL: destination, BACKOFFICE_WEBHOOK_TOKEN: "test" });
-  // Outbox triggers also capture draft deletion. It is harmless to consumers
-  // and the webhook now carries a real checkouts change.
-  assert.equal(scheduledNotifications.mock.callCount(), 1);
-  scheduledNotifications.mock.restore();
+  await officeWorker.scheduled(null, { ENTITLEMENTS_DB: db });
   assert.equal(await db.prepare("SELECT id FROM checkouts WHERE id = 'expired-test-draft'").first(), null);
   assert.equal(await db.prepare("SELECT key FROM limits WHERE key = 'expired-test-limit'").first(), null);
-  assert.equal(changes.slice(changesBeforeCleanup).some(change => change.tables.includes("checkouts")), false);
   const retired = await post("/api/auth/request-link", { email });
   assert.equal(retired.status, 404);
 });

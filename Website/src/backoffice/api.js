@@ -1,7 +1,5 @@
 import { matchAdminTool, serveAdminTool } from "./admin-tools.js";
 import { executeCommands } from "./commands.js";
-import { changes } from "./feed.js";
-import { openapi } from "./openapi.js";
 import { invalid, Problem } from "./problems.js";
 import { list, record, recordQuery, tables } from "./records.js";
 import { readAdminSession } from "../admin-session.js";
@@ -53,7 +51,7 @@ export async function serveBackoffice(request, env, clock = Date.now) {
     const [path, id] = parts;
     const collection = parts.length === 1;
     const tool = matchAdminTool(parts);
-    const known = tool || (collection && ["openapi.json", "summary", "session", "changes", "commands"].includes(path)) ||
+    const known = tool || (collection && ["summary", "session", "commands"].includes(path)) ||
       (tables.includes(path) && parts.length <= 2 && (collection || id));
     const origin = panelOrigin(env);
     if (!known || !origin || url.origin !== origin) throw new Problem(404, "not-found", "Endpoint not found");
@@ -62,7 +60,6 @@ export async function serveBackoffice(request, env, clock = Date.now) {
     const admin = await readAdminSession(request, db, now);
     if (!admin) throw new Problem(401, "authentication", "Admin sign-in required");
     if (method === "GET" && collection) {
-      if (path === "openapi.json") return json(openapi());
       if (path === "summary") return json(await readSummary(db, now));
       if (path === "session") return json({ email: admin.email });
     }
@@ -81,19 +78,12 @@ export async function serveBackoffice(request, env, clock = Date.now) {
       return json(await executeCommands({ db, actor: "admin", now, adminId: admin.id, sessionHash: admin.tokenHash }, body.commands, key));
     }
     const params = url.searchParams;
-    if (method === "GET" && (path === "changes" || tables.includes(path))) {
+    if (method === "GET" && tables.includes(path)) {
       const limit = Number(params.get("limit") ?? 100);
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 90) {
         if (params.has("limit")) throw invalid("limit", "Choose a page size from 1 to 90.");
       }
       const size = params.has("limit") ? limit : 50;
-      if (path === "changes") {
-        const specified = params.get("tables")?.split(",");
-        if (specified?.some(name => !tables.includes(name))) throw invalid("tables", "Unknown reporting table.");
-        const since = params.get("since") ?? "";
-        if (since.length > 2048) throw invalid("since", "Invalid cursor.");
-        return json(await changes(db, { since, selection: tables.filter(name => !specified || specified.includes(name)), limit: size, now }));
-      }
       if (collection) {
         const email = path === "accounts" ? params.get("email") : null;
         if (email !== null) {

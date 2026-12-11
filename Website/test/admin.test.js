@@ -178,10 +178,10 @@ test("Google callback uses Worker-compatible fetch and rejects redirects before 
   const cookie = session.split(";")[0];
   assert.equal((await app(new Request(origin + "/admin/installations", { headers: { cookie } }))).status, 404);
   assert.equal((await app(new Request("https://office-resume.ilya-baimetov.workers.dev/admin/google"))).status, 404);
-  const disabledApp = createApp({ d1: db }, {
-    env: { ADMIN_GOOGLE_CLIENT_ID: "fixture-id", ADMIN_GOOGLE_CLIENT_SECRET: "fixture-secret", ADMIN_DISABLED: "true" },
+  const stagingApp = createApp({ d1: db }, {
+    env: { SITE_ORIGIN: "https://staging.previews.officeresume.com", ADMIN_GOOGLE_CLIENT_ID: "fixture-id", ADMIN_GOOGLE_CLIENT_SECRET: "fixture-secret" },
   });
-  assert.equal((await disabledApp(new Request(origin + "/admin/google"))).status, 404);
+  assert.equal((await stagingApp(new Request("https://staging.previews.officeresume.com/admin/google"))).status, 404);
   const signOut = headers => app(new Request(origin + "/admin/sign-out", { method: "POST", headers: { cookie, ...headers } }));
   assert.equal((await signOut({ Origin: "https://other.example.test" })).status, 403);
   assert.equal(sql.prepare("SELECT count(*) AS count FROM sessions").get().count, 1);

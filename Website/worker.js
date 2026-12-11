@@ -4,11 +4,11 @@ import { serveDownload, downloadSource } from "./src/downloads.js";
 import { isAdminPath } from "./src/admin.js";
 import { PANEL_PREFIX, servePanel } from "./src/panel.js";
 import { BACKOFFICE_PREFIX, serveBackoffice } from "./src/backoffice/api.js";
-import { lastEvent, purgeEvents, ring } from "./src/backoffice/feed.js";
 import { expireIncidentLogs } from "./src/incidents.js";
 import { logFailure } from "./src/operations.js";
 
 const API_PREFIX = "/api";
+const EVENT_RETENTION_MS = 30 * 86400_000;
 
 function rewriteRequestForBackend(request) {
   const url = new URL(request.url);
@@ -27,17 +27,20 @@ async function purgeExpired(db, now) {
   ]);
 }
 
-async function outboxStart(env) {
-  if (!env.BACKOFFICE_WEBHOOK_URL || !env.ENTITLEMENTS_DB) return null;
-  try { return await lastEvent(env.ENTITLEMENTS_DB); }
-  catch (error) { logFailure("reporting.outbox", error); return null; }
+async function purgeEvents(db, now) {
+  const cutoff = now - EVENT_RETENTION_MS;
+  await db.batch([
+    db.prepare(`UPDATE outbox_state SET floor = MAX(floor, COALESCE((SELECT MAX(id) FROM events
+      WHERE at < ?1 AND id < COALESCE((SELECT MIN(id) FROM events WHERE at >= ?1), 9223372036854775807)), 0))
+      WHERE id = 1`).bind(cutoff),
+    db.prepare("DELETE FROM events WHERE id <= (SELECT floor FROM outbox_state WHERE id = 1)"),
+  ]);
 }
 
 export default {
   async scheduled(_controller, env) {
     if (!env.ENTITLEMENTS_DB) return;
     const db = env.ENTITLEMENTS_DB;
-    const before = await outboxStart(env);
     const now = Date.now();
     const jobs = [
       ["temporary row cleanup", () => purgeExpired(env.ENTITLEMENTS_DB, now)],
@@ -60,7 +63,6 @@ export default {
       try { await job(); }
       catch (error) { logFailure(name, error); }
     }));
-    await ring(env, before);
   },
 
   async fetch(request, env, context) {
@@ -76,8 +78,6 @@ export default {
       return new Response("Not found.", { status: 404 });
     }
     if (backoffice || source || isAdminAuth || url.pathname === API_PREFIX || url.pathname.startsWith(`${API_PREFIX}/`)) {
-      const before = !backoffice || request.method === "POST"
-        ? await outboxStart(env) : null;
       const db = env.ENTITLEMENTS_DB;
       try {
         if (backoffice) return await serveBackoffice(request, env);
@@ -90,12 +90,6 @@ export default {
       } catch (error) {
         logFailure(isAdminAuth ? "admin.request" : "api.request", error);
         return new Response("Account service unavailable.", { status: 503, headers: { "cache-control": "no-store" } });
-      } finally {
-        if (before !== null) {
-          const send = ring(env, before);
-          if (context?.waitUntil) context.waitUntil(send);
-          else await send;
-        }
       }
     }
     return env.ASSETS.fetch(request);

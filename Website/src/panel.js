@@ -4,8 +4,7 @@ import { loginPage } from "./admin-html.js";
 export const PANEL_PREFIX = "/admin";
 export const PANEL_HOME = PANEL_PREFIX + "/";
 export const PANEL_SIGN_IN = PANEL_PREFIX + "/sign-in";
-export const panelOrigin = env =>
-  env?.ADMIN_DISABLED === "true" ? null : (env?.SITE_ORIGIN ?? "https://officeresume.com");
+export const panelOrigin = env => env?.ADMIN_ORIGIN ?? "https://officeresume.com";
 
 const security = {
   "cache-control": "private, no-store",

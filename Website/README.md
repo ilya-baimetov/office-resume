@@ -102,11 +102,9 @@ The installed app reports each observed build with a random installation ID and 
 
 ## Web back office
 
-The Worker serves the admin console only on production (`https://officeresume.com`) at `/admin/`, and disables it on staging and `*.workers.dev`. Google sign-in returns through `/admin/google/callback`. The console reads metrics and records through the cookie-authenticated `/admin/v1` API. Complimentary access, account-wide app sign-out and incident resolution use named commands. The Checkouts and Subscriptions pages link to the read-only Stripe release check.
+The Worker serves the admin console only on production (`https://officeresume.com`) at `/admin/`, and omits it on staging and `*.workers.dev`. Google sign-in returns through `/admin/google/callback`. The console reads metrics and records through the cookie-authenticated `/admin/v1` API. Complimentary access, account-wide app sign-out and incident resolution use named commands. The Checkouts and Subscriptions pages link to the read-only Stripe release check.
 
-The API requires same-origin writes and an `Idempotency-Key` for each command request. D1 guards check expected values in the same transaction as the change, audit and replay result. The generated OpenAPI contract is at `/admin/v1/openapi.json` after admin sign-in.
-
-D1 triggers populate the change feed in the same transaction as each source change. An optional doorbell can use `BACKOFFICE_WEBHOOK_URL` and `BACKOFFICE_WEBHOOK_TOKEN`. Leave them unset for the web app.
+The API requires same-origin writes and an `Idempotency-Key` for each command request. D1 guards check expected values in the same transaction as the change, audit and replay result.
 
 Install dependencies in `Website/` and `Website/backoffice/`. Run `npm test --prefix Website`, `npm test --prefix Website/backoffice`, and `npm run build --prefix Website`. The build combines the public site with the panel in `Website/dist/`.
 
