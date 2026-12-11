@@ -1,56 +1,166 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Office Resume C4 architecture</title><style>
-:root{color-scheme:light;--ink:#172739;--muted:#465b70;--paper:#f4f7fa;--line:#d5dfe8}
-*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.55 system-ui,-apple-system,sans-serif}
-header{background:#112337;color:#f6f9fc;padding:3.2rem max(5vw,1.3rem) 2.5rem}header p{max-width:64ch;color:#cbd9e5}h1,h2{line-height:1.15;letter-spacing:-.035em}h1{font-size:clamp(2.4rem,6vw,4.3rem);margin:0}h2{font-size:clamp(1.5rem,3vw,2.3rem);margin:0}main{max-width:1330px;margin:auto;padding:1.3rem max(3vw,1rem) 3rem}nav{display:flex;flex-wrap:wrap;gap:.5rem 1.15rem;padding:.7rem 0 1.6rem}
-section{background:white;border:1px solid var(--line);border-radius:14px;margin:0 0 1.2rem;padding:clamp(1rem,3vw,2rem);scroll-margin-top:1rem}p{max-width:87ch}a{color:#1b5877;text-underline-offset:3px}a:focus-visible,.viewport:focus-visible{outline:3px solid #3277ad;outline-offset:3px}.level{font-size:.85rem;text-transform:uppercase;letter-spacing:.09em;color:var(--muted);margin:.45rem 0 0}
-table{border-collapse:collapse;min-width:760px}th,td{text-align:left;vertical-align:top;border-bottom:1px solid var(--line);padding:.75rem .85rem}thead th{background:#e4f0fb}tbody th{width:18%}figure{margin:1.1rem 0 0}.viewport{overflow-x:auto;background:#f6f9fc;border:1px solid var(--line);border-radius:10px}.viewport svg{display:block;width:100%;min-width:var(--diagram-width);height:auto}
-svg rect{stroke-width:1.5;stroke:#7796af}svg .owned{fill:#e4f0fb}svg .data{fill:#e3f4ed;stroke:#628e7c}svg .external{fill:#f0f3f5;stroke:#86919d}svg .person{fill:#fff2dd;stroke:#a2865a}.name{font-size:16px;font-weight:650;fill:#122942}.desc{font-size:13px;fill:#364f63}.wire{fill:none;stroke:#5e7184;stroke-width:1.5}.edge{font-size:12px;text-anchor:middle;fill:#294455;paint-order:stroke;stroke:#f6f9fc;stroke-width:4px;stroke-linejoin:round}
-figcaption,.refs{color:var(--muted);font-size:.92rem;margin:.7rem 0 0}.legend{display:flex;flex-wrap:wrap;gap:1rem;color:var(--muted);margin:0 0 1rem;font-size:.9rem}.legend span::before{content:"";display:inline-block;width:.85em;height:.85em;margin-right:.35em;border:1px solid #94a5b2;background:var(--tone)}footer{font-size:.9rem;color:var(--muted)}@media print{header{color:#172739;background:white;padding:1rem 0}header p{color:#465b70}section{break-inside:avoid}.viewport svg{min-width:0}nav{display:none}}
+/* VibeLoom UI tokens and diagram categories from the shared design system. */
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&family=Oswald:wght@500;600;700&display=swap");
+
+:root {
+  color-scheme: light;
+  --vl-font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --vl-font-display: "Oswald", "Arial Narrow", "Helvetica Neue Condensed", Impact, var(--vl-font-sans);
+  --vl-font-mono: "JetBrains Mono", "SF Mono", Menlo, monospace;
+  --vl-crimson: #e84057;
+  --vl-crimson-deep: #c43a50;
+  --vl-brand-text: #9b1f38;
+  --vl-surface: #ffffff;
+  --vl-surface-2: #f7f7f6;
+  --vl-surface-3: #efeeec;
+  --vl-surface-invert: #0a0a0a;
+  --vl-on-invert: #f4f2ef;
+  --vl-text: #0a0a0a;
+  --vl-text-2: #2a2a2a;
+  --vl-text-muted: #5a5a5a;
+  --vl-border: #e6e4e0;
+  --vl-border-strong: #d6d3cd;
+  --vl-radius-sm: 2px;
+  --vl-radius: 3px;
+  --vl-radius-lg: 6px;
+  --vl-edge: #5a5a5a;
+  --vl-c1-bg: #fbe6ea;
+  --vl-c1-ac: #c43a50;
+  --vl-c2-bg: #e8e6e2;
+  --vl-c2-ac: #1a1a1a;
+  --vl-c3-bg: #eceae6;
+  --vl-c3-ac: #585858;
+  --vl-c4-bg: #efede8;
+  --vl-c4-ac: #6e6a62;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-padding-top: 1.5rem; }
+body { margin: 0; background: var(--vl-surface-2); color: var(--vl-text); font: 15px/1.6 var(--vl-font-sans); }
+h1, h2, p { margin: 0; }
+a { color: var(--vl-brand-text); text-underline-offset: 3px; }
+a:focus-visible, .viewport:focus-visible { outline: 2px solid var(--vl-crimson-deep); outline-offset: 3px; }
+::selection { background: var(--vl-c1-bg); color: var(--vl-text); }
+
+.masthead { background: var(--vl-surface-invert); color: var(--vl-on-invert); border-top: 4px solid var(--vl-crimson); }
+.masthead-inner { max-width: 94rem; margin-inline: auto; padding: 3rem clamp(1rem, 4vw, 3.5rem); }
+.masthead p:last-child { max-width: 65ch; color: var(--vl-on-invert); opacity: .78; }
+.kicker, .level, .toc-label, thead th { font: 600 11px/1.5 var(--vl-font-mono); letter-spacing: .12em; text-transform: uppercase; }
+.kicker { color: var(--vl-on-invert); }
+.kicker::before { content: ""; display: inline-block; vertical-align: middle; width: 22px; height: 3px; margin-right: .65rem; background: var(--vl-crimson); }
+h1, h2 { font-family: var(--vl-font-display); font-weight: 600; text-transform: uppercase; overflow-wrap: anywhere; }
+h1 { font-size: clamp(2.5rem, 5.5vw, 4.5rem); line-height: 1.05; letter-spacing: .015em; margin: .45rem 0 .8rem; }
+h2 { font-size: clamp(1.55rem, 2.9vw, 2rem); line-height: 1.18; letter-spacing: .025em; }
+h2::before { content: ""; display: inline-block; vertical-align: .22em; width: 26px; height: 4px; margin-right: .55rem; background: var(--vl-crimson); }
+.level { color: var(--vl-brand-text); margin-bottom: .3rem; }
+.skip-link { position: absolute; left: 1rem; top: 1rem; z-index: 2; padding: .5rem .75rem; background: var(--vl-surface); transform: translateY(-180%); }
+.skip-link:focus { transform: none; }
+
+.layout { max-width: 94rem; padding: 1.5rem clamp(1rem, 4vw, 3.5rem) 3rem; margin-inline: auto; display: grid; grid-template-columns: 14rem minmax(0, 1fr); gap: clamp(1rem, 3vw, 2.5rem); align-items: start; }
+.toc { position: sticky; top: 1.5rem; display: flex; flex-direction: column; gap: .15rem; padding: 1rem .6rem; background: var(--vl-surface-invert); color: var(--vl-on-invert); border-radius: var(--vl-radius); }
+.toc-label { padding: 0 .65rem .35rem; color: var(--vl-on-invert); opacity: .76; }
+.toc a { display: block; padding: .48rem .65rem; line-height: 1.35; border-radius: var(--vl-radius-sm); color: inherit; text-decoration: none; font-size: .84rem; }
+.toc a:hover, .toc a:focus-visible { background: var(--vl-text-2); box-shadow: inset 2px 0 var(--vl-crimson); }
+main { min-width: 0; }
+section { margin: 0 0 1rem; padding: clamp(1rem, 2.4vw, 1.65rem); border: 1px solid var(--vl-border); border-radius: var(--vl-radius); background: var(--vl-surface); }
+section:target { border-top-color: var(--vl-crimson-deep); }
+section > p:not(.level) { max-width: 82ch; margin-top: .55rem; color: var(--vl-text-muted); }
+
+.legend { display: flex; flex-wrap: wrap; gap: .5rem 1rem; color: var(--vl-text-muted); margin: 0 0 1rem; font-size: .8rem; }
+.legend span { display: inline-flex; align-items: center; gap: .38rem; }
+.legend .swatch::before { content: ""; width: .78rem; height: .7rem; border: 1px solid var(--outline); border-radius: var(--vl-radius-sm); background: var(--tone); }
+.owned { --tone: var(--vl-c1-bg); --outline: var(--vl-c1-ac); }
+.data { --tone: var(--vl-c2-bg); --outline: var(--vl-c2-ac); }
+.person { --tone: var(--vl-c3-bg); --outline: var(--vl-c3-ac); }
+.external { --tone: var(--vl-c4-bg); --outline: var(--vl-c4-ac); }
+.legend .person::before { border-style: dashed; }
+
+figure { margin: 1rem 0 0; border: 1px solid var(--vl-border-strong); border-radius: var(--vl-radius); }
+.viewport { overflow-x: auto; background: var(--vl-surface); border-radius: var(--vl-radius); }
+.viewport svg { display: block; width: 100%; min-width: calc(var(--diagram-width) * .86); height: auto; }
+svg rect { fill: var(--tone); stroke: var(--outline); stroke-width: 1.45; }
+svg rect.person { stroke-dasharray: 5 3; }
+svg marker path { fill: var(--vl-edge); }
+.name { font-size: 15.5px; font-weight: 700; fill: var(--vl-text); }
+.desc { font-size: 12.75px; fill: var(--vl-text-2); }
+.wire { fill: none; stroke: var(--vl-edge); stroke-width: 1.5; }
+.edge { font-size: 11.5px; font-weight: 600; text-anchor: middle; fill: var(--vl-text-muted); paint-order: stroke; stroke: var(--vl-surface); stroke-width: 4px; stroke-linejoin: round; }
+figcaption { padding: .65rem .9rem; border-top: 1px solid var(--vl-border); background: var(--vl-surface-2); }
+figcaption, .refs, footer { color: var(--vl-text-muted); font-size: .875rem; }
+.refs { margin: .75rem 0 0; }
+
+#ipc-review .viewport { margin-top: 1rem; border: 1px solid var(--vl-border); }
+table { width: 100%; border-collapse: collapse; min-width: 44rem; font-size: .875rem; }
+th, td { text-align: left; vertical-align: top; border-bottom: 1px solid var(--vl-border); padding: .72rem .85rem; }
+thead th { background: var(--vl-surface-invert); color: var(--vl-on-invert); }
+tbody th { width: 18%; }
+tbody tr:nth-child(even) { background: var(--vl-surface-2); }
+tbody tr:last-child > * { border-bottom: 0; }
+
+@media (max-width: 900px) {
+  .layout { display: block; }
+  .toc { display: flex; flex-direction: row; position: static; overflow-x: auto; align-items: center; margin-bottom: 1rem; padding: .55rem; }
+  .toc-label { padding: 0 .65rem; }
+  .toc a { white-space: nowrap; }
+}
+@media print {
+  @page { size: A4 landscape; margin: 10mm; }
+  * { print-color-adjust: exact; }
+  .masthead { background: var(--vl-surface); color: var(--vl-text); }
+  .masthead-inner { padding: .75rem 0; }
+  .masthead .kicker, .masthead p:last-child { color: var(--vl-text-muted); opacity: 1; }
+  .layout { display: block; padding: 0; }
+  .toc, .skip-link { display: none; }
+  section { break-inside: avoid; }
+  .viewport svg { min-width: 0; }
+  table { min-width: 0; }
+}
 </style></head><body>
-<header><h1>Office Resume architecture</h1><p>From window recovery on the Mac to account access, billing and release delivery. Each diagram shows one level of detail.</p></header>
-<main><nav aria-label="Architecture diagrams"><a href="#context">Office Resume in context</a><a href="#containers">Product containers</a><a href="#mac">Mac recovery components</a><a href="#backend">Hosted service components</a><a href="#outlook-code">Outlook draft recovery code</a><a href="#billing-code">Entitlement and checkout code</a><a href="#recovery-flow">Two restart paths</a><a href="#deployment">Production and staging</a><a href="#landscape">Operator and delivery landscape</a><a href="#ipc-review">Save, restore and call costs</a></nav>
-<p class="legend"><span style="--tone:#fff2dd">Person</span><span style="--tone:#e4f0fb">Office Resume</span><span style="--tone:#e3f4ed">Data store</span><span style="--tone:#f0f3f5">External system</span><span>Arrows show interaction direction</span></p>
-<section id="context"><h2>Office Resume in context</h2><p class="level">C1 · System context</p><p>Office Resume protects the customer’s Office workspace and manages access to the Mac app.</p>
+<a class="skip-link" href="#diagrams">Skip to diagrams</a>
+<header class="masthead"><div class="masthead-inner"><p class="kicker">C4 model</p><h1>Office Resume architecture</h1><p>From window recovery on the Mac to account access, billing and release delivery. Each diagram shows one level of detail.</p></div></header>
+<div class="layout"><nav class="toc" aria-label="Architecture diagrams"><span class="toc-label">Diagrams</span><a href="#context">Office Resume in context</a><a href="#containers">Product containers</a><a href="#mac">Mac recovery components</a><a href="#backend">Hosted service components</a><a href="#outlook-code">Outlook draft recovery code</a><a href="#billing-code">Entitlement and checkout code</a><a href="#recovery-flow">Two restart paths</a><a href="#deployment">Production and staging</a><a href="#landscape">Operator and delivery landscape</a><a href="#ipc-review">Save, restore and call costs</a></nav>
+<main id="diagrams" tabindex="-1"><p class="legend" aria-label="Diagram legend"><span class="swatch person">Person</span><span class="swatch owned">Office Resume</span><span class="swatch data">Data store</span><span class="swatch external">External system</span><span>Arrows show interaction direction</span></p>
+<section id="context"><p class="level">C1 · System context</p><h2>Office Resume in context</h2><p>Office Resume protects the customer’s Office workspace and manages access to the Mac app.</p>
 <figure><div class="viewport" tabindex="0" aria-label="Scrollable architecture diagram">
 <svg role="img" aria-labelledby="context-title context-desc" viewBox="0 0 938 455" style="--diagram-width:938px">
 <title id="context-title">Office Resume in context</title><desc id="context-desc">Office and its cloud providers retain document and mailbox data. Office Resume sends account requests and optional diagnostics to its hosted service.</desc>
-<defs><marker id="context-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#5e7184"/></marker></defs>
+<defs><marker id="context-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z"/></marker></defs>
 <path class="wire" marker-end="url(#context-arrow)" d="M249 68.0 H301.5 V68.0 H354"/>
 <text class="edge" x="301.5" y="60.0">uses</text>
 <path class="wire" marker-end="url(#context-arrow)" d="M249 213.0 H301.5 V68.0 H354"/>
 <text class="edge" x="301.5" y="205.0">operates</text>
 <path class="wire" marker-end="url(#context-arrow)" d="M584 68.0 H636.5 V68.0 H689"/>
-<text class="edge" x="636.5" y="60.0">observes / controls</text>
+<text class="edge" x="636.5" y="48.0"><tspan x="636.5">observes /</tspan> <tspan x="636.5" dy="12">controls</tspan></text>
 <path class="wire" marker-end="url(#context-arrow)" d="M584 68.0 H636.5 V213.0 H689"/>
 <text class="edge" x="636.5" y="205.0">identifies</text>
 <path class="wire" marker-end="url(#context-arrow)" d="M584 68.0 H636.5 V358.0 H689"/>
 <text class="edge" x="636.5" y="350.0">bills</text>
-<rect class="person" x="19" y="20" width="230" height="96" rx="10"/><text class="name" x="32" y="47">Mac customer</text>
+<rect class="person" x="19" y="20" width="230" height="96" rx="3"/><text class="name" x="32" y="47">Mac customer</text>
 <text class="desc" x="32" y="68">Downloads, signs in and restores</text>
 <text class="desc" x="32" y="83">work</text>
-<rect class="person" x="19" y="165" width="230" height="96" rx="10"/><text class="name" x="32" y="192">Product operator</text>
+<rect class="person" x="19" y="165" width="230" height="96" rx="3"/><text class="name" x="32" y="192">Product operator</text>
 <text class="desc" x="32" y="213">Manages access and investigates</text>
 <text class="desc" x="32" y="228">reports</text>
-<rect class="owned" x="354" y="20" width="230" height="96" rx="10"/><text class="name" x="367" y="47">Office Resume</text>
+<rect class="owned" x="354" y="20" width="230" height="96" rx="3"/><text class="name" x="367" y="47">Office Resume</text>
 <text class="desc" x="367" y="68">Mac recovery, website, billing</text>
 <text class="desc" x="367" y="83">and support</text>
-<rect class="external" x="689" y="20" width="230" height="96" rx="10"/><text class="name" x="702" y="47">macOS and Microsoft Office</text>
+<rect class="external" x="689" y="20" width="230" height="96" rx="3"/><text class="name" x="702" y="47">macOS and Microsoft Office</text>
 <text class="desc" x="702" y="68">Accessibility, window events and</text>
 <text class="desc" x="702" y="83">native automation</text>
-<rect class="external" x="689" y="165" width="230" height="96" rx="10"/><text class="name" x="702" y="192">Resend and Google</text>
+<rect class="external" x="689" y="165" width="230" height="96" rx="3"/><text class="name" x="702" y="192">Resend and Google</text>
 <text class="desc" x="702" y="213">Customer email links and</text>
 <text class="desc" x="702" y="228">operator authentication</text>
-<rect class="external" x="689" y="310" width="230" height="96" rx="10"/><text class="name" x="702" y="337">Stripe</text>
+<rect class="external" x="689" y="310" width="230" height="96" rx="3"/><text class="name" x="702" y="337">Stripe</text>
 <text class="desc" x="702" y="358">Checkout, subscriptions and</text>
 <text class="desc" x="702" y="373">billing portal</text>
 </svg></div><figcaption>Office and its cloud providers retain document and mailbox data. Office Resume sends account requests and optional diagnostics to its hosted service.</figcaption></figure>
 </section>
-<section id="containers"><h2>Product containers</h2><p class="level">C2 · Container diagram</p><p>The Mac recovery runtime and the hosted service share licensing and update delivery. Recovery data stays in the Mac user profile.</p>
+<section id="containers"><p class="level">C2 · Container diagram</p><h2>Product containers</h2><p>The Mac recovery runtime and the hosted service share licensing and update delivery. Recovery data stays in the Mac user profile.</p>
 <figure><div class="viewport" tabindex="0" aria-label="Scrollable architecture diagram">
 <svg role="img" aria-labelledby="containers-title containers-desc" viewBox="0 0 1273 455" style="--diagram-width:1273px">
 <title id="containers-title">Product containers</title><desc id="containers-desc">The Worker uses D1 to authorize account, entitlement, billing and support requests. The operator console replaced the earlier Notion reporting replica.</desc>
-<defs><marker id="containers-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#5e7184"/></marker></defs>
+<defs><marker id="containers-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z"/></marker></defs>
 <path class="wire" marker-end="url(#containers-arrow)" d="M249 68.0 H301.5 V68.0 H354"/>
 <text class="edge" x="301.5" y="60.0">installs</text>
 <path class="wire" marker-end="url(#containers-arrow)" d="M469.0 116 V165"/>
@@ -63,35 +173,35 @@ figcaption,.refs{color:var(--muted);font-size:.92rem;margin:.7rem 0 0}.legend{di
 <text class="edge" x="849.0" y="142.5">serves</text>
 <path class="wire" marker-end="url(#containers-arrow)" d="M919 68.0 H971.5 V68.0 H1024"/>
 <text class="edge" x="971.5" y="60.0">reads / writes</text>
-<rect class="owned" x="19" y="20" width="230" height="96" rx="10"/><text class="name" x="32" y="47">Setup app</text>
+<rect class="owned" x="19" y="20" width="230" height="96" rx="3"/><text class="name" x="32" y="47">Setup app</text>
 <text class="desc" x="32" y="68">Transient Swift installer in the</text>
 <text class="desc" x="32" y="83">notarized DMG</text>
-<rect class="owned" x="354" y="20" width="230" height="96" rx="10"/><text class="name" x="367" y="47">Menu bar app</text>
+<rect class="owned" x="354" y="20" width="230" height="96" rx="3"/><text class="name" x="367" y="47">Menu bar app</text>
 <text class="desc" x="367" y="68">Swift and AppKit, with Sparkle</text>
 <text class="desc" x="367" y="83">updates</text>
-<rect class="data" x="354" y="165" width="230" height="96" rx="10"/><text class="name" x="367" y="192">User recovery profile</text>
+<rect class="data" x="354" y="165" width="230" height="96" rx="3"/><text class="name" x="367" y="192">User recovery profile</text>
 <text class="desc" x="367" y="213">Checkpoints, access state and</text>
 <text class="desc" x="367" y="228">local diagnostics</text>
-<rect class="owned" x="354" y="310" width="230" height="96" rx="10"/><text class="name" x="367" y="337">Website and back office</text>
+<rect class="owned" x="354" y="310" width="230" height="96" rx="3"/><text class="name" x="367" y="337">Website and back office</text>
 <text class="desc" x="367" y="358">Static site and React operator</text>
 <text class="desc" x="367" y="373">console</text>
-<rect class="owned" x="689" y="20" width="230" height="96" rx="10"/><text class="name" x="702" y="47">Office Resume Worker</text>
+<rect class="owned" x="689" y="20" width="230" height="96" rx="3"/><text class="name" x="702" y="47">Office Resume Worker</text>
 <text class="desc" x="702" y="68">Cloudflare request handling and</text>
 <text class="desc" x="702" y="83">scheduled jobs</text>
-<rect class="data" x="689" y="165" width="230" height="96" rx="10"/><text class="name" x="702" y="192">Cloudflare assets</text>
+<rect class="data" x="689" y="165" width="230" height="96" rx="3"/><text class="name" x="702" y="192">Cloudflare assets</text>
 <text class="desc" x="702" y="213">Website, signed feed, DMG and</text>
 <text class="desc" x="702" y="228">update archives</text>
-<rect class="data" x="1024" y="20" width="230" height="96" rx="10"/><text class="name" x="1037" y="47">D1 business database</text>
+<rect class="data" x="1024" y="20" width="230" height="96" rx="3"/><text class="name" x="1037" y="47">D1 business database</text>
 <text class="desc" x="1037" y="68">Accounts, installation records,</text>
 <text class="desc" x="1037" y="83">payments and incidents</text>
 </svg></div><figcaption>The Worker uses D1 to authorize account, entitlement, billing and support requests. The operator console replaced the earlier Notion reporting replica.</figcaption></figure>
 <p class="refs"><a href="../../../Sources/OfficeResume/OfficeMenuController.swift">macOS app</a> · <a href="../../../Website/worker.js">Worker</a> · <a href="../../../Website/decisions.md">Back-office decision</a></p>
 </section>
-<section id="mac"><h2>Mac recovery components</h2><p class="level">C3 · Menu bar app</p><p>AppKit owns menu actions. macOS app lifecycle and Accessibility events inform the recovery monitor.</p>
+<section id="mac"><p class="level">C3 · Menu bar app</p><h2>Mac recovery components</h2><p>AppKit owns menu actions. macOS app lifecycle and Accessibility events inform the recovery monitor.</p>
 <figure><div class="viewport" tabindex="0" aria-label="Scrollable architecture diagram">
 <svg role="img" aria-labelledby="mac-title mac-desc" viewBox="0 0 1273 310" style="--diagram-width:1273px">
 <title id="mac-title">Mac recovery components</title><desc id="mac-desc">Both entry points use the same host adapters. Word, Excel and PowerPoint run across app lanes. Outlook coordinates focus-sensitive commands while other hosts settle.</desc>
-<defs><marker id="mac-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#5e7184"/></marker></defs>
+<defs><marker id="mac-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z"/></marker></defs>
 <path class="wire" marker-end="url(#mac-arrow)" d="M249 68.0 H301.5 V68.0 H354"/>
 <text class="edge" x="301.5" y="60.0">signals</text>
 <path class="wire" marker-end="url(#mac-arrow)" d="M249 213.0 H301.5 V213.0 H354"/>
@@ -106,37 +216,37 @@ figcaption,.refs{color:var(--muted);font-size:.92rem;margin:.7rem 0 0}.legend{di
 <text class="edge" x="971.5" y="60.0">reads / writes</text>
 <path class="wire" marker-end="url(#mac-arrow)" d="M919 213.0 H971.5 V213.0 H1024"/>
 <text class="edge" x="971.5" y="205.0">controls</text>
-<rect class="external" x="19" y="20" width="230" height="96" rx="10"/><text class="name" x="32" y="47">Workspace and AX events</text>
+<rect class="external" x="19" y="20" width="230" height="96" rx="3"/><text class="name" x="32" y="47">Workspace and AX events</text>
 <text class="desc" x="32" y="68">App lifecycle and document</text>
 <text class="desc" x="32" y="83">window changes</text>
-<rect class="owned" x="19" y="165" width="230" height="96" rx="10"/><text class="name" x="32" y="192">Menu commands</text>
+<rect class="owned" x="19" y="165" width="230" height="96" rx="3"/><text class="name" x="32" y="192">Menu commands</text>
 <text class="desc" x="32" y="213">Quit Office and Resume Office</text>
-<rect class="owned" x="354" y="20" width="230" height="96" rx="10"/><text class="name" x="367" y="47">Monitor</text>
+<rect class="owned" x="354" y="20" width="230" height="96" rx="3"/><text class="name" x="367" y="47">Monitor</text>
 <text class="desc" x="367" y="68">Captures checkpoints and handles</text>
 <text class="desc" x="367" y="83">ordinary relaunch</text>
-<rect class="owned" x="354" y="165" width="230" height="96" rx="10"/><text class="name" x="367" y="192">Planned recovery</text>
+<rect class="owned" x="354" y="165" width="230" height="96" rx="3"/><text class="name" x="367" y="192">Planned recovery</text>
 <text class="desc" x="367" y="213">Coordinates a shared session and</text>
 <text class="desc" x="367" y="228">host receipts</text>
-<rect class="owned" x="689" y="20" width="230" height="96" rx="10"/><text class="name" x="702" y="47">Editor adapter</text>
+<rect class="owned" x="689" y="20" width="230" height="96" rx="3"/><text class="name" x="702" y="47">Editor adapter</text>
 <text class="desc" x="702" y="68">Word, Excel and PowerPoint</text>
 <text class="desc" x="702" y="83">native batch operations</text>
-<rect class="owned" x="689" y="165" width="230" height="96" rx="10"/><text class="name" x="702" y="192">Outlook adapter</text>
+<rect class="owned" x="689" y="165" width="230" height="96" rx="3"/><text class="name" x="702" y="192">Outlook adapter</text>
 <text class="desc" x="702" y="213">Verifies mailbox identity and</text>
 <text class="desc" x="702" y="228">restores compose windows</text>
-<rect class="data" x="1024" y="20" width="230" height="96" rx="10"/><text class="name" x="1037" y="47">Local checkpoints</text>
+<rect class="data" x="1024" y="20" width="230" height="96" rx="3"/><text class="name" x="1037" y="47">Local checkpoints</text>
 <text class="desc" x="1037" y="68">Monitor history, planned</text>
 <text class="desc" x="1037" y="83">sessions and legacy recovery</text>
-<rect class="external" x="1024" y="165" width="230" height="96" rx="10"/><text class="name" x="1037" y="192">Office host processes</text>
+<rect class="external" x="1024" y="165" width="230" height="96" rx="3"/><text class="name" x="1037" y="192">Office host processes</text>
 <text class="desc" x="1037" y="213">Apple Events and targeted</text>
 <text class="desc" x="1037" y="228">Accessibility operations</text>
 </svg></div><figcaption>Both entry points use the same host adapters. Word, Excel and PowerPoint run across app lanes. Outlook coordinates focus-sensitive commands while other hosts settle.</figcaption></figure>
 <p class="refs"><a href="../../../Sources/OfficeResume/Monitor.swift">Monitor</a> · <a href="../../../Sources/OfficeResume/MonitorEvents.swift">Notifications</a> · <a href="../../../Sources/OfficeResume/PlannedOfficeSession.swift">Planned session</a></p>
 </section>
-<section id="backend"><h2>Hosted service components</h2><p class="level">C3 · Cloudflare Worker</p><p>The Worker routes public, customer and administrator requests. Scheduled jobs reconcile payment state and expire temporary records.</p>
+<section id="backend"><p class="level">C3 · Cloudflare Worker</p><h2>Hosted service components</h2><p>The Worker routes public, customer and administrator requests. Scheduled jobs reconcile payment state and expire temporary records.</p>
 <figure><div class="viewport" tabindex="0" aria-label="Scrollable architecture diagram">
 <svg role="img" aria-labelledby="backend-title backend-desc" viewBox="0 0 1273 455" style="--diagram-width:1273px">
 <title id="backend-title">Hosted service components</title><desc id="backend-desc">The app sends diagnostics only after the customer chooses Send Report. D1 backs entitlement checks, grants and incident records. The transactional outbox supports incremental consumers.</desc>
-<defs><marker id="backend-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#5e7184"/></marker></defs>
+<defs><marker id="backend-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z"/></marker></defs>
 <path class="wire" marker-end="url(#backend-arrow)" d="M249 68.0 H301.5 V68.0 H354"/>
 <text class="edge" x="301.5" y="60.0">HTTPS</text>
 <path class="wire" marker-end="url(#backend-arrow)" d="M584 68.0 H636.5 V68.0 H689"/>
@@ -149,32 +259,32 @@ figcaption,.refs{color:var(--muted);font-size:.92rem;margin:.7rem 0 0}.legend{di
 <text class="edge" x="971.5" y="205.0">persists</text>
 <path class="wire" marker-end="url(#backend-arrow)" d="M919 358.0 H971.5 V213.0 H1024"/>
 <text class="edge" x="971.5" y="350.0">reads / writes</text>
-<rect class="person" x="19" y="20" width="230" height="96" rx="10"/><text class="name" x="32" y="47">Browser and Mac app</text>
+<rect class="person" x="19" y="20" width="230" height="96" rx="3"/><text class="name" x="32" y="47">Browser and Mac app</text>
 <text class="desc" x="32" y="68">Downloads, customer access and</text>
 <text class="desc" x="32" y="83">admin requests</text>
-<rect class="owned" x="354" y="20" width="230" height="96" rx="10"/><text class="name" x="367" y="47">Worker entry point</text>
+<rect class="owned" x="354" y="20" width="230" height="96" rx="3"/><text class="name" x="367" y="47">Worker entry point</text>
 <text class="desc" x="367" y="68">Dispatches routes, static assets</text>
 <text class="desc" x="367" y="83">and scheduled work</text>
-<rect class="owned" x="689" y="20" width="230" height="96" rx="10"/><text class="name" x="702" y="47">Account and access API</text>
+<rect class="owned" x="689" y="20" width="230" height="96" rx="3"/><text class="name" x="702" y="47">Account and access API</text>
 <text class="desc" x="702" y="68">Resend confirmation, sessions</text>
 <text class="desc" x="702" y="83">and entitlement checks</text>
-<rect class="owned" x="689" y="165" width="230" height="96" rx="10"/><text class="name" x="702" y="192">Billing and reconciliation</text>
+<rect class="owned" x="689" y="165" width="230" height="96" rx="3"/><text class="name" x="702" y="192">Billing and reconciliation</text>
 <text class="desc" x="702" y="213">Stripe Checkout, verified</text>
 <text class="desc" x="702" y="228">webhooks and receipts</text>
-<rect class="owned" x="689" y="310" width="230" height="96" rx="10"/><text class="name" x="702" y="337">Back-office API</text>
+<rect class="owned" x="689" y="310" width="230" height="96" rx="3"/><text class="name" x="702" y="337">Back-office API</text>
 <text class="desc" x="702" y="358">Google admin session, reads and</text>
 <text class="desc" x="702" y="373">audited commands</text>
-<rect class="data" x="1024" y="165" width="230" height="96" rx="10"/><text class="name" x="1037" y="192">D1 and event outbox</text>
+<rect class="data" x="1024" y="165" width="230" height="96" rx="3"/><text class="name" x="1037" y="192">D1 and event outbox</text>
 <text class="desc" x="1037" y="213">Business state, incident logs</text>
 <text class="desc" x="1037" y="228">and change records</text>
 </svg></div><figcaption>The app sends diagnostics only after the customer chooses Send Report. D1 backs entitlement checks, grants and incident records. The transactional outbox supports incremental consumers.</figcaption></figure>
 <p class="refs"><a href="../../../Website/worker.js">Worker routes</a> · <a href="../../../Website/src/billing.js">Account API</a> · <a href="../../../Website/D1-schema.md">D1 design</a></p>
 </section>
-<section id="outlook-code"><h2>Outlook draft recovery code</h2><p class="level">C4 · Code diagram</p><p>The same Outlook implementation receives both monitored and planned restoration.</p>
+<section id="outlook-code"><p class="level">C4 · Code diagram</p><h2>Outlook draft recovery code</h2><p>The same Outlook implementation receives both monitored and planned restoration.</p>
 <figure><div class="viewport" tabindex="0" aria-label="Scrollable architecture diagram">
 <svg role="img" aria-labelledby="outlook-code-title outlook-code-desc" viewBox="0 0 1273 310" style="--diagram-width:1273px">
 <title id="outlook-code-title">Outlook draft recovery code</title><desc id="outlook-code-desc">One typed inventory matches Outlook windows individually. The adapter creates missing windows, verifies their native identities, and reapplies each folder where its window can be identified. The draft lookup reuses a safe window. If Outlook temporarily hides the body of a draft it already opened inline, recovery can use a previously verified Drafts receipt and one selected row to open the native editor. It then confirms the compose subject, body, recipients, formatting and attachments. Drafts with an empty subject use the original account, recipient row and body for recovery. The app exports the captured text locally when a matching draft cannot be reopened.</desc>
-<defs><marker id="outlook-code-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#5e7184"/></marker></defs>
+<defs><marker id="outlook-code-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z"/></marker></defs>
 <path class="wire" marker-end="url(#outlook-code-arrow)" d="M134.0 116 V165"/>
 <text class="edge" x="179.0" y="142.5">dispatches</text>
 <path class="wire" marker-end="url(#outlook-code-arrow)" d="M249 68.0 H301.5 V68.0 H354"/>
@@ -187,35 +297,35 @@ figcaption,.refs{color:var(--muted);font-size:.92rem;margin:.7rem 0 0}.legend{di
 <text class="edge" x="971.5" y="205.0">confirms</text>
 <path class="wire" marker-end="url(#outlook-code-arrow)" d="M1139.0 165 V116"/>
 <text class="edge" x="1184.0" y="142.5">records</text>
-<rect class="owned" x="19" y="20" width="230" height="96" rx="10"/><text class="name" x="32" y="47">beginOutlookRestore</text>
+<rect class="owned" x="19" y="20" width="230" height="96" rx="3"/><text class="name" x="32" y="47">beginOutlookRestore</text>
 <text class="desc" x="32" y="68">Loads the checkpoint and</text>
 <text class="desc" x="32" y="83">prepares Outlook</text>
-<rect class="owned" x="19" y="165" width="230" height="96" rx="10"/><text class="name" x="32" y="192">outlook.js</text>
+<rect class="owned" x="19" y="165" width="230" height="96" rx="3"/><text class="name" x="32" y="192">outlook.js</text>
 <text class="desc" x="32" y="213">Confirms native window groups</text>
 <text class="desc" x="32" y="228">and scriptable items</text>
-<rect class="owned" x="354" y="20" width="230" height="96" rx="10"/><text class="name" x="367" y="47">restoreOutlookDrafts</text>
+<rect class="owned" x="354" y="20" width="230" height="96" rx="3"/><text class="name" x="367" y="47">restoreOutlookDrafts</text>
 <text class="desc" x="367" y="68">Verifies each item and records a</text>
 <text class="desc" x="367" y="83">receipt</text>
-<rect class="owned" x="689" y="20" width="230" height="96" rx="10"/><text class="name" x="702" y="47">DraftNavigation</text>
+<rect class="owned" x="689" y="20" width="230" height="96" rx="3"/><text class="name" x="702" y="47">DraftNavigation</text>
 <text class="desc" x="702" y="68">Chooses a safe Drafts view</text>
 <text class="desc" x="702" y="83">across windows</text>
-<rect class="owned" x="689" y="165" width="230" height="96" rx="10"/><text class="name" x="702" y="192">verifyMailboxBody</text>
+<rect class="owned" x="689" y="165" width="230" height="96" rx="3"/><text class="name" x="702" y="192">verifyMailboxBody</text>
 <text class="desc" x="702" y="213">Checks the selected draft</text>
 <text class="desc" x="702" y="228">against captured content</text>
-<rect class="data" x="1024" y="20" width="230" height="96" rx="10"/><text class="name" x="1037" y="47">OutlookRestoreProgress</text>
+<rect class="data" x="1024" y="20" width="230" height="96" rx="3"/><text class="name" x="1037" y="47">OutlookRestoreProgress</text>
 <text class="desc" x="1037" y="68">Checkpoint hash and verified</text>
 <text class="desc" x="1037" y="83">live identities</text>
-<rect class="owned" x="1024" y="165" width="230" height="96" rx="10"/><text class="name" x="1037" y="192">reopenMailboxDraft</text>
+<rect class="owned" x="1024" y="165" width="230" height="96" rx="3"/><text class="name" x="1037" y="192">reopenMailboxDraft</text>
 <text class="desc" x="1037" y="213">Uses native Open and validates</text>
 <text class="desc" x="1037" y="228">the editable draft</text>
 </svg></div><figcaption>Repeated main views are checked using one typed inventory and matching title and frame sets. The draft lookup reuses a safe window. If Outlook temporarily hides the body of a draft it already opened inline, recovery can use a previously verified Drafts receipt and one selected row to open the native editor. It then confirms the compose subject, body, recipients, formatting and attachments.</figcaption></figure>
 <p class="refs"><a href="../../../Sources/OfficeResume/OutlookSession.swift">Swift Outlook adapter</a> · <a href="../../../Sources/OfficeResume/Resources/outlook.js">Outlook bridge</a></p>
 </section>
-<section id="billing-code"><h2>Entitlement and checkout code</h2><p class="level">C4 · Code diagram</p><p>Payment and access are separate concerns. The Mac reads the entitlement that D1 can prove.</p>
+<section id="billing-code"><p class="level">C4 · Code diagram</p><h2>Entitlement and checkout code</h2><p>Payment and access are separate concerns. The Mac reads the entitlement that D1 can prove.</p>
 <figure><div class="viewport" tabindex="0" aria-label="Scrollable architecture diagram">
 <svg role="img" aria-labelledby="billing-code-title billing-code-desc" viewBox="0 0 938 310" style="--diagram-width:938px">
 <title id="billing-code-title">Entitlement and checkout code</title><desc id="billing-code-desc">The first verified sign-in starts the no-card trial. Stripe payment events and reconciliation update D1. Admin access commands have their own idempotency and audit records.</desc>
-<defs><marker id="billing-code-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#5e7184"/></marker></defs>
+<defs><marker id="billing-code-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z"/></marker></defs>
 <path class="wire" marker-end="url(#billing-code-arrow)" d="M249 68.0 H301.5 V68.0 H354"/>
 <text class="edge" x="301.5" y="60.0">signs in</text>
 <path class="wire" marker-end="url(#billing-code-arrow)" d="M249 68.0 H301.5 V213.0 H354"/>
@@ -226,29 +336,29 @@ figcaption,.refs{color:var(--muted);font-size:.92rem;margin:.7rem 0 0}.legend{di
 <text class="edge" x="636.5" y="205.0">reconciles</text>
 <path class="wire" marker-end="url(#billing-code-arrow)" d="M804.0 165 V116"/>
 <text class="edge" x="849.0" y="142.5">reads state</text>
-<rect class="owned" x="19" y="20" width="230" height="96" rx="10"/><text class="name" x="32" y="47">createApp</text>
+<rect class="owned" x="19" y="20" width="230" height="96" rx="3"/><text class="name" x="32" y="47">createApp</text>
 <text class="desc" x="32" y="68">Routes app access, sign-in and</text>
 <text class="desc" x="32" y="83">checkout</text>
-<rect class="owned" x="354" y="20" width="230" height="96" rx="10"/><text class="name" x="367" y="47">createDeviceRoutes</text>
+<rect class="owned" x="354" y="20" width="230" height="96" rx="3"/><text class="name" x="367" y="47">createDeviceRoutes</text>
 <text class="desc" x="367" y="68">Exchanges a confirmed one-time</text>
 <text class="desc" x="367" y="83">challenge</text>
-<rect class="owned" x="354" y="165" width="230" height="96" rx="10"/><text class="name" x="367" y="192">LaunchCheckouts</text>
+<rect class="owned" x="354" y="165" width="230" height="96" rx="3"/><text class="name" x="367" y="192">LaunchCheckouts</text>
 <text class="desc" x="367" y="213">Reserves a priced offer and</text>
 <text class="desc" x="367" y="228">reconciles Stripe</text>
-<rect class="owned" x="689" y="20" width="230" height="96" rx="10"/><text class="name" x="702" y="47">Entitlement calculation</text>
+<rect class="owned" x="689" y="20" width="230" height="96" rx="3"/><text class="name" x="702" y="47">Entitlement calculation</text>
 <text class="desc" x="702" y="68">Evaluates trial, paid access and</text>
 <text class="desc" x="702" y="83">grants</text>
-<rect class="data" x="689" y="165" width="230" height="96" rx="10"/><text class="name" x="702" y="192">D1 core tables</text>
+<rect class="data" x="689" y="165" width="230" height="96" rx="3"/><text class="name" x="702" y="192">D1 core tables</text>
 <text class="desc" x="702" y="213">Accounts, sessions, checkouts</text>
 <text class="desc" x="702" y="228">and subscriptions</text>
 </svg></div><figcaption>The first verified sign-in starts the no-card trial. Stripe payment events and reconciliation update D1. Admin access commands have their own idempotency and audit records.</figcaption></figure>
 <p class="refs"><a href="../../../Website/src/device-login.js">Device login</a> · <a href="../../../Website/src/launch-checkouts.js">Launch pricing and checkout</a> · <a href="../../../Website/D1-schema.md">D1 schema</a></p>
 </section>
-<section id="recovery-flow"><h2>Two restart paths</h2><p class="level">Supporting · Dynamic diagram</p><p>The sequences share checkpoint identities and host adapter behavior.</p>
+<section id="recovery-flow"><p class="level">Supporting · Dynamic diagram</p><h2>Two restart paths</h2><p>The sequences share checkpoint identities and host adapter behavior.</p>
 <figure><div class="viewport" tabindex="0" aria-label="Scrollable architecture diagram">
 <svg role="img" aria-labelledby="recovery-flow-title recovery-flow-desc" viewBox="0 0 938 310" style="--diagram-width:938px">
 <title id="recovery-flow-title">Two restart paths</title><desc id="recovery-flow-desc">An uncertain item gets one retry where safe. Office Resume keeps monitoring after incomplete recovery. Recovery writes remain local.</desc>
-<defs><marker id="recovery-flow-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#5e7184"/></marker></defs>
+<defs><marker id="recovery-flow-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z"/></marker></defs>
 <path class="wire" marker-end="url(#recovery-flow-arrow)" d="M249 68.0 H301.5 V68.0 H354"/>
 <text class="edge" x="301.5" y="60.0">launch event</text>
 <path class="wire" marker-end="url(#recovery-flow-arrow)" d="M584 68.0 H636.5 V68.0 H689"/>
@@ -257,31 +367,31 @@ figcaption,.refs{color:var(--muted);font-size:.92rem;margin:.7rem 0 0}.legend{di
 <text class="edge" x="301.5" y="205.0">checkpoints</text>
 <path class="wire" marker-end="url(#recovery-flow-arrow)" d="M584 213.0 H636.5 V213.0 H689"/>
 <text class="edge" x="636.5" y="205.0">relaunches</text>
-<rect class="person" x="19" y="20" width="230" height="96" rx="10"/><text class="name" x="32" y="47">1. Reopen an Office app</text>
+<rect class="person" x="19" y="20" width="230" height="96" rx="3"/><text class="name" x="32" y="47">1. Reopen an Office app</text>
 <text class="desc" x="32" y="68">Ordinary app termination and</text>
 <text class="desc" x="32" y="83">launch</text>
-<rect class="owned" x="354" y="20" width="230" height="96" rx="10"/><text class="name" x="367" y="47">2. Monitor selects history</text>
+<rect class="owned" x="354" y="20" width="230" height="96" rx="3"/><text class="name" x="367" y="47">2. Monitor selects history</text>
 <text class="desc" x="367" y="68">Checks app launch and pending</text>
 <text class="desc" x="367" y="83">planned state</text>
-<rect class="owned" x="689" y="20" width="230" height="96" rx="10"/><text class="name" x="702" y="47">3. Recover the latest view</text>
+<rect class="owned" x="689" y="20" width="230" height="96" rx="3"/><text class="name" x="702" y="47">3. Recover the latest view</text>
 <text class="desc" x="702" y="68">Confirms active windows and</text>
 <text class="desc" x="702" y="83">records the result</text>
-<rect class="person" x="19" y="165" width="230" height="96" rx="10"/><text class="name" x="32" y="192">1. Select Quit Office</text>
+<rect class="person" x="19" y="165" width="230" height="96" rx="3"/><text class="name" x="32" y="192">1. Select Quit Office</text>
 <text class="desc" x="32" y="213">Makes one explicit multi-app</text>
 <text class="desc" x="32" y="228">checkpoint</text>
-<rect class="owned" x="354" y="165" width="230" height="96" rx="10"/><text class="name" x="367" y="192">2. Prepare and quit</text>
+<rect class="owned" x="354" y="165" width="230" height="96" rx="3"/><text class="name" x="367" y="192">2. Prepare and quit</text>
 <text class="desc" x="367" y="213">Saves best effort and requests</text>
 <text class="desc" x="367" y="228">app exits</text>
-<rect class="owned" x="689" y="165" width="230" height="96" rx="10"/><text class="name" x="702" y="192">3. Select Resume Office</text>
+<rect class="owned" x="689" y="165" width="230" height="96" rx="3"/><text class="name" x="702" y="192">3. Select Resume Office</text>
 <text class="desc" x="702" y="213">Reuses the latest valid</text>
 <text class="desc" x="702" y="228">checkpoint per host</text>
 </svg></div><figcaption>An uncertain item gets one retry where safe. Office Resume keeps monitoring after incomplete recovery. Recovery writes remain local.</figcaption></figure>
 </section>
-<section id="deployment"><h2>Production and staging</h2><p class="level">Supporting · Deployment diagram</p><p>Distribution and account services are deployed separately from the resident process on each Mac.</p>
+<section id="deployment"><p class="level">Supporting · Deployment diagram</p><h2>Production and staging</h2><p>Distribution and account services are deployed separately from the resident process on each Mac.</p>
 <figure><div class="viewport" tabindex="0" aria-label="Scrollable architecture diagram">
 <svg role="img" aria-labelledby="deployment-title deployment-desc" viewBox="0 0 938 455" style="--diagram-width:938px">
 <title id="deployment-title">Production and staging</title><desc id="deployment-desc">CI checks staging before promotion. The published build 65 assets stay available. Future release packages target Apple silicon.</desc>
-<defs><marker id="deployment-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#5e7184"/></marker></defs>
+<defs><marker id="deployment-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z"/></marker></defs>
 <path class="wire" marker-end="url(#deployment-arrow)" d="M249 68.0 H301.5 V68.0 H354"/>
 <text class="edge" x="301.5" y="60.0">submits</text>
 <path class="wire" marker-end="url(#deployment-arrow)" d="M584 68.0 H636.5 V68.0 H689"/>
@@ -294,48 +404,48 @@ figcaption,.refs{color:var(--muted);font-size:.92rem;margin:.7rem 0 0}.legend{di
 <text class="edge" x="301.5" y="350.0">stages</text>
 <path class="wire" marker-end="url(#deployment-arrow)" d="M469.0 310 V261"/>
 <text class="edge" x="514.0" y="287.5">gates promotion</text>
-<rect class="owned" x="19" y="20" width="230" height="96" rx="10"/><text class="name" x="32" y="47">Release Mac and CI</text>
+<rect class="owned" x="19" y="20" width="230" height="96" rx="3"/><text class="name" x="32" y="47">Release Mac and CI</text>
 <text class="desc" x="32" y="68">Builds Apple silicon app and</text>
 <text class="desc" x="32" y="83">verifies release artifacts</text>
-<rect class="external" x="354" y="20" width="230" height="96" rx="10"/><text class="name" x="367" y="47">Apple notarization</text>
+<rect class="external" x="354" y="20" width="230" height="96" rx="3"/><text class="name" x="367" y="47">Apple notarization</text>
 <text class="desc" x="367" y="68">Developer ID signing and</text>
 <text class="desc" x="367" y="83">notarization checks</text>
-<rect class="external" x="689" y="20" width="230" height="96" rx="10"/><text class="name" x="702" y="47">GitHub Releases</text>
+<rect class="external" x="689" y="20" width="230" height="96" rx="3"/><text class="name" x="702" y="47">GitHub Releases</text>
 <text class="desc" x="702" y="68">Holds versioned release</text>
 <text class="desc" x="702" y="83">attachments</text>
-<rect class="owned" x="354" y="165" width="230" height="96" rx="10"/><text class="name" x="367" y="192">Cloudflare production</text>
+<rect class="owned" x="354" y="165" width="230" height="96" rx="3"/><text class="name" x="367" y="192">Cloudflare production</text>
 <text class="desc" x="367" y="213">Public Worker, assets and</text>
 <text class="desc" x="367" y="228">production D1 binding</text>
-<rect class="owned" x="689" y="165" width="230" height="96" rx="10"/><text class="name" x="702" y="192">Customer Mac</text>
+<rect class="owned" x="689" y="165" width="230" height="96" rx="3"/><text class="name" x="702" y="192">Customer Mac</text>
 <text class="desc" x="702" y="213">Installed app and per-user</text>
 <text class="desc" x="702" y="228">checkpoint directories</text>
-<rect class="owned" x="354" y="310" width="230" height="96" rx="10"/><text class="name" x="367" y="337">Cloudflare staging</text>
+<rect class="owned" x="354" y="310" width="230" height="96" rx="3"/><text class="name" x="367" y="337">Cloudflare staging</text>
 <text class="desc" x="367" y="358">Owner-only preview with separate</text>
 <text class="desc" x="367" y="373">D1 and Stripe test mode</text>
 </svg></div><figcaption>CI checks staging before promotion. The published build 65 assets stay available. Future release packages target Apple silicon.</figcaption></figure>
 <p class="refs"><a href="../../../Website/wrangler.jsonc">Worker environments</a> · <a href="../../../scripts/publish-release.py">Release verification</a></p>
 </section>
-<section id="landscape"><h2>Operator and delivery landscape</h2><p class="level">Supporting · System landscape</p><p>The product’s external services have distinct roles for authorizing access, collecting payments and distributing software.</p>
+<section id="landscape"><p class="level">Supporting · System landscape</p><h2>Operator and delivery landscape</h2><p>The product’s external services have distinct roles for authorizing access, collecting payments and distributing software.</p>
 <figure><div class="viewport" tabindex="0" aria-label="Scrollable architecture diagram">
 <svg role="img" aria-labelledby="landscape-title landscape-desc" viewBox="0 0 938 310" style="--diagram-width:938px">
 <title id="landscape-title">Operator and delivery landscape</title><desc id="landscape-desc">The production back office uses the same verified operator identity and D1 business state as the main service.</desc>
-<defs><marker id="landscape-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#5e7184"/></marker></defs>
+<defs><marker id="landscape-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z"/></marker></defs>
 <path class="wire" marker-end="url(#landscape-arrow)" d="M249 68.0 H301.5 V68.0 H354"/>
 <text class="edge" x="301.5" y="60.0">publishes</text>
 <path class="wire" marker-end="url(#landscape-arrow)" d="M249 68.0 H301.5 V213.0 H354"/>
 <text class="edge" x="301.5" y="205.0">operates</text>
 <path class="wire" marker-end="url(#landscape-arrow)" d="M584 213.0 H636.5 V213.0 H689"/>
 <text class="edge" x="636.5" y="205.0">integrates</text>
-<rect class="person" x="19" y="20" width="230" height="96" rx="10"/><text class="name" x="32" y="47">Operator</text>
+<rect class="person" x="19" y="20" width="230" height="96" rx="3"/><text class="name" x="32" y="47">Operator</text>
 <text class="desc" x="32" y="68">Maintains releases and helps</text>
 <text class="desc" x="32" y="83">customers</text>
-<rect class="external" x="354" y="20" width="230" height="96" rx="10"/><text class="name" x="367" y="47">GitHub and Apple</text>
+<rect class="external" x="354" y="20" width="230" height="96" rx="3"/><text class="name" x="367" y="47">GitHub and Apple</text>
 <text class="desc" x="367" y="68">Source delivery, release records</text>
 <text class="desc" x="367" y="83">and notarization</text>
-<rect class="owned" x="354" y="165" width="230" height="96" rx="10"/><text class="name" x="367" y="192">Office Resume back office</text>
+<rect class="owned" x="354" y="165" width="230" height="96" rx="3"/><text class="name" x="367" y="192">Office Resume back office</text>
 <text class="desc" x="367" y="213">Access management, billing</text>
 <text class="desc" x="367" y="228">checks and incidents</text>
-<rect class="external" x="689" y="165" width="230" height="96" rx="10"/><text class="name" x="702" y="192">Google, Stripe and Resend</text>
+<rect class="external" x="689" y="165" width="230" height="96" rx="3"/><text class="name" x="702" y="192">Google, Stripe and Resend</text>
 <text class="desc" x="702" y="213">Identity, payment and</text>
 <text class="desc" x="702" y="228">transactional email services</text>
 </svg></div><figcaption>The production back office uses the same verified operator identity and D1 business state as the main service.</figcaption></figure>
@@ -351,4 +461,4 @@ figcaption,.refs{color:var(--muted);font-size:.92rem;margin:.7rem 0 0}.legend{di
 <tr><th scope="row">Outlook draft verification</th><td>One fresh Accessibility traversal reads the editable content and saved status together, including the last check before quit.</td><td>Recheck after writing the checkpoint. When Outlook opens a saved draft inline during launch, verify the current selection and use the single retry only if no Open was sent. <a href="../../../Sources/OfficeResume/OutlookSession.swift">Outlook adapter</a></td></tr>
 <tr><th scope="row">Outlook foreground work</th><td>Save and Open use an identified compose window or selected Drafts row. Cold WebKit compose content can arrive after a focus change.</td><td>Confirm already exposed compose fields in the background and raise only when needed. Prove a background Save or Open path against multiple real windows before removing its focus safeguard. <a href="../../../Sources/OfficeResume/OutlookSession.swift">Native focus guards</a></td></tr>
 </tbody></table></div></section>
-<footer><p>Diagram structure follows the <a href="https://c4model.com/diagrams">C4 model</a>. Relative links lead to implementation files in this checkout.</p></footer></main></body></html>
+<footer><p>Diagram structure follows the <a href="https://c4model.com/diagrams">C4 model</a>. Relative links lead to implementation files in this checkout.</p></footer></main></div></body></html>
