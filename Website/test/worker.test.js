@@ -33,8 +33,7 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
       ADMIN_ORIGIN: origin,
       RESEND_API_KEY: "mock-resend",
       RESEND_FROM_EMAIL: "sign-in@example.test",
-      STRIPE_SECRET_KEY: "sk_test_worker_smoke",
-      STRIPE_TEST_MODE_ONLY: "true",
+      STRIPE_SECRET_KEY: "sk_live_worker_fixture",
       STRIPE_WEBHOOK_SECRET: webhookSecret,
       STRIPE_LAUNCH_PRICE_MONTHLY: "price_monthly",
       STRIPE_LAUNCH_COUPON_MONTHLY: "coupon_monthly",
@@ -56,12 +55,12 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
       const price = /^\/v1\/prices\/price_(monthly|yearly|lifetime)$/.exec(url.pathname)?.[1];
       if (price) {
         const [amount, , interval] = catalog[price];
-        return Response.json({ id: "price_" + price, livemode: false, active: true, currency: "usd", unit_amount: amount,
+        return Response.json({ id: "price_" + price, livemode: true, active: true, currency: "usd", unit_amount: amount,
           type: interval ? "recurring" : "one_time",
           recurring: interval && { interval, interval_count: 1, usage_type: "licensed" } });
       }
       const coupon = /^\/v1\/coupons\/coupon_(monthly|yearly|lifetime)$/.exec(url.pathname)?.[1];
-      if (coupon) return Response.json({ id: "coupon_" + coupon, livemode: false, valid: coupon !== "lifetime",
+      if (coupon) return Response.json({ id: "coupon_" + coupon, livemode: true, valid: coupon !== "lifetime",
         currency: "usd", amount_off: catalog[coupon][1], max_redemptions: 100, times_redeemed: 0,
         duration: coupon === "monthly" ? "repeating" : "once", duration_in_months: coupon === "monthly" ? 12 : null });
       if (request.method === "GET" && ["/v1/checkout/sessions", "/v1/subscriptions", "/v1/payment_intents", "/v1/disputes"].includes(url.pathname)) {
@@ -135,7 +134,7 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
     captured: true, status: "succeeded", currency: "usd", amount_captured: 2999, amount_refunded: 0,
   };
   checkout = { ...checkout, status: "complete", payment_status: "paid" };
-  const payload = JSON.stringify({ id: "evt_worker", type: "checkout.session.completed", livemode: false,
+  const payload = JSON.stringify({ id: "evt_worker", type: "checkout.session.completed", livemode: true,
     created: paid + 20, data: { object: checkout } });
   const timestamp = Math.floor(Date.now() / 1000);
   const signature = createHmac("sha256", webhookSecret).update(timestamp + "." + payload).digest("hex");
@@ -175,8 +174,9 @@ test("the Worker signs in, records a lifetime payment once, and reads the entitl
   const fakeAssets = { fetch: async () => new Response("Not found.", { status: 404 }) };
   assert.equal((await officeWorker.fetch(new Request(origin + "/backoffice/"), { ENTITLEMENTS_DB: db, SITE_ORIGIN: origin, ASSETS: fakeAssets })).status, 404);
   assert.equal((await officeWorker.fetch(new Request(origin + "/control-panel"), { ENTITLEMENTS_DB: db, SITE_ORIGIN: origin, ASSETS: fakeAssets })).status, 404);
-  assert.equal((await officeWorker.fetch(new Request("https://staging.previews.officeresume.com/admin"), {
-    ENTITLEMENTS_DB: db, SITE_ORIGIN: "https://staging.previews.officeresume.com", ASSETS: fakeAssets,
+  const preview = "https://stripe-e2e-test.previews.officeresume.com";
+  assert.equal((await officeWorker.fetch(new Request(preview + "/admin"), {
+    ENTITLEMENTS_DB: db, SITE_ORIGIN: preview, STRIPE_TEST_MODE_ONLY: "true", ASSETS: fakeAssets,
   })).status, 404);
   assert.equal((await (await adminCall(account + "/details")).json()).access, "Lifetime");
   assert.equal((await (await adminCall(account + "/details")).json()).sessions.length, 1);

@@ -65,9 +65,7 @@ async function handleBackoffice(request, env, clock) {
     if (!admin) throw new Problem(401, "authentication", "Admin sign-in required");
     if (method === "GET" && collection) {
       if (path === "summary") return json(await readSummary(db, now));
-      if (path === "session") {
-        return json({ email: admin.email, environment: env.STAGING_OWNER_ONLY === "true" ? "staging" : "production" });
-      }
+      if (path === "session") return json({ email: admin.email });
     }
     if (!["GET", "HEAD"].includes(method) && request.headers.get("Origin") !== url.origin) {
       throw new Problem(403, "origin", "Open the back office to perform this action");

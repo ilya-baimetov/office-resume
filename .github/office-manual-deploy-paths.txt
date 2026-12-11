@@ -2,6 +2,10 @@ Website/worker.js
 Website/wrangler.jsonc
 Website/migrations/*
 Website/src/admin*
+Website/backoffice/src/main.tsx
+Website/backoffice/src/lib/dataProvider.ts
+Website/backoffice/src/screens/admin-tools.tsx
+Website/backoffice/src/screens/records.tsx
 Website/src/backoffice/api.js
 Website/src/backoffice/commands.js
 Website/src/backoffice/problems.js

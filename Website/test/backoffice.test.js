@@ -61,7 +61,7 @@ test("the panel API requires an admin cookie and rejects writes from other origi
   assert.equal(signedOut.status, 401);
   assert.equal(signedOut.headers.get("x-frame-options"), "DENY");
   assert.match(signedOut.headers.get("content-security-policy"), /frame-ancestors 'none'/);
-  assert.deepEqual(await (await call("/session")).json(), { email: "owner@example.test", environment: "production" });
+  assert.deepEqual(await (await call("/session")).json(), { email: "owner@example.test" });
   assert.equal((await call("/accounts", { cookie: null, authorization: "Bearer fixture" })).status, 401);
   const response = await call("/commands", { method: "POST", source: "https://external.test", key: "foreign",
     body: { commands: [{ type: "complimentary.grant", args: { email: "blocked@example.test" } }] } });
@@ -101,14 +101,10 @@ test("the admin origin serves the sign-in page and guards the panel, assets and 
   assert.equal(signedIn.status, 200);
   assert.equal(signedIn.headers.get("cache-control"), "private, no-store");
   assert.match(signedIn.headers.get("content-security-policy"), /frame-ancestors 'none'/);
-  const stagingEnv = { ENTITLEMENTS_DB: db, SITE_ORIGIN: "https://staging.previews.officeresume.com", ASSETS: env.ASSETS };
-  assert.equal((await servePanel(new Request("https://staging.previews.officeresume.com/admin/"), stagingEnv)).status, 404);
-  assert.equal((await serveBackoffice(new Request("https://staging.previews.officeresume.com/admin/v1/summary"), stagingEnv)).status, 404);
-  const configuredStage = { ...stagingEnv, ADMIN_ORIGIN: stagingEnv.SITE_ORIGIN, STAGING_OWNER_ONLY: "true" };
-  assert.equal((await servePanel(new Request(stagingEnv.SITE_ORIGIN + "/admin/sign-in"), configuredStage)).status, 200);
-  const stageSession = await serveBackoffice(new Request(stagingEnv.SITE_ORIGIN + "/admin/v1/session", { headers }), configuredStage);
-  assert.deepEqual(await stageSession.json(), { email: "owner@example.test", environment: "staging" });
-  assert.equal((await servePanel(new Request(origin + "/admin/", { headers }), configuredStage)).status, 404);
+  const preview = "https://stripe-e2e-test.previews.officeresume.com";
+  const testEnv = { ENTITLEMENTS_DB: db, ADMIN_ORIGIN: preview, STRIPE_TEST_MODE_ONLY: "true", ASSETS: env.ASSETS };
+  assert.equal((await servePanel(new Request(preview + "/admin/"), testEnv)).status, 404);
+  assert.equal((await serveBackoffice(new Request(preview + "/admin/v1/summary"), testEnv)).status, 404);
   assert.equal((await servePanel(new Request("https://office-resume.ilya-baimetov.workers.dev/admin/"), { ENTITLEMENTS_DB: db, ASSETS: env.ASSETS })).status, 404);
   assert.equal((await serveBackoffice(new Request("https://office-resume.ilya-baimetov.workers.dev/admin/v1/summary"), { ENTITLEMENTS_DB: db })).status, 404);
 });

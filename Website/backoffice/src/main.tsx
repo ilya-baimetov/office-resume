@@ -32,7 +32,6 @@ function Shell({ children }: { children: ReactNode }) {
   const { data, error } = useQuery({ queryKey: ["office-session"], queryFn: office.session, retry: false });
   const current = navigation.flatMap(group => group.items).find(item => item.path === pathname || item.path !== "/" && pathname.startsWith(item.path + "/"))?.title
     ?? (pathname === "/stripe-check" ? "Stripe release check" : "Back office");
-  const staging = data?.environment === "staging";
   useEffect(() => {
     if (!expanded) return;
     function closeMenu(event: KeyboardEvent) {
@@ -76,7 +75,7 @@ function Shell({ children }: { children: ReactNode }) {
           aria-label={compact ? "Expand sidebar" : "Collapse sidebar"} onClick={() => setCompact(!compact)}><Menu /></Button>
         <div className="breadcrumb"><span>Back office</span><i>/</i><strong>{current}</strong></div>
         <div className="topbar-right">
-          {data && <Pill className="environment" tone={staging ? "soft" : "ink"}>{staging ? "Staging" : "Production"}</Pill>}
+          {data && <Pill className="environment" tone="ink">Production</Pill>}
           <Button size="icon" variant="ghost" aria-label={dark ? "Use light theme" : "Use dark theme"}
             onClick={toggleTheme}>{dark ? <Sun /> : <Moon />}</Button>
           {data?.email && <span className="avatar" aria-label={`Admin session for ${data.email}`} title={data.email}>
