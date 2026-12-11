@@ -1,6 +1,6 @@
 import { loginPage } from "./admin-html.js";
 import { readAdminSession, requestCookie, SESSION_COOKIE } from "./admin-session.js";
-import { PANEL_HOME, PANEL_SIGN_IN } from "./panel.js";
+import { adminHeaders, PANEL_HOME, PANEL_SIGN_IN } from "./panel.js";
 import { logAdminAction, logFailure } from "./operations.js";
 
 const SIGN_IN_COOKIE = "__Host-office-resume-google";
@@ -17,16 +17,8 @@ export function isAdminPath(path) {
   return ADMIN_AUTH_PATHS.has(path);
 }
 
-const HEADERS = {
-  "cache-control": "private, no-store",
-  "referrer-policy": "same-origin",
-  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
-  "x-content-type-options": "nosniff",
-  "x-robots-tag": "noindex, nofollow",
-};
-
 function reply(body, status, extra = {}) {
-  return new Response(body, { status, headers: { ...HEADERS, ...extra } });
+  return new Response(body, { status, headers: { ...adminHeaders, ...extra } });
 }
 
 function html(body, status = 200, extra = {}) {
@@ -38,7 +30,7 @@ function cookie(name, value, seconds) {
 }
 
 function redirect(url, cookies = []) {
-  const headers = new Headers({ ...HEADERS, Location: url });
+  const headers = new Headers({ ...adminHeaders, Location: url });
   for (const value of cookies) headers.append("Set-Cookie", value);
   return new Response(null, { status: 303, headers });
 }
@@ -94,13 +86,20 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, helpers 
     if (!clientID || !clientSecret || !db) return fail("Google sign-in is not configured.", 503);
     if (!TOKEN.test(state ?? "") || !TOKEN.test(verifier ?? "") || !TOKEN.test(returnedState)
       || !timingSafeEqual(state, returnedState) || !code || code.length > 2048) {
+      console.info({ event: "admin_sign_in_denied", outcome: "invalid_state" });
       return fail("Sign-in expired or was canceled. Please try again.", 400);
     }
 
     const email = normalize(await googleEmail(fetchImpl, { code, clientID, clientSecret, callback, verifier }));
-    if (!email) return fail("Google could not verify your sign-in. Please try again.", 401);
+    if (!email) {
+      await logAdminAction(db, "admin.sign_in", "google", null, "unverified_identity");
+      return fail("Google could not verify your sign-in. Please try again.", 401);
+    }
     const owner = await db.prepare("SELECT id FROM accounts WHERE is_admin = 1 AND email = ?").bind(email).first();
-    if (!owner) return fail("This Google account does not have back-office access.", 403);
+    if (!owner) {
+      await logAdminAction(db, "admin.sign_in", "google", null, "not_allowlisted", { email });
+      return fail("This Google account does not have back-office access.", 403);
+    }
 
     const token = randomToken();
     const now = nowMillis();
@@ -109,6 +108,7 @@ export function createAdminRoutes({ db, origin, clientID, clientSecret, helpers 
       db.prepare("INSERT INTO sessions (token_hash, account_id, kind, created_at, expires_at) VALUES (?, ?, 'admin', ?, ?)")
         .bind(await digest(token), owner.id, now, now + SESSION_SECONDS * 1000),
     ]);
+    await logAdminAction(db, "admin.sign_in", owner.id, owner.id, "applied", { email });
     return redirect(PANEL_HOME, [clearSignIn, cookie(SESSION_COOKIE, token, SESSION_SECONDS)]);
   }
 

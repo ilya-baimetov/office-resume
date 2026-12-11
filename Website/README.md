@@ -102,9 +102,11 @@ The installed app reports each observed build with a random installation ID and 
 
 ## Web back office
 
-The Worker serves the admin console only on production (`https://officeresume.com`) at `/admin/`, and omits it on staging and `*.workers.dev`. Google sign-in returns through `/admin/google/callback`. The console reads metrics and records through the cookie-authenticated `/admin/v1` API. Complimentary access, account-wide app sign-out and incident resolution use named commands. The Checkouts and Subscriptions pages link to the read-only Stripe release check.
+The Worker serves `/admin/` on the configured admin origin. Production uses `https://officeresume.com`. The named staging Preview uses its own HTTPS origin and D1 database. Each Google OAuth client needs its environment’s exact `/admin/google/callback` redirect. The console rejects other hosts, including `*.workers.dev`. The console reads metrics and records through the cookie-authenticated `/admin/v1` API. Complimentary access, account-wide app sign-out and incident resolution use named commands. The Checkouts and Subscriptions pages link to the read-only Stripe release check.
 
 The API requires same-origin writes and an `Idempotency-Key` for each command request. D1 guards check expected values in the same transaction as the change, audit and replay result.
+
+The [shared admin console standard](../docs/admin-console-standard.md) governs the layout and tokens. The local shadcn button maps primary and destructive states to the brand palette.
 
 Install dependencies in `Website/` and `Website/backoffice/`. Run `npm test --prefix Website`, `npm test --prefix Website/backoffice`, and `npm run build --prefix Website`. The build combines the public site with the panel in `Website/dist/`.
 

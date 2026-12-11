@@ -139,6 +139,7 @@ test("Google callback uses Worker-compatible fetch and rejects redirects before 
   const tokenURL = "https://oauth2.googleapis.com/token";
   const profileURL = "https://openidconnect.googleapis.com/v1/userinfo";
   let redirectFrom;
+  let verifiedProfile = { email, email_verified: true };
   const requests = [];
   const app = createApp({ d1: db }, {
     env: { ADMIN_GOOGLE_CLIENT_ID: "fixture-id", ADMIN_GOOGLE_CLIENT_SECRET: "fixture-secret" },
@@ -147,16 +148,17 @@ test("Google callback uses Worker-compatible fetch and rejects redirects before 
       if (url === redirectFrom) return Response.redirect("https://unexpected.example.test");
       if (url === tokenURL) return Response.json({ access_token: "fixture-token" });
       assert.equal(url, profileURL);
-      return Response.json({ email, email_verified: true });
+      return Response.json(verifiedProfile);
     },
   });
 
-  async function signIn() {
+  async function signIn({ invalidState = false } = {}) {
     requests.length = 0;
     const start = await app(new Request(origin + "/admin/google"));
     const authorization = new URL(start.headers.get("location"));
     assert.equal(authorization.searchParams.get("redirect_uri"), origin + "/admin/google/callback");
-    const state = authorization.searchParams.get("state");
+    assert.equal(authorization.searchParams.get("code_challenge_method"), "S256");
+    const state = invalidState ? "f".repeat(64) : authorization.searchParams.get("state");
     const cookie = start.headers.get("set-cookie").split(";")[0];
     const params = new URLSearchParams({ state, code: "fixture-code" });
     return app(new Request(`${origin}/admin/google/callback?${params}`, { headers: { cookie } }));
@@ -171,10 +173,23 @@ test("Google callback uses Worker-compatible fetch and rejects redirects before 
   assert.equal(sql.prepare("SELECT count(*) AS count FROM sessions").get().count, 0);
 
   redirectFrom = undefined;
+  assert.equal((await signIn({ invalidState: true })).status, 400);
+  assert.equal(requests.length, 0);
+  verifiedProfile = { email, email_verified: false };
+  assert.equal((await signIn()).status, 401);
+  verifiedProfile = { email: "other@example.test", email_verified: true };
+  assert.equal((await signIn()).status, 403);
+  assert.equal(sql.prepare("SELECT count(*) AS n FROM sessions").get().n, 0);
+  verifiedProfile = { email, email_verified: true };
   const signedIn = await signIn();
   assert.equal(signedIn.status, 303);
   const session = signedIn.headers.getSetCookie().find(value => value.startsWith("__Host-office-resume-admin="));
   assert.equal(signedIn.headers.get("location"), "/admin/");
+  assert.match(session, /Max-Age=28800; Path=\/; Secure; HttpOnly; SameSite=Lax/);
+  const audit = sql.prepare("SELECT outcome, details_json FROM admin_audit_log WHERE operation = 'admin.sign_in' ORDER BY id").all();
+  assert.deepEqual(audit.slice(-3).map(row => row.outcome), ["unverified_identity", "not_allowlisted", "applied"]);
+  assert.equal(JSON.parse(audit.at(-1).details_json).email, email);
+  assert.doesNotMatch(JSON.stringify(audit), /fixture-(code|secret|token)/);
   const cookie = session.split(";")[0];
   assert.equal((await app(new Request(origin + "/admin/installations", { headers: { cookie } }))).status, 404);
   assert.equal((await app(new Request("https://office-resume.ilya-baimetov.workers.dev/admin/google"))).status, 404);

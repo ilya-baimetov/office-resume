@@ -2,7 +2,7 @@ import { LaunchCheckouts, launchCatalog, stripeKeyFromEnvironment } from "./src/
 import { createApp } from "./src/billing.js";
 import { serveDownload, downloadSource } from "./src/downloads.js";
 import { isAdminPath } from "./src/admin.js";
-import { PANEL_PREFIX, servePanel } from "./src/panel.js";
+import { adminHeaders, PANEL_PREFIX, panelOrigin, servePanel } from "./src/panel.js";
 import { BACKOFFICE_PREFIX, serveBackoffice } from "./src/backoffice/api.js";
 import { expireIncidentLogs } from "./src/incidents.js";
 import { logFailure } from "./src/operations.js";
@@ -71,8 +71,9 @@ export default {
     const isAdminAuth = isAdminPath(url.pathname);
     if (!backoffice && !isAdminAuth && (url.pathname === PANEL_PREFIX || url.pathname.startsWith(PANEL_PREFIX + "/"))) {
       try { return await servePanel(request, env); }
-      catch (error) { logFailure("backoffice.panel", error); return new Response("Admin console unavailable", { status: 503 }); }
+      catch (error) { logFailure("backoffice.panel", error); return new Response("Admin console unavailable", { status: 503, headers: adminHeaders }); }
     }
+    if (isAdminAuth && url.origin !== panelOrigin(env)) return new Response(null, { status: 404, headers: adminHeaders });
     const source = downloadSource(url.pathname);
     if (url.pathname === "/api/admin" || url.pathname.startsWith("/api/admin/")) {
       return new Response("Not found.", { status: 404 });
@@ -83,13 +84,13 @@ export default {
         if (backoffice) return await serveBackoffice(request, env);
         if (source) return await serveDownload(request, env, source, db);
         if (!db) {
-          return new Response("Account service unavailable.", { status: 503, headers: { "cache-control": "no-store" } });
+          return new Response("Account service unavailable.", { status: 503, headers: isAdminAuth ? adminHeaders : { "cache-control": "no-store" } });
         }
         const app = createApp(null, { env, d1: db, apiBasePath: API_PREFIX });
         return await app(isAdminAuth ? request : rewriteRequestForBackend(request), env, context);
       } catch (error) {
         logFailure(isAdminAuth ? "admin.request" : "api.request", error);
-        return new Response("Account service unavailable.", { status: 503, headers: { "cache-control": "no-store" } });
+        return new Response("Account service unavailable.", { status: 503, headers: isAdminAuth ? adminHeaders : { "cache-control": "no-store" } });
       }
     }
     return env.ASSETS.fetch(request);

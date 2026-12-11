@@ -125,7 +125,7 @@ export function createDataProvider(fetchImpl: typeof fetch = (...args) => fetch(
       list(resource, { ...params, filter: { ...params.filter, [params.target]: params.id } }),
     create: readonly, update: readonly, updateMany: readonly, delete: readonly, deleteMany: readonly,
     summary: () => request<Summary>("/summary"),
-    session: () => request<{ email: string }>("/session"),
+    session: () => request<{ email: string; environment: "production" | "staging" }>("/session"),
     accountByEmail: async (email: string) => (await request<{ records: Row[] }>("/accounts?" + new URLSearchParams({ email }))).records[0],
     accountDetails: (id: string) => request<AdminAccount>(`/accounts/${encodeURIComponent(id)}/details`),
     deletionPreview: (id: string) => request<DeletionPreview>(`/accounts/${encodeURIComponent(id)}/deletion-preview`),
