@@ -105,14 +105,29 @@ func geometry<T>(_ element: AXUIElement, _ key: String, _ type: AXValueType, _ i
     return result
 }
 
+struct WindowEnumerationFailure: LocalizedError, CustomNSError {
+    let status: AXError
+
+    var errorDescription: String? { "Accessibility window enumeration failed (\(status.rawValue))" }
+    static var errorDomain: String { NSOSStatusErrorDomain }
+    var errorCode: Int { Int(status.rawValue) }
+    var errorUserInfo: [String: Any] { [NSLocalizedDescriptionKey: errorDescription ?? "Accessibility window enumeration failed"] }
+
+    var mayRecover: Bool {
+        switch status {
+        case .failure, .cannotComplete, .invalidUIElement, .noValue: return true
+        default: return false
+        }
+    }
+}
+
 func windows(_ process: NSRunningApplication) throws -> [AXUIElement] {
     let app = AXUIElementCreateApplication(process.processIdentifier)
     AXUIElementSetMessagingTimeout(app, 2)
     var value: CFTypeRef?
     let status = AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value)
-    guard status == .success, let objects = value as? [AXUIElement] else {
-        throw Failure("Accessibility window enumeration failed (\(status.rawValue))")
-    }
+    guard status == .success else { throw WindowEnumerationFailure(status: status) }
+    guard let objects = value as? [AXUIElement] else { throw Failure("Accessibility returned an invalid window inventory.") }
     return objects
 }
 

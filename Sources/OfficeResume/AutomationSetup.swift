@@ -92,7 +92,10 @@ final class SilentAutomationChecks {
 @MainActor
 struct AutomationSetup {
     var installed: (Office) -> URL? = { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0.rawValue) }
-    var pid: (Office) -> pid_t? = { $0.running?.processIdentifier }
+    var pid: (Office) -> pid_t? = { app in
+        guard let process = app.running, !process.isTerminated else { return nil }
+        return process.processIdentifier
+    }
     static func mayOpenHosts(sessions: URL, word: URL) throws -> Bool {
         let session = try PlannedSession.read(sessions)
         if session?.pendingHosts().isEmpty == false || session?.outstandingOutlook?.isEmpty == false { return false }
@@ -101,7 +104,7 @@ struct AutomationSetup {
     }
     var mayOpen: () throws -> Bool = { try mayOpenHosts(sessions: plannedSessionRoot, word: wordSessionRoot) }
     var ready: (Office, pid_t) -> Bool = { app, pid in
-        guard let process = app.running, process.processIdentifier == pid else { return false }
+        guard let process = app.running, process.processIdentifier == pid, !process.isTerminated else { return false }
         return process.isFinishedLaunching && process.launchDate != nil
     }
     var awaitLaunch: (pid_t) async throws -> Void = { pid in
@@ -112,7 +115,8 @@ struct AutomationSetup {
         }
         let center = NSWorkspace.shared.notificationCenter
         let listener = center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: nil) { note in
-            if (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier == pid {
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+               app.processIdentifier == pid, app.isFinishedLaunching, app.launchDate != nil {
                 signal.finish()
             }
         }
@@ -162,7 +166,8 @@ struct AutomationSetup {
             guard let url = installed(app) else { throw Failure("\(app.displayName) is not installed.") }
             process = try await open(url)
         }
-        if !ready(app, process) { try await awaitLaunch(process) }
+        if ready(app, process) { return process }
+        try await awaitLaunch(process)
         guard ready(app, process) else {
             throw Failure("Could not confirm the running \(app.displayName) instance. Retry when it has finished launching.")
         }

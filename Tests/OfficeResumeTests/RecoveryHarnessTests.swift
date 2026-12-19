@@ -153,6 +153,59 @@ final class RecoveryHarnessTests: XCTestCase {
         XCTAssertEqual(restored, expected)
     }
 
+    func testColdEditorWaitsForReadableInventoryBeforeSendingAnyDocumentOpen() async throws {
+        for app in [Office.word, .excel, .powerpoint] {
+            let existing = URL(fileURLWithPath: "/fixture/existing")
+            let missing = URL(fileURLWithPath: "/fixture/missing")
+            var calls: [String] = []
+            var readable = false
+            var open: Set<URL> = [existing]
+            let restored = try await replayNamedEditorFiles([existing, missing], inventory: {
+                calls.append("inventory")
+                guard readable else { throw WindowEnumerationFailure(status: .cannotComplete) }
+                return open
+            }, waitForInventory: {
+                XCTAssertEqual(calls, ["inventory"], app.displayName)
+                calls.append("window event")
+                readable = true
+            }, openLocal: { files in
+                XCTAssertEqual(files, [missing])
+                calls.append("open")
+                open.formUnion(files)
+            }, openCloud: { _ in XCTFail("Unexpected cloud open") }, confirm: { requested in
+                XCTAssertEqual(requested, [existing, missing])
+                calls.append("confirm")
+                return open
+            }, retry: { _ in XCTFail("No additional document open needed") })
+            XCTAssertEqual(restored, [existing, missing])
+            XCTAssertEqual(calls, ["inventory", "window event", "inventory", "open", "confirm"])
+        }
+    }
+
+    func testUnreadableInventoryRetriesOnceAndNeverGuessesWhichDocumentsAreOpen() async throws {
+        let file = URL(fileURLWithPath: "/fixture/document")
+        for failure in [WindowEnumerationFailure(status: .cannotComplete), WindowEnumerationFailure(status: .apiDisabled)] {
+            var inventories = 0
+            var waits = 0
+            do {
+                _ = try await replayNamedEditorFiles([file], inventory: {
+                    inventories += 1
+                    throw failure
+                }, waitForInventory: {
+                    waits += 1
+                }, openLocal: { _ in XCTFail("An unknown inventory must not dispatch any opens") },
+                   openCloud: { _ in XCTFail("Unexpected cloud open") },
+                   confirm: { _ in XCTFail("No document opens were dispatched"); return [] },
+                   retry: { _ in XCTFail("No document opens were dispatched") })
+                XCTFail("The host never exposed its windows")
+            } catch let observed as WindowEnumerationFailure {
+                XCTAssertEqual(observed.status, failure.status)
+            }
+            XCTAssertEqual(inventories, failure.mayRecover ? 2 : 1)
+            XCTAssertEqual(waits, failure.mayRecover ? 1 : 0)
+        }
+    }
+
     func testImmediateQuitPreservesConfirmedFilesWhenEachEditorExitsMidRead() throws {
         for app in [Office.word, .excel, .powerpoint] {
             let prior = Window(file: URL(fileURLWithPath: "/fixture/previous"))

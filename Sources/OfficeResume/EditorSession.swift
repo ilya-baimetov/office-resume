@@ -993,13 +993,18 @@ func beginNamedEditorCheckpoint(_ app: Office, views: [Window], metrics: Recover
 }
 
 private func runningEditor(_ app: Office) async throws -> NSRunningApplication {
-    if let process = app.running, !process.isTerminated { return process }
-    guard let bundle = NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.rawValue) else {
-        throw Failure("Editor unavailable")
+    let running = app.running.flatMap { $0.isTerminated ? nil : $0 }
+    if let process = running, process.isFinishedLaunching, process.launchDate != nil {
+        return process
     }
-    let config = NSWorkspace.OpenConfiguration()
-    config.activates = false
-    return try await NSWorkspace.shared.openApplication(at: bundle, configuration: config)
+    // A Workspace open can finish as soon as the process starts, before an
+    // updated Office app can serve an Accessibility inventory.
+    let pid = try await AutomationSetup().prepareRunningHost(app, capturedPID: running?.processIdentifier)
+    guard let process = app.running, process.processIdentifier == pid,
+          !process.isTerminated, process.launchDate != nil else {
+        throw Failure("The editor relaunched before recovery.")
+    }
+    return process
 }
 
 // Local document opens and AX layout don't require Apple Events consent.
@@ -1069,7 +1074,11 @@ private func restoreNamedEditorFiles(_ host: EditorAdapter, process: NSRunningAp
         let available = urls.filter { FileManager.default.fileExists(atPath: $0.path) }
         if !available.isEmpty { try await host.open(available) }
     }
-    let opened = try await replayNamedEditorFiles(files, inventory: { try inventory() }, openLocal: openLocal, openCloud: {
+    let opened = try await replayNamedEditorFiles(files, inventory: { try inventory() }, waitForInventory: {
+        guard !process.isTerminated else { throw Failure("The editor closed during recovery.") }
+        if arrival == nil { arrival = await EditorWindowArrival(process: process) }
+        try await arrival?.waitForChange(timeout: .seconds(5))
+    }, openLocal: openLocal, openCloud: {
         try await automation.require()
         try await host.openCloudBatch($0, process: process)
     }, confirm: observe, retry: { unresolved in

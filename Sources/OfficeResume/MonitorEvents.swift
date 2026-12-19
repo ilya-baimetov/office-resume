@@ -108,14 +108,14 @@ final class EditorWindowArrival {
         })
     }
 
-    private func beginConfirmation() -> (UUID, AsyncStream<Void>) {
+    private func beginConfirmation(timeout: DispatchTimeInterval = .seconds(2)) -> (UUID, AsyncStream<Void>) {
         continuation?.finish()
         expiry?.cancel()
         let (stream, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
         self.continuation = continuation
         let expiry = DispatchWorkItem { continuation.finish() }
         self.expiry = expiry
-        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2), execute: expiry)
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: expiry)
         let token = UUID()
         confirmation = token
         return (token, stream)
@@ -128,6 +128,13 @@ final class EditorWindowArrival {
         continuation = nil
         expiry = nil
         confirmation = nil
+    }
+
+    func waitForChange(timeout: DispatchTimeInterval) async throws {
+        let (token, stream) = beginConfirmation(timeout: timeout)
+        defer { endConfirmation(token) }
+        for await _ in stream { break }
+        try Task.checkCancellation()
     }
 
     nonisolated func observe<T>(_ read: () throws -> T, until ready: (T) -> Bool) async throws -> T {

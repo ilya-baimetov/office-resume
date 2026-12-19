@@ -72,6 +72,19 @@ final class SupportLogTests: XCTestCase {
         XCTAssertTrue(preview.contains("Outlook · office"))
     }
 
+    func testWindowEnumerationFailurePreservesSystemStatusInDiagnostics() async throws {
+        let directory = try workspace()
+        let timestamp = now
+        let log = SupportLog(directory: directory, clock: { timestamp })
+        let failure = WindowEnumerationFailure(status: .cannotComplete)
+        await log.record(.resumeOffice, .restore, .failed, app: .word, error: failure)
+
+        let submission = await report(log)
+        XCTAssertEqual(submission.events.first?.errorKind, "system")
+        XCTAssertEqual(submission.events.first?.errorCode, Int(failure.status.rawValue))
+        XCTAssertTrue(submission.text.contains("Word · system · code=\(failure.status.rawValue)"))
+    }
+
     func testDiskHistoryIsBoundedAndOwnerOnly() async throws {
         let directory = try workspace()
         let timestamp = now
